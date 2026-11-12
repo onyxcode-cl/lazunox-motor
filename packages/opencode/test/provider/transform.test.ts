@@ -563,6 +563,25 @@ describe("ProviderTransform.options - gpt-5 textVerbosity", () => {
     expect(result.include).toEqual(["reasoning.encrypted_content"])
   })
 
+  test("gpt-6 por Responses pide el razonamiento cifrado sin tocar esfuerzo ni resumen; 0 lo apaga", () => {
+    const model = createGpt5Model("gpt-6-luna")
+    const result = ProviderTransform.options({ model, sessionID, providerOptions: {} })
+    expect(result.store).toBe(false)
+    expect(result.include).toEqual(["reasoning.encrypted_content"])
+    expect(result.reasoningEffort).toBeUndefined()
+    expect(result.reasoningSummary).toBeUndefined()
+    const previo = process.env.LAZUNOX_RAZONAMIENTO_CIFRADO
+    process.env.LAZUNOX_RAZONAMIENTO_CIFRADO = "0"
+    try {
+      expect(ProviderTransform.options({ model, sessionID, providerOptions: {} }).include).toBeUndefined()
+    } finally {
+      if (previo === undefined) delete process.env.LAZUNOX_RAZONAMIENTO_CIFRADO
+      else process.env.LAZUNOX_RAZONAMIENTO_CIFRADO = previo
+    }
+    const compatible = { ...model, api: { ...model.api, npm: "@ai-sdk/openai-compatible" } }
+    expect(ProviderTransform.options({ model: compatible, sessionID, providerOptions: {} }).include).toBeUndefined()
+  })
+
   test("Bedrock Mantle gpt-5.5 uses OpenAI Responses defaults", () => {
     const model = {
       ...createGpt5Model("openai.gpt-5.5"),

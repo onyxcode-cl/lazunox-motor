@@ -1388,6 +1388,18 @@ export function options(input: {
     }
   }
 
+  // Lazunox (v1.21): gpt-6 por la API Responses va con store:false y no pedía el razonamiento cifrado, así que lo pensado en
+  // un turno no volvía en el siguiente (el SDK reenvía el elemento sin contenido) y cada turno empezaba a pensar de cero.
+  // Se pide como para gpt-5; el esfuerzo y el resumen no se tocan. `LAZUNOX_RAZONAMIENTO_CIFRADO=0` lo apaga.
+  if (
+    input.model.api.id.includes("gpt-6") &&
+    result["store"] === false &&
+    (input.model.api.npm === "@ai-sdk/openai" || input.model.api.npm === "@ai-sdk/amazon-bedrock/mantle") &&
+    process.env.LAZUNOX_RAZONAMIENTO_CIFRADO?.trim() !== "0"
+  ) {
+    result["include"] = INCLUDE_ENCRYPTED_REASONING
+  }
+
   return result
 }
 
