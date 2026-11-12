@@ -26,11 +26,12 @@ import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/l
 import { Reference } from "@opencode-ai/core/reference"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Comprension } from "./comprension"
+import { Ritmo } from "./ritmo"
 import { MCP } from "@/mcp"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 
 export function provider(model: Provider.Model) {
-  return base(model).map((text) => Comprension.agregarLineas(text))
+  return base(model).map((text) => Ritmo.agregar(Comprension.agregarLineas(text), model.api.id))
 }
 
 function base(model: Provider.Model) {

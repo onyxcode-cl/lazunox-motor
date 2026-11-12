@@ -5,12 +5,14 @@ import { SystemPrompt } from "../../src/session/system"
 import type { Provider } from "../../src/provider/provider"
 import { Token } from "../../src/util/token"
 import { Comprension } from "../../src/session/comprension"
+import { Ritmo } from "../../src/session/ritmo"
 import hashes from "../fixture/prompts-comprension-sha256.json"
 
 const original = {
   LAZUNOX_VISTAZO_CARPETA: process.env.LAZUNOX_VISTAZO_CARPETA,
   LAZUNOX_LINEAS_COMPRENSION: process.env.LAZUNOX_LINEAS_COMPRENSION,
   LAZUNOX_AHORRO_TOKENS: process.env.LAZUNOX_AHORRO_TOKENS,
+  LAZUNOX_MENOS_TURNOS: process.env.LAZUNOX_MENOS_TURNOS,
 }
 
 beforeEach(() => {
@@ -120,7 +122,11 @@ for (const preview of ["0", "1"]) {
         ).replaceAll("{{MODEL_NAME}}", route.modelName ?? "")
         expect(
           SystemPrompt.provider({ providerID: route.providerID ?? "test", api: { id: route.id } } as Provider.Model),
-        ).toEqual([base + (selected.length === 0 ? "" : "\n" + selected.join("\n") + "\n")])
+        ).toEqual([
+          base +
+            (selected.length === 0 ? "" : "\n" + selected.join("\n") + "\n") +
+            (route.name === "gpt-astra" ? Ritmo.bloque() : ""),
+        ])
       }
     })
   }
@@ -147,4 +153,20 @@ test("la regla de transformación se activa por defecto, puede seleccionarse sol
   expect(Comprension.agregarLineas("base")).toBe("base\n" + rules[4] + "\n")
   process.env.LAZUNOX_LINEAS_COMPRENSION = "0"
   expect(Comprension.agregarLineas("base")).toBe("base")
+})
+
+test("menos turnos: solo gpt-6 recibe el bloque, una vez, al final, con coste acotado; 0 lo apaga", () => {
+  const astra = (id: string) => SystemPrompt.provider({ providerID: "test", api: { id } } as Provider.Model).join("\n")
+  const bloque = Ritmo.bloque()
+  expect(bloque).toContain("Never send `todowrite` alone")
+  expect(bloque).toContain("run in the order given")
+  expect(astra("gpt-6-luna").split(bloque)).toHaveLength(2)
+  expect(astra("gpt-6-luna").endsWith(bloque)).toBe(true)
+  for (const id of ["gpt-5", "gpt-5-codex", "claude-sonnet", "gemini-3", "kimi-k2", "otro"]) expect(astra(id)).not.toContain(bloque)
+  expect(Token.estimate(bloque)).toBeLessThanOrEqual(220)
+  process.env.LAZUNOX_MENOS_TURNOS = "0"
+  expect(Ritmo.bloque()).toBe("")
+  expect(astra("gpt-6-luna")).not.toContain("Never send `todowrite` alone")
+  process.env.LAZUNOX_MENOS_TURNOS = "1"
+  expect(Ritmo.bloque()).toBe(bloque)
 })
