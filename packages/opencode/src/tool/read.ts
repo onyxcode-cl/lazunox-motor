@@ -355,13 +355,38 @@ export const ReadTool = Tool.define<
         )
       }
 
-      // No releer: solo para lecturas completas (sin rango, sin corte). Los permisos y la lectura ya se hicieron arriba.
-      const completa = !params.offset && params.limit === undefined && !file.more && !file.cut
+      let output = [`<path>${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
+      output += file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n")
+
+      const last = file.offset + file.raw.length - 1
+      const next = last + 1
+      const truncated = file.more || file.cut
+      if (file.cut) {
+        output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}. Use offset=${next} to continue.)`
+      } else if (file.more) {
+        output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue.)`
+      } else {
+        output += `\n\n(End of file - total ${file.count} lines)`
+      }
+      output += "\n</content>"
+
+      if (loaded.length > 0) {
+        output += `\n\n<system-reminder>\n${loaded.map((item) => item.content).join("\n\n")}\n</system-reminder>`
+      }
+
+      // Los rangos explícitos fuerzan la relectura. Una línea recortada tampoco prueba que todo el archivo sea igual.
+      const completa =
+        !params.offset &&
+        params.limit === undefined &&
+        !file.more &&
+        !file.cut &&
+        !file.raw.some((line) => line.endsWith(MAX_LINE_SUFFIX))
       const callID = ctx.callID ?? ""
       const claveLectura = LecturasSesion.activo() && completa && callID ? yield* lecturaClave(filepath) : undefined
       if (claveLectura) {
         const h = LecturasSesion.hash(file.raw.join("\n") + "\n" + file.count)
-        const previa = LecturasSesion.anterior(ctx.sessionID, claveLectura)
+        const previa =
+          LecturasSesion.anterior(ctx.sessionID, claveLectura) ?? LecturasSesion.recuperar(ctx.messages, output, h)
         if (
           previa &&
           previa.hash === h &&
@@ -380,26 +405,7 @@ export const ReadTool = Tool.define<
         LecturasSesion.registrar(ctx.sessionID, claveLectura, h, callID, { msgID: String(ctx.messageID), pedida: filepath })
       }
 
-      let output = [`<path>${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
-      output += file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n")
-
-      const last = file.offset + file.raw.length - 1
-      const next = last + 1
-      const truncated = file.more || file.cut
-      if (file.cut) {
-        output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}. Use offset=${next} to continue.)`
-      } else if (file.more) {
-        output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue.)`
-      } else {
-        output += `\n\n(End of file - total ${file.count} lines)`
-      }
-      output += "\n</content>"
-
       yield* warm(filepath)
-
-      if (loaded.length > 0) {
-        output += `\n\n<system-reminder>\n${loaded.map((item) => item.content).join("\n\n")}\n</system-reminder>`
-      }
 
       return {
         title,

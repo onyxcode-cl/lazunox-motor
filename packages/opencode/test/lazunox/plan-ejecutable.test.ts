@@ -219,6 +219,29 @@ const estados = (sessionID: Session.Info["id"]) =>
 
 describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
   it.instance(
+    "un hito comprueba y cierra varias tareas y abre solo la siguiente en una actualización",
+    Effect.gen(function* () {
+      const tmp = yield* TestInstance
+      const sessions = yield* Session.Service
+      const sessionID = (yield* sessions.create({})).id
+      const tool = yield* herramienta
+      const todos = [
+        t("primera", "in_progress", { verificar: "$ echo primera >> verificadas.txt" }),
+        t("segunda", "pending", { verificar: "$ echo segunda >> verificadas.txt" }),
+        t("siguiente", "pending"),
+      ]
+      yield* tool.execute({ todos }, contexto(sessionID))
+      const r = yield* tool.execute(
+        { todos: todos.map((todo, index) => ({ ...todo, status: index < 2 ? "completed" : "in_progress" })) },
+        contexto(sessionID),
+      )
+      expect(fs.readFileSync(path.join(tmp.directory, "verificadas.txt"), "utf8")).toBe("primera\nsegunda\n")
+      expect(r.metadata.todos.map((todo) => todo.status)).toEqual(["completed", "completed", "in_progress"])
+      expect(yield* estados(sessionID)).toEqual(["completed", "completed", "in_progress"])
+    }),
+  )
+
+  it.instance(
     "un comando que sale 0 deja la tarea completed y corrió de verdad",
     Effect.gen(function* () {
       const tmp = yield* TestInstance

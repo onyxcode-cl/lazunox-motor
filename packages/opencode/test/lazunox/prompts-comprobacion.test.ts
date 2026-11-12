@@ -50,9 +50,10 @@ const rules = [
   "Fill known details, including today's date for a new letter; mark only unknown details as placeholders.",
   "If you substitute an agent or tool, disclose the substitution and name what you actually used.",
   "Before claiming nothing was found, verify the search scope and filter with a broader check; report limits.",
+  "When transforming an existing file (translation, summary, format or style), write a clearly named new file beside it and keep the original intact unless the user requests in-place changes. Work only on the requested file; preserve figures, currencies, dates and names when translating or summarizing.",
 ]
 
-test("cada modelo recibe una sola copia de las cuatro reglas de comprensión, con coste fijo acotado", () => {
+test("cada modelo recibe una sola copia de las cinco reglas de comprensión, con coste fijo acotado", () => {
   for (const id of [
     "claude-sonnet",
     "gpt-4",
@@ -68,16 +69,18 @@ test("cada modelo recibe una sola copia de las cuatro reglas de comprensión, co
     const prompt = SystemPrompt.provider({ providerID: "test", api: { id } } as Provider.Model).join("\n")
     for (const rule of rules) expect(prompt.split(rule)).toHaveLength(2)
   }
-  expect(rules).toHaveLength(4)
-  expect(Token.estimate("\n" + rules.join("\n"))).toBeLessThanOrEqual(140)
+  expect(rules).toHaveLength(5)
+  expect(Token.estimate("\n" + rules.slice(0, 4).join("\n"))).toBeLessThanOrEqual(140)
+  expect(Token.estimate("\n" + rules[4])).toBeLessThanOrEqual(75)
 })
 
 // Huellas obtenidas de git show 7bac581^:<ruta> (base) y 7bac581:<ruta> (enabled).
 // La prueba no necesita git ni reconstruye el resultado histórico con el código nuevo.
-test("los once textos base son idénticos al padre y por defecto se reproduce 7bac581 byte a byte", async () => {
+test("los once textos base y la selección 1–4 conservan las huellas históricas de 7bac581", async () => {
   for (const [name, hash] of Object.entries(hashes)) {
     const text = await Bun.file(path.resolve(import.meta.dir, `../../src/session/prompt/${name}.txt`)).text()
     expect(new Bun.CryptoHasher("sha256").update(text).digest("hex")).toBe(hash.base)
+    process.env.LAZUNOX_LINEAS_COMPRENSION = "1,2,3,4"
     expect(new Bun.CryptoHasher("sha256").update(Comprension.agregarLineas(text)).digest("hex")).toBe(hash.enabled)
     process.env.LAZUNOX_LINEAS_COMPRENSION = "0"
     expect(Comprension.agregarLineas(text)).toBe(text)
@@ -104,7 +107,7 @@ const routes = [
 ]
 
 for (const preview of ["0", "1"]) {
-  for (const mask of Array.from({ length: 16 }, (_, index) => index)) {
+  for (const mask of Array.from({ length: 2 ** rules.length }, (_, index) => index)) {
     test(`texto de sistema: vistazo=${preview}, subconjunto=${mask}`, async () => {
       const selected = rules.filter((_, index) => (mask & (1 << index)) !== 0)
       process.env.LAZUNOX_VISTAZO_CARPETA = preview
@@ -130,10 +133,18 @@ test("la selección cambia después de importar; vacío/on activan todas, 1 solo
   }
   process.env.LAZUNOX_LINEAS_COMPRENSION = "1"
   expect(Comprension.agregarLineas("base\n")).toBe("base\n\n" + rules[0] + "\n")
-  process.env.LAZUNOX_LINEAS_COMPRENSION = " 4,2,2,desconocido,5 "
+  process.env.LAZUNOX_LINEAS_COMPRENSION = " 4,2,2,desconocido,6 "
   expect(Comprension.agregarLineas("base\n")).toBe("base\n\n" + rules[1] + "\n" + rules[3] + "\n")
   process.env.LAZUNOX_LINEAS_COMPRENSION = "desconocido"
   expect(Comprension.agregarLineas("base\n")).toBe("base\n")
   process.env.LAZUNOX_LINEAS_COMPRENSION = "0"
   expect(Comprension.agregarLineas("base\n")).toBe("base\n")
+})
+
+test("la regla de transformación se activa por defecto, puede seleccionarse sola y 0 la apaga", () => {
+  expect(Comprension.agregarLineas("base")).toContain(rules[4])
+  process.env.LAZUNOX_LINEAS_COMPRENSION = "5"
+  expect(Comprension.agregarLineas("base")).toBe("base\n" + rules[4] + "\n")
+  process.env.LAZUNOX_LINEAS_COMPRENSION = "0"
+  expect(Comprension.agregarLineas("base")).toBe("base")
 })
