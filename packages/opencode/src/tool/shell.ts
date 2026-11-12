@@ -751,6 +751,7 @@ export const ShellTool = Tool.define(
         cwd: string
         env: NodeJS.ProcessEnv
         timeout: number
+        search: boolean
       },
       ctx: Tool.Context,
     ) {
@@ -880,6 +881,9 @@ export const ShellTool = Tool.define(
       ).pipe(Effect.orDie)
 
       const meta: string[] = []
+      if (code !== null && code !== 0) {
+        meta.push(code === 1 && input.search ? "Exit code: 1 (no matches)." : `Exit code: ${code}`)
+      }
       if (expired) {
         meta.push(
           `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
@@ -1055,7 +1059,7 @@ export const ShellTool = Tool.define(
               }
               const timeout = params.timeout ?? defaultTimeoutMs
               const ps = Shell.ps(shell)
-              yield* Effect.scoped(
+              const search = yield* Effect.scoped(
                 Effect.gen(function* () {
                   const tree = yield* Effect.acquireRelease(parse(params.command, ps), (tree) =>
                     Effect.sync(() => tree.delete()),
@@ -1063,6 +1067,20 @@ export const ShellTool = Tool.define(
                   const scan = yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
                   if (!containsPath(cwd, instanceCtx)) scan.dirs.add(cwd)
                   yield* ask(ctx, scan, params)
+                  // Only attribute exit 1 to a search for a single direct command, never a pipeline or script.
+                  const command = tree.rootNode.namedChild(0)
+                  return (
+                    !ps &&
+                    name !== "cmd" &&
+                    !tree.rootNode.hasError &&
+                    tree.rootNode.namedChildCount === 1 &&
+                    command?.type === "command" &&
+                    commands(tree.rootNode).length === 1 &&
+                    tree.rootNode.descendantsOfType("file_redirect").length === 0 &&
+                    ["grep", "rg"].includes(
+                      path.posix.basename(unquote(parts(command)[0]?.text ?? "").replaceAll("\\", "/")),
+                    )
+                  )
                 }),
               )
 
@@ -1140,6 +1158,7 @@ export const ShellTool = Tool.define(
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
+                  search,
                 },
                 ctx,
               )
