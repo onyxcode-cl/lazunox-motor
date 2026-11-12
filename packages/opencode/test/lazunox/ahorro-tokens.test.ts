@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { AhorroTokens } from "../../src/tool/ahorro-tokens"
 import { ShellPrompt } from "../../src/tool/shell/prompt"
 import { ToolSearch } from "../../src/tool/tool-search"
@@ -25,6 +25,10 @@ describe("LAZUNOX_AHORRO_TOKENS", () => {
 
 describe("descripción compacta del shell", () => {
   const previo = process.env.LAZUNOX_AHORRO_TOKENS
+  afterEach(() => {
+    if (previo === undefined) delete process.env.LAZUNOX_AHORRO_TOKENS
+    else process.env.LAZUNOX_AHORRO_TOKENS = previo
+  })
   process.env.LAZUNOX_AHORRO_TOKENS = "0"
   const largo = ShellPrompt.render("bash", "linux", limits, 120000).description
   if (previo === undefined) delete process.env.LAZUNOX_AHORRO_TOKENS
@@ -34,8 +38,21 @@ describe("descripción compacta del shell", () => {
     expect(corto.length).toBeLessThan(largo.length * 0.6)
   })
   test("conserva las reglas que importan", () => {
-    for (const t of ["workdir", "120000ms", "2000 lines", "51200 bytes", "explicitly requested", "force-push", "skip hooks", "NEW commit", "Glob", "Grep", "Read"])
+    for (const t of ["workdir", "120000ms", "2000 lines", "51200 bytes", "explicitly requested", "force-push", "skip hooks", "NEW commit", "Glob", "Grep", "Read", "apply_patch", "heredoc"])
       expect(corto).toContain(t)
+  })
+  test("ambas descripciones permiten programas sin archivo y reservan los cambios de texto a apply_patch", () => {
+    for (const ahorro of ["0", "on"]) {
+      process.env.LAZUNOX_AHORRO_TOKENS = ahorro
+      for (const shell of ["bash", "zsh", "powershell", "pwsh", "cmd"]) {
+        const description = ShellPrompt.render(shell, shell === "bash" || shell === "zsh" ? "linux" : "win32", limits, 1000).description
+        for (const text of ["reading multiple files", "binary and office formats", "calculations and batch processing", "apply_patch", "heredoc", "without saving scripts to disk"])
+          expect(description).toContain(text)
+        expect(description).not.toMatch(/\b(?:Use|with) (?:Edit|Write)\b|\bWrite before\b/)
+        for (const text of ["DO NOT use it for file operations", "Directory Verification", "Before creating files or directories", "DO NOT use newlines to separate commands", "Never separate commands with newlines"])
+          expect(description).not.toContain(text)
+      }
+    }
   })
   test("PowerShell y cmd conservan su guía de encadenado", () => {
     expect(ShellPrompt.renderCompacto("powershell", "win32", limits, 1000)).toContain("does not support it")
