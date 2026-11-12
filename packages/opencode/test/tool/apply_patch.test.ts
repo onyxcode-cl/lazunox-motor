@@ -4,6 +4,7 @@ import * as fs from "fs/promises"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit, Layer, Schema } from "effect"
+import { systemError } from "effect/PlatformError"
 import { ApplyPatchTool } from "../../src/tool/apply_patch"
 import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -87,6 +88,340 @@ const expectFailure = <A, E, R>(effect: Effect.Effect<A, E, R>, message?: string
 const expectReadFailure = (filepath: string) => expectFailure(readText(filepath))
 
 describe("tool.apply_patch freeform", () => {
+  ;[
+    { name: "without final newline", bytes: Buffer.from("photo-0") },
+    { name: "with final newline", bytes: Buffer.from("photo-0\n") },
+    { name: "with BOM and CRLF", bytes: Buffer.from("\ufeffone\r\ntwo") },
+    { name: "binary", bytes: Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]) },
+    { name: "empty", bytes: Buffer.alloc(0) },
+  ].forEach((sample) => {
+    it.instance(
+      `pure move preserves bytes and inode: ${sample.name}`,
+      () =>
+        Effect.gen(function* () {
+          const test = yield* TestInstance
+          const afs = yield* FSUtil.Service
+          const format = yield* Format.Service
+          const lsp = yield* LSP.Service
+          const context = makeCtx()
+          const touched: string[] = []
+          const source = path.join(test.directory, "source.jpg")
+          const target = path.join(test.directory, "nested", "target.jpg")
+          yield* Effect.promise(() => fs.writeFile(source, sample.bytes))
+          const before = yield* Effect.promise(() => fs.stat(source))
+          const result = yield* execute(
+            {
+              patchText: "*** Begin Patch\n*** Update File: source.jpg\n*** Move to: nested/target.jpg\n*** End Patch",
+            },
+            context.ctx,
+          ).pipe(
+            Effect.provideService(FSUtil.Service, {
+              ...afs,
+              readFile: () => Effect.die("pure move must not read bytes"),
+              readFileString: () => Effect.die("pure move must not read text"),
+              writeWithDirs: () => Effect.die("pure move must not write content"),
+              remove: () => Effect.die("pure move must not delete the source separately"),
+            }),
+            Effect.provideService(Format.Service, {
+              ...format,
+              file: () => Effect.die("pure move must not format"),
+            }),
+            Effect.provideService(LSP.Service, {
+              ...lsp,
+              touchFile: (file) =>
+                Effect.sync(() => {
+                  touched.push(file)
+                }),
+            }),
+          )
+          expect(yield* Effect.promise(() => fs.readFile(target))).toEqual(sample.bytes)
+          expect((yield* Effect.promise(() => fs.stat(target))).ino).toBe(before.ino)
+          yield* expectReadFailure(source)
+          expect(context.calls[0].patterns).toEqual(["source.jpg", "nested/target.jpg"])
+          expect(context.calls[0].metadata.files[0]).toMatchObject({
+            type: "move",
+            patch: "",
+            additions: 0,
+            deletions: 0,
+          })
+          expect(result.output).toContain("renombrado de source.jpg a nested/target.jpg, sin cambios de contenido")
+          expect(touched).toEqual([target])
+        }),
+      { git: true },
+    )
+  })
+  ;[
+    { name: "BOM, CRLF and no final newline", bytes: Buffer.from("\ufeffone\r\ntwo") },
+    { name: "binary", bytes: Buffer.from([0xff, 0xd8, 0x00, 0x80, 0xff, 0xd9]) },
+  ].forEach((sample) => {
+    it.instance(`EXDEV moves identical bytes without temporary files: ${sample.name}`, () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const afs = yield* FSUtil.Service
+        const format = yield* Format.Service
+        const source = path.join(test.directory, "source.bin")
+        const target = path.join(test.directory, "nested", "target.bin")
+        yield* afs.writeFile(source, sample.bytes)
+        yield* afs.writeWithDirs(target, "previous destination")
+        yield* execute(
+          { patchText: "*** Begin Patch\n*** Update File: source.bin\n*** Move to: nested/target.bin\n*** End Patch" },
+          makeCtx().ctx,
+        ).pipe(
+          Effect.provideService(FSUtil.Service, {
+            ...afs,
+            rename: (from, to) =>
+              from === source
+                ? Effect.fail(
+                    systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "rename",
+                      cause: Object.assign(new Error("EXDEV"), { code: "EXDEV" }),
+                    }),
+                  )
+                : afs.rename(from, to),
+            readFileString: () => Effect.die("EXDEV must not decode"),
+            writeWithDirs: () => Effect.die("EXDEV must not rewrite text"),
+          }),
+          Effect.provideService(Format.Service, { ...format, file: () => Effect.die("EXDEV must not format") }),
+        )
+        expect(yield* Effect.promise(() => fs.readFile(target))).toEqual(sample.bytes)
+        expect(yield* afs.exists(source)).toBe(false)
+        expect(yield* afs.readDirectory(path.dirname(target))).toEqual(["target.bin"])
+      }),
+    )
+  })
+  ;["copy", "install", "remove"].forEach((failure) => {
+    ;[false, true].forEach((existing) => {
+      it.instance(`EXDEV ${failure} failure rolls back files and directories (existing destination: ${existing})`, () =>
+        Effect.gen(function* () {
+          const test = yield* TestInstance
+          const afs = yield* FSUtil.Service
+          const source = path.join(test.directory, "source.bin")
+          const target = path.join(test.directory, "new", "nested", "target.bin")
+          const bytes = Buffer.from([0xff, 0x00, 0x80, 0x0d, 0x0a])
+          yield* afs.writeFile(source, bytes)
+          if (existing) yield* afs.writeWithDirs(target, "previous destination")
+          const before = yield* afs.readDirectory(test.directory)
+          const error = systemError({
+            _tag: "PermissionDenied",
+            module: "FileSystem",
+            method: failure,
+            description: "EACCES",
+          })
+          yield* expectFailure(
+            execute(
+              {
+                patchText:
+                  "*** Begin Patch\n*** Update File: source.bin\n*** Move to: new/nested/target.bin\n*** End Patch",
+              },
+              makeCtx().ctx,
+            ).pipe(
+              Effect.provideService(FSUtil.Service, {
+                ...afs,
+                rename: (from, to) => {
+                  if (from === source)
+                    return Effect.fail(
+                      systemError({
+                        _tag: "Unknown",
+                        module: "FileSystem",
+                        method: "rename",
+                        cause: Object.assign(new Error("EXDEV"), { code: "EXDEV" }),
+                      }),
+                    )
+                  if (failure === "install" && path.basename(from) === "content") return Effect.fail(error)
+                  return afs.rename(from, to)
+                },
+                copyFile: (from, to) =>
+                  failure === "copy"
+                    ? afs.writeFile(to, bytes.subarray(0, 2)).pipe(Effect.andThen(Effect.fail(error)))
+                    : afs.copyFile(from, to),
+                remove: (file, options) =>
+                  failure === "remove" && file === source ? Effect.fail(error) : afs.remove(file, options),
+              }),
+            ),
+            "EACCES",
+          )
+          expect(yield* Effect.promise(() => fs.readFile(source))).toEqual(bytes)
+          expect(yield* afs.readDirectory(test.directory)).toEqual(before)
+          if (!existing) {
+            expect(yield* afs.exists(path.join(test.directory, "new"))).toBe(false)
+            return
+          }
+          expect(yield* readText(target)).toBe("previous destination")
+          expect(yield* afs.readDirectory(path.dirname(target))).toEqual(["target.bin"])
+        }),
+      )
+    })
+  })
+  ;["EPERM", "EACCES"].forEach((code) => {
+    it.instance(`${code} never falls back and removes newly created parents`, () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const afs = yield* FSUtil.Service
+        yield* afs.writeFileString(path.join(test.directory, "source.txt"), "unchanged")
+        yield* expectFailure(
+          execute(
+            {
+              patchText:
+                "*** Begin Patch\n*** Update File: source.txt\n*** Move to: new/nested/target.txt\n*** End Patch",
+            },
+            makeCtx().ctx,
+          ).pipe(
+            Effect.provideService(FSUtil.Service, {
+              ...afs,
+              rename: () =>
+                Effect.fail(
+                  systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    description: code,
+                    cause: Object.assign(new Error(code), { code }),
+                  }),
+                ),
+              copyFile: () => Effect.die("permission errors must not trigger copying"),
+            }),
+          ),
+          `FileSystem.rename: ${code}`,
+        )
+        expect(yield* readText(path.join(test.directory, "source.txt"))).toBe("unchanged")
+        expect(yield* afs.exists(path.join(test.directory, "new"))).toBe(false)
+      }),
+    )
+  })
+  ;["", "\n@@\n-old\n+new"].forEach((chunks) => {
+    it.instance(`directory move destination rejects the whole patch before writes (chunks: ${!!chunks})`, () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const afs = yield* FSUtil.Service
+        const context = makeCtx()
+        yield* afs.writeFileString(path.join(test.directory, "first.txt"), "first\n")
+        yield* afs.writeFileString(path.join(test.directory, "source.txt"), "old\n")
+        yield* afs.makeDirectory(path.join(test.directory, "target"))
+        yield* expectFailure(
+          execute(
+            {
+              patchText: `*** Begin Patch\n*** Update File: first.txt\n@@\n-first\n+changed\n*** Add File: new/added.txt\n+added\n*** Update File: source.txt\n*** Move to: target${chunks}\n*** End Patch`,
+            },
+            context.ctx,
+          ),
+          "Move destination is a directory",
+        )
+        expect(yield* readText(path.join(test.directory, "first.txt"))).toBe("first\n")
+        expect(yield* readText(path.join(test.directory, "source.txt"))).toBe("old\n")
+        expect(yield* afs.exists(path.join(test.directory, "new"))).toBe(false)
+        expect(yield* afs.readDirectory(path.join(test.directory, "target"))).toEqual([])
+        expect(context.calls).toHaveLength(0)
+      }),
+    )
+  })
+
+  it.instance("failed pure rename keeps the source and existing destination intact", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const source = path.join(test.directory, "source.txt")
+      const target = path.join(test.directory, "target")
+      yield* writeText(source, "unchanged")
+      yield* makeDir(target)
+      yield* writeText(path.join(target, "keep.txt"), "keep")
+      yield* expectFailure(
+        execute(
+          { patchText: "*** Begin Patch\n*** Update File: source.txt\n*** Move to: target\n*** End Patch" },
+          makeCtx().ctx,
+        ),
+        "Move destination is a directory",
+      )
+      expect(yield* readText(source)).toBe("unchanged")
+      expect(yield* Effect.promise(() => fs.readdir(target))).toEqual(["keep.txt"])
+      expect(yield* readText(path.join(target, "keep.txt"))).toBe("keep")
+    }),
+  )
+
+  it.instance("denied pure rename leaves no copy and retains the app permission error", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32" || process.getuid?.() === 0) return
+      const test = yield* TestInstance
+      const source = path.join(test.directory, "locked", "source.txt")
+      const target = path.join(test.directory, "target.txt")
+      yield* makeDir(path.dirname(source))
+      yield* writeText(source, "unchanged")
+      yield* Effect.promise(() => fs.chmod(path.dirname(source), 0o555))
+      const exit = yield* Effect.exit(
+        execute(
+          { patchText: "*** Begin Patch\n*** Update File: locked/source.txt\n*** Move to: target.txt\n*** End Patch" },
+          makeCtx().ctx,
+        ),
+      ).pipe(Effect.ensuring(Effect.promise(() => fs.chmod(path.dirname(source), 0o755))))
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        expect(Cause.pretty(exit.cause)).toMatch(/FileSystem\.rename/)
+        expect(Cause.pretty(exit.cause)).toMatch(/EPERM|EACCES/)
+      }
+      expect(yield* readText(source)).toBe("unchanged")
+      yield* expectReadFailure(target)
+    }),
+  )
+
+  it.instance(
+    "pure move still requests permission for a protected destination",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const context = makeCtx()
+        yield* writeText(path.join(test.directory, "source.json"), '{"renamed":true}')
+        yield* makeDir(path.join(test.directory, "sub"))
+        yield* writeText(path.join(test.directory, "sub", "opencode.json"), "{}")
+        yield* execute(
+          { patchText: "*** Begin Patch\n*** Update File: source.json\n*** Move to: sub/opencode.json\n*** End Patch" },
+          context.ctx,
+        )
+        expect(context.calls[0].patterns).toEqual(["source.json", "sub/opencode.json"])
+        expect(yield* readText(path.join(test.directory, "sub", "opencode.json"))).toBe('{"renamed":true}')
+      }),
+    { git: true },
+  )
+
+  it.instance("denied edit permission prevents pure rename", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* writeText(path.join(test.directory, "source.txt"), "unchanged")
+      yield* expectFailure(
+        execute(
+          { patchText: "*** Begin Patch\n*** Update File: source.txt\n*** Move to: target.txt\n*** End Patch" },
+          { ...baseCtx, ask: () => Effect.die("edit denied") },
+        ),
+        "edit denied",
+      )
+      expect(yield* readText(path.join(test.directory, "source.txt"))).toBe("unchanged")
+      yield* expectReadFailure(path.join(test.directory, "target.txt"))
+    }),
+  )
+
+  it.instance("formatter controls line endings and final newline while BOM stays synchronized", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const format = yield* Format.Service
+      const target = path.join(test.directory, "style.txt")
+      yield* writeText(target, "\ufeffone\r\ntwo\r\nlast")
+      yield* execute(
+        { patchText: "*** Begin Patch\n*** Update File: style.txt\n@@\n-one\n+ONE\n two\n last\n*** End Patch" },
+        makeCtx().ctx,
+      ).pipe(
+        Effect.provideService(Format.Service, {
+          ...format,
+          file: (file) =>
+            Effect.gen(function* () {
+              expect(yield* readText(file)).toBe("\ufeffONE\r\ntwo\r\nlast")
+              yield* writeText(file, "ONE\ntwo\nlast\n")
+              return true
+            }),
+        }),
+      )
+      expect(yield* readText(target)).toBe("\ufeffONE\ntwo\nlast\n")
+    }),
+  )
+
   it.live("requires patchText", () =>
     Effect.gen(function* () {
       const { ctx } = makeCtx()
@@ -422,7 +757,10 @@ describe("tool.apply_patch freeform", () => {
 
       const patchText = "*** Begin Patch\n*** Update File: modify.txt\n@@\n-missing\n+changed\n*** End Patch"
 
-      yield* expectFailure(execute({ patchText }, ctx), "apply_patch verification failed")
+      yield* expectFailure(
+        execute({ patchText }, ctx),
+        "Re-read the target file and rebuild this hunk using its current contents before retrying.",
+      )
       expect(yield* readText(target)).toBe("line1\nline2\n")
     }),
   )

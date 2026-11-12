@@ -223,6 +223,25 @@ describe("7.8 edit conserva los finales por región", () => {
 })
 
 describe("7.8 apply_patch conserva CRLF/LF", () => {
+  ;["utf8", "utf16le"].forEach((encoding) => {
+    it.instance(`mover con cambios conserva BOM, CRLF y falta de salto final (${encoding})`, () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const original = path.join(test.directory, "original.txt")
+        const target = path.join(test.directory, "destino.txt")
+        yield* bytes(original, Buffer.from("\ufeffuno\r\ndos\r\nfinal", encoding === "utf8" ? "utf8" : "utf16le"))
+        yield* patch(
+          "*** Begin Patch\n*** Update File: original.txt\n*** Move to: destino.txt\n@@\n-uno\n+UNO\n dos\n final\n*** End Patch",
+        )
+        expect(yield* leer(target)).toEqual(
+          Buffer.from("\ufeffUNO\r\ndos\r\nfinal", encoding === "utf8" ? "utf8" : "utf16le"),
+        )
+        const afs = yield* FSUtil.Service
+        expect(yield* afs.exists(original)).toBe(false)
+      }),
+    )
+  })
+
   it.instance("archivo CRLF: las líneas nuevas salen en CRLF", () =>
     Effect.gen(function* () {
       const p = path.join((yield* TestInstance).directory, "crlf.txt")

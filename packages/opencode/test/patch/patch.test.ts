@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Effect } from "effect"
+import { Effect, Exit } from "effect"
+import { systemError } from "effect/PlatformError"
 import * as fs from "fs/promises"
 import * as path from "path"
 import { tmpdir } from "os"
@@ -140,6 +141,113 @@ PATCH`
   })
 
   describe("applyPatch", () => {
+    ;[false, true].forEach((failCopy) => {
+      it.live(`direct EXDEV move preserves binary bytes and cleans up (copy failure: ${failCopy})`, () =>
+        Effect.gen(function* () {
+          const afs = yield* FSUtil.Service
+          const source = path.join(tempDir, "source.bin")
+          const target = path.join(tempDir, "new", "nested", "target.bin")
+          const bytes = Buffer.from([0xff, 0x00, 0x80, 0x0d, 0x0a])
+          yield* afs.writeFile(source, bytes)
+          const exit = yield* Patch.applyPatch(
+            `*** Begin Patch\n*** Update File: ${source}\n*** Move to: ${target}\n*** End Patch`,
+          ).pipe(
+            Effect.provideService(FSUtil.Service, {
+              ...afs,
+              rename: (from, to) =>
+                from === source
+                  ? Effect.fail(
+                      systemError({
+                        _tag: "Unknown",
+                        module: "FileSystem",
+                        method: "rename",
+                        cause: Object.assign(new Error("EXDEV"), { code: "EXDEV" }),
+                      }),
+                    )
+                  : afs.rename(from, to),
+              copyFile: (from, to) =>
+                failCopy
+                  ? afs.writeFile(to, bytes.subarray(0, 2)).pipe(
+                      Effect.andThen(
+                        Effect.fail(
+                          systemError({
+                            _tag: "PermissionDenied",
+                            module: "FileSystem",
+                            method: "copyFile",
+                            description: "EACCES",
+                          }),
+                        ),
+                      ),
+                    )
+                  : afs.copyFile(from, to),
+              readFileString: () => Effect.die("EXDEV must not decode"),
+              writeWithDirs: () => Effect.die("EXDEV must not rewrite text"),
+            }),
+            Effect.exit,
+          )
+          expect(Exit.isFailure(exit)).toBe(failCopy)
+          expect(yield* Effect.promise(() => fs.readFile(failCopy ? source : target))).toEqual(bytes)
+          expect(yield* afs.exists(failCopy ? path.join(tempDir, "new") : source)).toBe(false)
+          expect(yield* afs.readDirectory(failCopy ? tempDir : path.dirname(target))).toEqual([
+            failCopy ? "source.bin" : "target.bin",
+          ])
+        }),
+      )
+    })
+    ;["", "\n@@\n-old\n+new"].forEach((chunks) => {
+      it.live(`directory move destination fails preflight in direct and verified paths (chunks: ${!!chunks})`, () =>
+        Effect.gen(function* () {
+          const afs = yield* FSUtil.Service
+          const first = path.join(tempDir, "first.txt")
+          const source = path.join(tempDir, "source.txt")
+          const target = path.join(tempDir, "target")
+          yield* afs.writeFileString(first, "first\n")
+          yield* afs.writeFileString(source, "old\n")
+          yield* afs.makeDirectory(target)
+          const patchText = `*** Begin Patch\n*** Update File: ${first}\n@@\n-first\n+changed\n*** Add File: ${tempDir}/new/added.txt\n+added\n*** Update File: ${source}\n*** Move to: ${target}${chunks}\n*** End Patch`
+          const verified = yield* Patch.maybeParseApplyPatchVerified(["apply_patch", patchText], tempDir)
+          expect(verified.type).toBe(Patch.MaybeApplyPatchVerified.CorrectnessError)
+          if (verified.type === Patch.MaybeApplyPatchVerified.CorrectnessError) {
+            expect(verified.error.message).toContain("Move destination is a directory")
+          }
+          expect(Exit.isFailure(yield* Effect.exit(Patch.applyPatch(patchText)))).toBe(true)
+          expect(yield* afs.readFileString(first)).toBe("first\n")
+          expect(yield* afs.readFileString(source)).toBe("old\n")
+          expect(yield* afs.exists(path.join(tempDir, "new"))).toBe(false)
+          expect(yield* afs.readDirectory(target)).toEqual([])
+        }),
+      )
+    })
+
+    it.live("pure binary move and verified parse never read the source", () =>
+      Effect.gen(function* () {
+        const afs = yield* FSUtil.Service
+        const source = path.join(tempDir, "source.bin")
+        const target = path.join(tempDir, "nested", "target.bin")
+        const bytes = Buffer.from([0xff, 0x00, 0x80, 0x0d, 0x0a])
+        yield* Effect.promise(() => fs.writeFile(source, bytes))
+        const patchText = `*** Begin Patch\n*** Update File: ${source}\n*** Move to: ${target}\n*** End Patch`
+        yield* Effect.gen(function* () {
+          const verified = yield* Patch.maybeParseApplyPatchVerified(["apply_patch", patchText], tempDir)
+          expect(verified.type).toBe(Patch.MaybeApplyPatchVerified.Body)
+          if (verified.type === Patch.MaybeApplyPatchVerified.Body) {
+            expect(verified.action.changes.get(target)).toEqual({ type: "move", move_path: target })
+          }
+          expect((yield* Patch.applyPatch(patchText)).modified).toEqual([target])
+        }).pipe(
+          Effect.provideService(FSUtil.Service, {
+            ...afs,
+            readFile: () => Effect.die("pure move must not read"),
+            readFileString: () => Effect.die("pure move must not decode"),
+            writeWithDirs: () => Effect.die("pure move must not rewrite"),
+            remove: () => Effect.die("pure move must not remove separately"),
+          }),
+        )
+        expect(yield* Effect.promise(() => fs.readFile(target))).toEqual(bytes)
+        expect(yield* afs.exists(source)).toBe(false)
+      }),
+    )
+
     it.live("should add a new file", () =>
       Effect.gen(function* () {
         const patchText = `*** Begin Patch
@@ -317,6 +425,41 @@ PATCH`
   })
 
   describe("edge cases", () => {
+    test.each([
+      { original: "first\nlast", patch: "@@\n-first\n+FIRST", expected: "FIRST\nlast" },
+      { original: "first\nlast", patch: "@@\n-first\n+FIRST\n last", expected: "FIRST\nlast" },
+      { original: "first\nlast", patch: "@@\n first\n+middle\n last", expected: "first\nmiddle\nlast" },
+      { original: "first\nlast", patch: "@@\n-last\n+LAST", expected: "first\nLAST\n" },
+      { original: "first\nlast", patch: "@@\n+extra", expected: "first\nlast\nextra\n" },
+      { original: "first\nlast", patch: "@@\n-last", expected: "first\n" },
+      { original: "last", patch: "@@\n-last", expected: "" },
+      { original: "first\nlast\n\n", patch: "@@\n-first\n+FIRST", expected: "FIRST\nlast\n\n" },
+      { original: "\ufefffirst\r\nlast", patch: "@@\n-first\n+FIRST\n last", expected: "FIRST\r\nlast" },
+      { original: "first\r\nlast\r\n", patch: "@@\n-first\n+FIRST", expected: "FIRST\r\nlast\r\n" },
+      { original: "first\nsecond\r\nlast", patch: "@@\n-first\n+FIRST", expected: "FIRST\nsecond\r\nlast" },
+      { original: "first\nlast", patch: "", expected: "first\nlast" },
+      { original: "", patch: "", expected: "" },
+    ])("preserves line endings unless the last line changes: %j", (sample) => {
+      const parsed = Patch.parsePatch(`*** Begin Patch\n*** Update File: file.txt\n${sample.patch}\n*** End Patch`)
+      const hunk = parsed.hunks[0]
+      if (hunk.type !== "update") throw new Error("expected update")
+      const result = Patch.deriveNewContentsFromChunks(hunk.path, hunk.chunks, sample.original)
+      expect(result.content).toBe(sample.expected)
+      expect(result.bom).toBe(sample.original.startsWith("\ufeff"))
+    })
+
+    test.each(["@@ missing\n-first\n+FIRST", "@@\n-missing\n+FIRST"])(
+      "mismatched context directs the model to re-read: %s",
+      (chunk) => {
+        const parsed = Patch.parsePatch(`*** Begin Patch\n*** Update File: file.txt\n${chunk}\n*** End Patch`)
+        const hunk = parsed.hunks[0]
+        if (hunk.type !== "update") throw new Error("expected update")
+        expect(() => Patch.deriveNewContentsFromChunks(hunk.path, hunk.chunks, "first\nlast")).toThrow(
+          "Re-read the target file and rebuild this hunk using its current contents before retrying.",
+        )
+      },
+    )
+
     it.live("should handle empty files", () =>
       Effect.gen(function* () {
         const emptyFile = path.join(tempDir, "empty.txt")
