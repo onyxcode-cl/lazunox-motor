@@ -29,11 +29,6 @@ export const GrepTool = Tool.define(
       parameters: Parameters,
       execute: (params: { pattern: string; path?: string; include?: string }, ctx: Tool.Context) =>
         Effect.gen(function* () {
-          const empty = {
-            title: params.pattern,
-            metadata: { matches: 0, truncated: false },
-            output: "No files found",
-          }
           if (!params.pattern) {
             throw new Error("pattern is required")
           }
@@ -60,6 +55,11 @@ export const GrepTool = Tool.define(
           })
 
           const search = FSUtil.resolve(requested)
+          const empty = {
+            title: params.pattern,
+            metadata: { matches: 0, truncated: false },
+            output: `No content matches for pattern ${JSON.stringify(params.pattern)} in ${JSON.stringify(requested)}${params.include ? ` (include: ${JSON.stringify(params.include)})` : ""}.`,
+          }
           const info = yield* fs.stat(search).pipe(Effect.catch(() => Effect.succeed(undefined)))
           const cwd = info?.type === "Directory" ? search : path.dirname(search)
           const result = yield* ripgrep.grep({

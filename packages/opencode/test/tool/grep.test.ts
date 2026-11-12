@@ -110,7 +110,23 @@ describe("tool.grep", () => {
         ctx,
       )
       expect(result.metadata.matches).toBe(0)
-      expect(result.output).toBe("No files found")
+      expect(result.output).toBe(
+        `No content matches for pattern "xyznonexistentpatternxyz123" in ${JSON.stringify(test.directory)}.`,
+      )
+    }),
+  )
+
+  it.instance("describes the default scope and include filter when no content matches", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "test.txt"), "hello world"))
+      const info = yield* GrepTool
+      const grep = yield* info.init()
+      const result = yield* grep.execute({ pattern: 'missing "phrase"', include: "*.ts" }, ctx)
+      expect(result.metadata).toEqual({ matches: 0, truncated: false })
+      expect(result.output).toBe(
+        `No content matches for pattern ${JSON.stringify('missing "phrase"')} in ${JSON.stringify(test.directory)} (include: "*.ts").`,
+      )
     }),
   )
 

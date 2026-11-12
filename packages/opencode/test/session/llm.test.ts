@@ -2099,6 +2099,38 @@ describe("session.llm.stream", () => {
                 },
               },
               {
+                id: "p_grep",
+                sessionID,
+                messageID: "msg_call",
+                type: "tool",
+                tool: "grep",
+                callID: "toolu_no_matches",
+                state: {
+                  status: "completed",
+                  input: { pattern: "missing", path: "/root" },
+                  output: 'No content matches for pattern "missing" in "/root".',
+                  metadata: { matches: 0, truncated: false },
+                  title: "missing",
+                  time: { start: 12, end: 13 },
+                },
+              },
+              {
+                id: "p_shell",
+                sessionID,
+                messageID: "msg_call",
+                type: "tool",
+                tool: "shell",
+                callID: "toolu_exit_code",
+                state: {
+                  status: "completed",
+                  input: { command: "exit 42" },
+                  output: "(no output)\n\n<shell_metadata>\nExit code: 42\n</shell_metadata>",
+                  metadata: { exit: 42 },
+                  title: "exit 42",
+                  time: { start: 12, end: 13 },
+                },
+              },
+              {
                 id: "p_text",
                 sessionID,
                 messageID: "msg_call",
@@ -2127,6 +2159,16 @@ describe("session.llm.stream", () => {
             glob: tool({
               description: "Stub glob tool",
               inputSchema: z.object({ pattern: z.string(), path: z.string().optional() }),
+              execute: async () => ({ output: "stub" }),
+            }),
+            grep: tool({
+              description: "Stub grep tool",
+              inputSchema: z.object({ pattern: z.string(), path: z.string().optional() }),
+              execute: async () => ({ output: "stub" }),
+            }),
+            shell: tool({
+              description: "Stub shell tool",
+              inputSchema: z.object({ command: z.string() }),
               execute: async () => ({ output: "stub" }),
             }),
           },
@@ -2159,12 +2201,34 @@ describe("session.llm.stream", () => {
             name: "glob",
             input: { pattern: "**/*.pdf", path: "/root" },
           },
+          {
+            type: "tool_use",
+            id: "toolu_no_matches",
+            name: "grep",
+            input: { pattern: "missing", path: "/root" },
+          },
+          {
+            type: "tool_use",
+            id: "toolu_exit_code",
+            name: "shell",
+            input: { command: "exit 42" },
+          },
         ])
         expect(messages[toolUseIndex + 1]).toMatchObject({
           role: "user",
           content: [
             { type: "tool_result", tool_use_id: "toolu_01N8mDEzG8DSTs7UPHFtmgCT", content: "<path>/root</path>" },
             { type: "tool_result", tool_use_id: "toolu_01APxrADs7VozN8uWzw9WwHr", content: "No files found" },
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_no_matches",
+              content: 'No content matches for pattern "missing" in "/root".',
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_exit_code",
+              content: "(no output)\n\n<shell_metadata>\nExit code: 42\n</shell_metadata>",
+            },
           ],
         })
       }),
