@@ -87,22 +87,18 @@ function chainGuidance(name: string) {
     return "If the commands depend on each other and must run sequentially, avoid '&&' in this shell because Windows PowerShell (5.1) does not support it. Use PowerShell conditionals such as `cmd1; if ($?) { cmd2 }` when later commands must depend on earlier success."
   }
   if (PS.has(name)) {
-    return "If the commands depend on each other and must run sequentially, use a single bash tool call with '&&' to chain them together (e.g., `git add . && git commit -m \"message\" && git push`). For instance, if one operation must complete before another starts (like New-Item before Copy-Item, Write before bash for git operations, or git add before git commit), run these operations sequentially instead."
+    return "If the commands depend on each other and must run sequentially, use a single bash tool call with '&&' to chain them together (e.g., `git add . && git commit -m \"message\" && git push`). For instance, if one operation must complete before another starts (like New-Item before Copy-Item, or git add before git commit), run these operations sequentially instead."
   }
   if (CMD.has(name)) {
     return "If the commands depend on each other and must run sequentially, use a single bash tool call with `&&` to chain them together (e.g., `mkdir out && dir out`). For instance, if one operation must complete before another starts, run these operations sequentially instead."
   }
-  return "If the commands depend on each other and must run sequentially, use a single Bash call with '&&' to chain them together (e.g., `git add . && git commit -m \"message\" && git push`). For instance, if one operation must complete before another starts (like mkdir before cp, Write before Bash for git operations, or git add before git commit), run these operations sequentially instead."
+  return "If the commands depend on each other and must run sequentially, use a single Bash call with '&&' to chain them together (e.g., `git add . && git commit -m \"message\" && git push`). For instance, if one operation must complete before another starts (like mkdir before cp, or git add before git commit), run these operations sequentially instead."
 }
 
 function bashCommandSection(chain: string, limits: Limits, defaultTimeoutMs: number) {
   return `Before executing the command, please follow these steps:
 
-1. Directory Verification:
-   - If the command will create new directories or files, first use \`ls\` to verify the parent directory exists and is the correct location
-   - For example, before running "mkdir foo/bar", first use \`ls foo\` to check that "foo" exists and is the intended parent directory
-
-2. Command Execution:
+Command Execution:
    - Always quote file paths that contain spaces with double quotes (e.g., rm "path with spaces/file.txt")
    - Examples of proper quoting:
      - mkdir "/Users/name/My Documents" (correct)
@@ -117,18 +113,13 @@ Usage notes:
   - You can specify an optional timeout in milliseconds. If not specified, commands will time out after ${defaultTimeoutMs}ms.
   - If the output exceeds ${limits.maxLines} lines or ${limits.maxBytes} bytes, it will be truncated and the full output will be written to a file. You can use Read with offset/limit to read specific sections or Grep to search the full content. Do NOT use \`head\`, \`tail\`, or other truncation commands to limit output; the full output will already be captured to a file for more precise searching.
 
-  - Avoid using Bash with the \`find\`, \`grep\`, \`cat\`, \`head\`, \`tail\`, \`sed\`, \`awk\`, or \`echo\` commands, unless explicitly instructed or when these commands are truly necessary for the task. Instead, always prefer using the dedicated tools for these commands:
-    - File search: Use Glob (NOT find or ls)
-    - Content search: Use Grep (NOT grep or rg)
-    - Read files: Use Read (NOT cat/head/tail)
-    - Edit files: Use Edit (NOT sed/awk)
-    - Write files: Use Write (NOT echo >/cat <<EOF)
-    - Communication: Output text directly (NOT echo/printf)
+  - Prefer Glob for file search, Grep for content search, and Read for a single text file.
+  - Communicate with plain output, not shell output commands.
   - When issuing multiple commands:
     - If the commands are independent and can run in parallel, make multiple bash tool calls in a single message. For example, if you need to run "git status" and "git diff", send a single message with two bash tool calls in parallel.
     - ${chain}
     - Use ';' only when you need to run commands sequentially but don't care if earlier commands fail
-    - DO NOT use newlines to separate commands (newlines are ok in quoted strings)
+    - Use newlines only inside quoted strings or heredoc/here-string bodies
   - AVOID using \`cd <directory> && <command>\`. Use the \`workdir\` parameter to change directories instead.
     <good-example>
     Use workdir="/foo/bar" with command: pytest tests
@@ -149,11 +140,7 @@ function powershellCommandSection(
 
 Before executing the command, please follow these steps:
 
-1. Directory Verification:
-   - If the command will create new directories or files, first use \`Test-Path -LiteralPath <parent>\` to verify the parent directory exists and is the correct location
-   - For example, before creating \`foo${pathSep}bar\`, first use \`Test-Path -LiteralPath "foo"\` to check that \`foo\` exists and is the intended parent directory
-
-2. Command Execution:
+Command Execution:
    - Always quote file paths that contain spaces with double quotes (e.g., Remove-Item -LiteralPath "path with spaces${pathSep}file.txt")
    - Examples of proper quoting:
      - New-Item -ItemType Directory -Path "My Documents" (correct)
@@ -168,18 +155,13 @@ Usage notes:
   - You can specify an optional timeout in milliseconds. If not specified, commands will time out after ${defaultTimeoutMs}ms.
   - If the output exceeds ${limits.maxLines} lines or ${limits.maxBytes} bytes, it will be truncated and the full output will be written to a file. You can use Read with offset/limit to read specific sections or Grep to search the full content. Do NOT use \`Select-Object -First\`, \`Select-Object -Last\`, or other truncation commands to limit output; the full output will already be captured to a file for more precise searching.
 
-  - Avoid using Shell with PowerShell file/content cmdlets unless explicitly instructed or when these cmdlets are truly necessary for the task. Instead, always prefer using the dedicated tools for these commands:
-    - File search: Use Glob (NOT Get-ChildItem)
-    - Content search: Use Grep (NOT Select-String)
-    - Read files: Use Read (NOT Get-Content)
-    - Edit files: Use Edit (NOT Set-Content)
-    - Write files: Use Write (NOT Set-Content/Out-File or here-strings)
-    - Communication: Output text directly (NOT Write-Output/Write-Host)
+  - Prefer Glob for file search, Grep for content search, and Read for a single text file.
+  - Communicate with plain output, not shell output commands.
   - When issuing multiple commands:
     - If the commands are independent and can run in parallel, make multiple bash tool calls in a single message. For example, if you need to run "git status" and "git diff", send a single message with two bash tool calls in parallel.
     - ${chain}
     - Use \`;\` only when you need to run commands sequentially but don't care if earlier commands fail
-    - DO NOT use newlines to separate commands (newlines are ok in quoted strings)
+    - Use newlines only inside quoted strings or heredoc/here-string bodies
   - AVOID changing directories inside the command. Use the \`workdir\` parameter to change directories instead.
     <good-example>
     Use workdir="project${pathSep}subdir" with command: pytest tests
@@ -198,11 +180,7 @@ function cmdCommandSection(chain: string, limits: Limits, defaultTimeoutMs: numb
 
 Before executing the command, please follow these steps:
 
-1. Directory Verification:
-   - If the command will create new directories or files, first use \`if exist\` to verify the parent directory exists and is the correct location
-   - For example, before creating \`foo\\bar\`, first use \`if exist "foo\\" dir "foo"\` to check that \`foo\` exists and is the intended parent directory
-
-2. Command Execution:
+Command Execution:
    - Always quote file paths that contain spaces with double quotes (e.g., del "path with spaces\\file.txt")
    - Examples of proper quoting:
      - mkdir "My Documents" (correct)
@@ -217,18 +195,13 @@ Usage notes:
   - You can specify an optional timeout in milliseconds. If not specified, commands will time out after ${defaultTimeoutMs}ms.
   - If the output exceeds ${limits.maxLines} lines or ${limits.maxBytes} bytes, it will be truncated and the full output will be written to a file. You can use Read with offset/limit to read specific sections or Grep to search the full content. Do NOT use \`more\` or other pagination commands to limit output; the full output will already be captured to a file for more precise searching.
 
-  - Avoid using Shell with cmd.exe file/content commands unless explicitly instructed or when these commands are truly necessary for the task. Instead, always prefer using the dedicated tools for these commands:
-    - File search: Use Glob (NOT dir /s)
-    - Content search: Use Grep (NOT findstr)
-    - Read files: Use Read (NOT type)
-    - Edit files: Use Edit (NOT copy)
-    - Write files: Use Write (NOT echo > file)
-    - Communication: Output text directly (NOT echo)
+  - Prefer Glob for file search, Grep for content search, and Read for a single text file.
+  - Communicate with plain output, not shell output commands.
   - When issuing multiple commands:
     - If the commands are independent and can run in parallel, make multiple bash tool calls in a single message. For example, if you need to run "dir" and "where cmd", send a single message with two bash tool calls in parallel.
     - ${chain}
     - Use \`&\` only when you need to run commands sequentially but don't care if earlier commands fail
-    - DO NOT use newlines to separate commands (newlines are ok in quoted strings)
+    - Use newlines only inside quoted strings or heredoc/here-string bodies
   - AVOID changing directories inside the command. Use the \`workdir\` parameter to change directories instead.
     <good-example>
     Use workdir="project\\subdir" with command: dir
@@ -294,15 +267,15 @@ function profile(name: string, platform: NodeJS.Platform, limits: Limits, defaul
 export function renderCompacto(name: string, platform: NodeJS.Platform, limits: Limits, defaultTimeoutMs: number) {
   const ps = PS.has(name)
   const cmd = CMD.has(name)
-  const chain = ps || cmd ? chainGuidance(name) : "Dependent commands: chain them with '&&' in ONE call; use ';' only when earlier failures don't matter. Never separate commands with newlines."
+  const chain = ps || cmd ? chainGuidance(name) : "Dependent commands: chain them with '&&' in ONE call; use ';' only when earlier failures don't matter. Use newlines only inside quoted strings or heredoc/here-string bodies."
   const nombre = ps ? shellDisplayName(name) : cmd ? "cmd.exe" : "bash"
   return `Executes a ${nombre} command in a persistent shell session (OS: ${platform}, shell: ${name}).
 
 Runs in the current working directory; use the \`workdir\` parameter instead of \`cd <dir> && <command>\`. ${recorteActivo("cache") ? "Temporary work outside the workspace: use the temporary directory named in <env>." : `Use \`${Global.Path.tmp}\` for temporary work outside the workspace (it already exists and is pre-approved for external directory access).`}
 
-IMPORTANT: for terminal operations (git, npm, docker, tests...). DO NOT use it for file operations: read with Read, search with Glob/Grep, edit with Edit, write with Write; talk to the user with plain output, not echo.${ps ? `\n\n${powershellNotes(name)}` : ""}
+IMPORTANT: Use this tool for terminal operations (git, npm, docker, tests), reading multiple files together, binary and office formats, calculations and batch processing. Use \`apply_patch\` to create or change text files; do not rewrite them through shell commands. Run one-off programs from stdin (heredoc in POSIX shells, here-string in PowerShell), without saving scripts to disk. Prefer Read for a single text file and Glob/Grep for search. Communicate with plain output, not echo.${ps ? `\n\n${powershellNotes(name)}` : ""}
 
-- Always quote paths that contain spaces. Before creating files or directories, use \`ls\` to check the parent exists.
+- Always quote paths that contain spaces.
 - Optional timeout in ms; if not specified, commands will time out after ${defaultTimeoutMs}ms.
 - Output over ${limits.maxLines} lines or ${limits.maxBytes} bytes is truncated and the full output is saved to a file: read it with Read (offset/limit) or Grep; do NOT pipe through head/tail.
 - Independent commands go in separate tool calls of one message. ${chain}
