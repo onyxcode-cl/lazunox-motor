@@ -50,7 +50,7 @@ const rules = [
   "Fill known details, including today's date for a new letter; mark only unknown details as placeholders.",
   "If you substitute an agent or tool, disclose the substitution and name what you actually used.",
   "Before claiming nothing was found, verify the search scope and filter with a broader check; report limits.",
-  "When transforming an existing file (translation, summary, format or style), write a clearly named new file beside it and keep the original intact unless the user requests in-place changes. Work only on the requested file; preserve figures, currencies, dates and names when translating or summarizing.",
+  "When transforming an existing file (translation, summary, format or style), write a clearly named new file beside it and keep the original intact unless the user requests in-place changes; renaming, moving, sorting or dating files is in-place work, leave no copies. Work only on the requested file; preserve figures, currencies, dates and names when translating or summarizing.",
 ]
 
 test("cada modelo recibe una sola copia de las cinco reglas de comprensión, con coste fijo acotado", () => {
@@ -71,7 +71,7 @@ test("cada modelo recibe una sola copia de las cinco reglas de comprensión, con
   }
   expect(rules).toHaveLength(5)
   expect(Token.estimate("\n" + rules.slice(0, 4).join("\n"))).toBeLessThanOrEqual(140)
-  expect(Token.estimate("\n" + rules[4])).toBeLessThanOrEqual(75)
+  expect(Token.estimate("\n" + rules[4])).toBeLessThanOrEqual(100)
 })
 
 // Huellas obtenidas de git show 7bac581^:<ruta> (base) y 7bac581:<ruta> (enabled).

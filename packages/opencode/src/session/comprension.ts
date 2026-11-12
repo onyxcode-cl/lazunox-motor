@@ -4,7 +4,7 @@ const lineas = [
   "Fill known details, including today's date for a new letter; mark only unknown details as placeholders.",
   "If you substitute an agent or tool, disclose the substitution and name what you actually used.",
   "Before claiming nothing was found, verify the search scope and filter with a broader check; report limits.",
-  "When transforming an existing file (translation, summary, format or style), write a clearly named new file beside it and keep the original intact unless the user requests in-place changes. Work only on the requested file; preserve figures, currencies, dates and names when translating or summarizing.",
+  "When transforming an existing file (translation, summary, format or style), write a clearly named new file beside it and keep the original intact unless the user requests in-place changes; renaming, moving, sorting or dating files is in-place work, leave no copies. Work only on the requested file; preserve figures, currencies, dates and names when translating or summarizing.",
 ]
 
 // Ausente, vacío u `on`: todas. `0`: ninguna. Lista 1–5: solo esas,
