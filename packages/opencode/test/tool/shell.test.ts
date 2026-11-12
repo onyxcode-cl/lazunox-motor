@@ -244,6 +244,7 @@ describe("tool.shell", () => {
         })
         expect(result.metadata.exit).toBe(0)
         expect(result.metadata.output).toContain("test")
+        expect(result.output).not.toContain("Exit code:")
       }),
     ),
   )
@@ -1155,9 +1156,67 @@ describe("tool.shell abort", () => {
           command: `exit 42`,
         })
         expect(result.metadata.exit).toBe(42)
+        expect(result.output).toBe("(no output)\n\n<shell_metadata>\nExit code: 42\n</shell_metadata>")
       }),
     ),
   )
+
+  it.live("does not add foreground exit metadata to background jobs", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* runIn(
+        dir,
+        Effect.gen(function* () {
+          const result = yield* run({ command: "exit 42", background: true, yield_ms: 1000 })
+          expect(result.metadata.exit).toBe(42)
+          expect(result.output).toContain("<shell_status>")
+          expect(result.output).not.toContain("<shell_metadata>")
+          expect(result.output).not.toContain("Exit code:")
+        }),
+      )
+    }),
+  )
+
+  if (process.platform !== "win32") {
+    it.live("presents grep and rg exit 1 as no matches, preserving real failures", () =>
+      Effect.gen(function* () {
+        const dir = yield* tmpdirScoped()
+        yield* Effect.promise(() => Bun.write(path.join(dir, "sample.txt"), "hello\n"))
+        yield* runIn(
+          dir,
+          Effect.gen(function* () {
+            // rg no siempre está instalado en la máquina de pruebas: se prueba solo si existe.
+            yield* Effect.forEach(["grep", ...(Bun.which("rg") ? ["rg"] : [])], (search) =>
+              Effect.gen(function* () {
+                const result = yield* run({ command: `${search} missing sample.txt` })
+                expect(result.metadata.exit).toBe(1)
+                expect(result.output).toContain("Exit code: 1 (no matches).")
+                const failed = yield* run({ command: `${search} missing absent.txt` })
+                expect(failed.metadata.exit).toBe(2)
+                expect(failed.output).toContain("Exit code: 2")
+                expect(failed.output).not.toContain("(no matches)")
+              }),
+            )
+            yield* Effect.forEach(
+              [
+                "exit 1",
+                "grep hello sample.txt; exit 1",
+                "grep hello sample.txt | (exit 1)",
+                "grep hello sample.txt > absent/output.txt",
+              ],
+              (command) =>
+                Effect.gen(function* () {
+                  const result = yield* run({ command })
+                  expect(result.metadata.exit).toBe(1)
+                  expect(result.output).toContain("Exit code: 1")
+                  expect(result.output).not.toContain("(no matches)")
+                }),
+            )
+          }),
+        )
+      }),
+    )
+  }
 
   it.live("streams metadata updates progressively", () =>
     runIn(
