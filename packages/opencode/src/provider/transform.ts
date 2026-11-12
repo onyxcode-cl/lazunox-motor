@@ -1399,6 +1399,17 @@ export function options(input: {
   ) {
     result["include"] = INCLUDE_ENCRYPTED_REASONING
   }
+  // Experimento (apagado por defecto): esfuerzo de razonamiento fijo para gpt-6 sin variante elegida. Hoy no se manda ninguno
+  // y el proveedor usa el suyo; Codex usa `medium`. LAZUNOX_ESFUERZO_GPT6=low|medium|high lo fija; ausente, nada cambia.
+  const esfuerzo = process.env.LAZUNOX_ESFUERZO_GPT6?.trim().toLowerCase()
+  if (
+    input.model.api.id.includes("gpt-6") &&
+    (input.model.api.npm === "@ai-sdk/openai" || input.model.api.npm === "@ai-sdk/amazon-bedrock/mantle") &&
+    (esfuerzo === "low" || esfuerzo === "medium" || esfuerzo === "high") &&
+    result["reasoningEffort"] === undefined
+  ) {
+    result["reasoningEffort"] = esfuerzo
+  }
 
   return result
 }

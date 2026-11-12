@@ -582,6 +582,24 @@ describe("ProviderTransform.options - gpt-5 textVerbosity", () => {
     expect(ProviderTransform.options({ model: compatible, sessionID, providerOptions: {} }).include).toBeUndefined()
   })
 
+  test("gpt-6: LAZUNOX_ESFUERZO_GPT6 fija el esfuerzo solo si es low/medium/high; ausente no manda ninguno", () => {
+    const model = createGpt5Model("gpt-6-luna")
+    const previo = process.env.LAZUNOX_ESFUERZO_GPT6
+    try {
+      delete process.env.LAZUNOX_ESFUERZO_GPT6
+      expect(ProviderTransform.options({ model, sessionID, providerOptions: {} }).reasoningEffort).toBeUndefined()
+      process.env.LAZUNOX_ESFUERZO_GPT6 = "medium"
+      expect(ProviderTransform.options({ model, sessionID, providerOptions: {} }).reasoningEffort).toBe("medium")
+      process.env.LAZUNOX_ESFUERZO_GPT6 = "max"
+      expect(ProviderTransform.options({ model, sessionID, providerOptions: {} }).reasoningEffort).toBeUndefined()
+      process.env.LAZUNOX_ESFUERZO_GPT6 = "medium"
+      expect(ProviderTransform.options({ model: createGpt5Model("gpt-5.2"), sessionID, providerOptions: {} }).reasoningEffort).toBe("medium")
+    } finally {
+      if (previo === undefined) delete process.env.LAZUNOX_ESFUERZO_GPT6
+      else process.env.LAZUNOX_ESFUERZO_GPT6 = previo
+    }
+  })
+
   test("Bedrock Mantle gpt-5.5 uses OpenAI Responses defaults", () => {
     const model = {
       ...createGpt5Model("openai.gpt-5.5"),
