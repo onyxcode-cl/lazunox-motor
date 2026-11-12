@@ -170,3 +170,13 @@ test("menos turnos: solo gpt-6 recibe el bloque, una vez, al final, con coste ac
   process.env.LAZUNOX_MENOS_TURNOS = "1"
   expect(Ritmo.bloque()).toBe(bloque)
 })
+
+test("menos turnos: frase extra en todowrite y apply_patch solo para gpt-6 y con el interruptor encendido", () => {
+  expect(Ritmo.extraHerramienta("todowrite", "gpt-6-luna")).toContain("never as the only call of a response")
+  expect(Ritmo.extraHerramienta("apply_patch", "gpt-6-luna")).toContain("run in the order given")
+  expect(Ritmo.extraHerramienta("read", "gpt-6-luna")).toBeUndefined()
+  expect(Ritmo.extraHerramienta("todowrite", "gpt-5")).toBeUndefined()
+  expect(Ritmo.extraHerramienta("todowrite", "claude-sonnet")).toBeUndefined()
+  expect(Ritmo.extraHerramienta("todowrite", "gpt-6-luna", { LAZUNOX_MENOS_TURNOS: "0" })).toBeUndefined()
+  for (const id of ["todowrite", "apply_patch"]) expect(Token.estimate(Ritmo.extraHerramienta(id, "gpt-6-luna")!)).toBeLessThanOrEqual(70)
+})
