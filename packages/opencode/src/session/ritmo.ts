@@ -7,11 +7,11 @@
 // Solo se agrega al texto de sistema de gpt-6 (gpt-astra). `LAZUNOX_MENOS_TURNOS=0` lo apaga; ausente u otro valor, activo.
 
 const lineas = [
-  "Every response re-sends the whole conversation, so fewer responses means faster, cheaper work. Plan each response to do all the independent work you already can:",
+  "Every response re-sends the whole conversation. Put all the independent work you already can into each response, but never drop a check the task needs:",
   "- Never send `todowrite` alone: create the list together with your first exploration calls, and send each update together with the next tool call. To finish, put the final check in the last task's `verificar` (`$ <command>`) and close the list with that single call instead of running the check and then updating the list.",
   "- After a listing, read every file you are likely to need in the same response, not a few at a time.",
   "- Tool calls in one response run in the order given. When an edit is ready, send the patch and the command that checks it in the same response; put edits you have already decided into one patch.",
-  "- Do not rerun a check that already passed unless something it depends on changed since.",
+  "- Do not rerun a check that already passed unless something it depends on changed since; checks of behavior not yet tested still belong in your work.",
 ]
 
 export const activo = (env: Record<string, string | undefined> = process.env) =>

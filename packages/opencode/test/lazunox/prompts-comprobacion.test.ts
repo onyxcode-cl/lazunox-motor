@@ -163,7 +163,7 @@ test("menos turnos: solo gpt-6 recibe el bloque, una vez, al final, con coste ac
   expect(astra("gpt-6-luna").split(bloque)).toHaveLength(2)
   expect(astra("gpt-6-luna").endsWith(bloque)).toBe(true)
   for (const id of ["gpt-5", "gpt-5-codex", "claude-sonnet", "gemini-3", "kimi-k2", "otro"]) expect(astra(id)).not.toContain(bloque)
-  expect(Token.estimate(bloque)).toBeLessThanOrEqual(220)
+  expect(Token.estimate(bloque)).toBeLessThanOrEqual(240)
   process.env.LAZUNOX_MENOS_TURNOS = "0"
   expect(Ritmo.bloque()).toBe("")
   expect(astra("gpt-6-luna")).not.toContain("Never send `todowrite` alone")
