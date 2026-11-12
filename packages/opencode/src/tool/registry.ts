@@ -1,5 +1,4 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Ritmo } from "@/session/ritmo"
 import { SinCodigo } from "@/config/sin-codigo"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
@@ -397,7 +396,6 @@ const layer = Layer.effect(
               output.description,
               tool.id === TaskTool.id ? yield* describeTask(input.agent) : undefined,
               tool.id === "execute" ? codeModeDescription : undefined,
-              Ritmo.extraHerramienta(tool.id, input.modelID),
             ]
               .filter(Boolean)
               .join("\n"),

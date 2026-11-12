@@ -27,19 +27,4 @@ export function agregar(text: string, modelID: string, env: Record<string, strin
   return modelID.includes("gpt-6") ? text + bloque(env) : text
 }
 
-// Lo mismo dicho donde el modelo decide cada llamada: al final de la descripción de la herramienta (solo gpt-6, mismo interruptor).
-// En la primera medición, con el bloque solo en el texto de sistema, gpt-6-luna seguía mandando `todowrite` sola.
-const extras: Record<string, string> = {
-  todowrite:
-    "Send this call in the same response as other tool calls (your first reads, the next edit or check), never as the only call of a response. To finish, give the last task `verificar: \"$ <final check>\"` and close the list in that one call: it runs the check for you.",
-  apply_patch:
-    "Calls in one response run in the order given: send the patch and the command that checks it (tests or a syntax check) in the same response.",
-}
-
-/** Frase extra para la descripción de la herramienta `id`, o undefined. */
-export function extraHerramienta(id: string, modelID: string, env: Record<string, string | undefined> = process.env) {
-  if (!modelID.includes("gpt-6") || !activo(env)) return undefined
-  return extras[id]
-}
-
 export * as Ritmo from "./ritmo"

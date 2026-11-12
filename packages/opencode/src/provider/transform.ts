@@ -1388,29 +1388,6 @@ export function options(input: {
     }
   }
 
-  // Lazunox (v1.21): gpt-6 por la API Responses va con store:false y no pedía el razonamiento cifrado, así que lo pensado en
-  // un turno no volvía en el siguiente (el SDK reenvía el elemento sin contenido) y cada turno empezaba a pensar de cero.
-  // Se pide como para gpt-5; el esfuerzo y el resumen no se tocan. `LAZUNOX_RAZONAMIENTO_CIFRADO=0` lo apaga.
-  if (
-    input.model.api.id.includes("gpt-6") &&
-    result["store"] === false &&
-    (input.model.api.npm === "@ai-sdk/openai" || input.model.api.npm === "@ai-sdk/amazon-bedrock/mantle") &&
-    process.env.LAZUNOX_RAZONAMIENTO_CIFRADO?.trim() !== "0"
-  ) {
-    result["include"] = INCLUDE_ENCRYPTED_REASONING
-  }
-  // Experimento (apagado por defecto): esfuerzo de razonamiento fijo para gpt-6 sin variante elegida. Hoy no se manda ninguno
-  // y el proveedor usa el suyo; Codex usa `medium`. LAZUNOX_ESFUERZO_GPT6=low|medium|high lo fija; ausente, nada cambia.
-  const esfuerzo = process.env.LAZUNOX_ESFUERZO_GPT6?.trim().toLowerCase()
-  if (
-    input.model.api.id.includes("gpt-6") &&
-    (input.model.api.npm === "@ai-sdk/openai" || input.model.api.npm === "@ai-sdk/amazon-bedrock/mantle") &&
-    (esfuerzo === "low" || esfuerzo === "medium" || esfuerzo === "high") &&
-    result["reasoningEffort"] === undefined
-  ) {
-    result["reasoningEffort"] = esfuerzo
-  }
-
   return result
 }
 
