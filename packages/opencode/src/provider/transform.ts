@@ -16,7 +16,10 @@ function mimeToModality(mime: string): Modality | undefined {
   return undefined
 }
 
-export const OUTPUT_TOKEN_MAX = 32_000
+// Lazunox: con 32 mil, en trabajos largos el modelo gastaba el paso entero pensando, se cortaba y partía de nuevo (unos 130 s perdidos cada vez).
+export const OUTPUT_TOKEN_MAX = 64_000
+// Los presupuestos de razonamiento se siguen derivando del valor anterior: lo medido fue subir solo el tope de respuesta.
+const REASONING_BUDGET_CEILING = 32_000
 
 // OpenAI Responses `include` value that returns the encrypted reasoning state
 // needed for stateless multi-turn reasoning (store: false). Hoisted so every
@@ -1752,7 +1755,7 @@ function effortVariants(model: Provider.Model, values: readonly unknown[]) {
 }
 
 function budgetVariants(model: Provider.Model, min?: number, max?: number) {
-  const maximum = Math.min(max ?? OUTPUT_TOKEN_MAX - 1, model.limit.output - 1, OUTPUT_TOKEN_MAX - 1)
+  const maximum = Math.min(max ?? REASONING_BUDGET_CEILING - 1, model.limit.output - 1, REASONING_BUDGET_CEILING - 1)
   if (maximum <= 0) return {}
   const high = Math.min(Math.max(min ?? 0, Math.floor((maximum + 1) / 2)), maximum)
   return Object.fromEntries(
