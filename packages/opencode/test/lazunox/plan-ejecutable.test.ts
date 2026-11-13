@@ -5,12 +5,13 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { Cause, Effect, Exit, Layer } from "effect"
+import { Cause, Deferred, Effect, Exit, Layer } from "effect"
 import fs from "fs"
 import path from "path"
 import { Agent } from "../../src/agent/agent"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "../../src/plugin"
 import { SessionProgreso } from "../../src/session/progreso"
 import { Session } from "../../src/session/session"
@@ -29,7 +30,7 @@ import {
 } from "../../src/tool/todo"
 import { Truncate } from "@/tool/truncate"
 import { disposeAllInstances, TestInstance, testInstanceStoreLayer } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 
 const t = (content: string, status = "pending", extra: Partial<Todo.Info> = {}): Todo.Info => ({
   content,
@@ -59,6 +60,37 @@ describe("plan ejecutable: funciones puras", () => {
     expect(resumenLista(n.todos)).toBe("Lista guardada: 3 tareas (0 completed, 1 in_progress, 2 pending).")
   })
 
+  test("conserva verificar por id o contenido sin id; permite sustituirlo y retirarlo", () => {
+    const previas = [
+      t("antes", "pending", { id: "a", verificar: "$ echo a" }),
+      t("sin id", "pending", { verificar: "revisar" }),
+    ]
+    expect(Todo.conservarVerificar(previas, [t("renombrada", "completed", { id: "a" }), t("sin id")])).toEqual([
+      t("renombrada", "completed", { id: "a", verificar: "$ echo a" }),
+      t("sin id", "pending", { verificar: "revisar" }),
+    ])
+    expect(Todo.conservarVerificar(previas, [t("antes", "pending", { id: "a", verificar: "" })])[0]!.verificar).toBe("")
+    expect(
+      Todo.conservarVerificar(previas, [t("antes", "pending", { id: "a", verificar: "$ echo nuevo" })])[0]!.verificar,
+    ).toBe("$ echo nuevo")
+    expect(previas[0]!.verificar).toBe("$ echo a")
+  })
+
+  test("no transfiere comandos entre ids, tareas nuevas o textos ambiguos", () => {
+    const previas = [t("igual", "pending", { id: "a", verificar: "$ echo a" })]
+    expect(
+      Todo.conservarVerificar(previas, [t("igual", "completed", { id: "b" }), t("igual")]).every(
+        (todo) => todo.verificar === undefined,
+      ),
+    ).toBe(true)
+    const sinId = [t("igual", "pending", { verificar: "$ echo a" })]
+    expect(Todo.conservarVerificar(sinId, [t("otra")])[0]!.verificar).toBeUndefined()
+    expect(Todo.conservarVerificar(sinId, [t("igual"), t("igual")]).every((todo) => todo.verificar === undefined)).toBe(
+      true,
+    )
+    expect(Todo.conservarVerificar([...sinId, t("igual")], [t("igual")])[0]!.verificar).toBeUndefined()
+  })
+
   test("porVerificar: solo lo que pasa a completed con comando; lo ya hecho no se repite", () => {
     const previas = [t("a", "completed", { verificar: "$ echo a" }), t("b", "in_progress", { verificar: "$ echo b" })]
     const nuevas = [
@@ -73,6 +105,12 @@ describe("plan ejecutable: funciones puras", () => {
     expect(porVerificar(previas, [t("a", "completed", { verificar: "$ echo otro" })])).toEqual([
       { indice: 0, comando: "echo otro" },
     ])
+    expect(
+      porVerificar(
+        [t("igual", "completed", { id: "a", verificar: "$ echo a" })],
+        [t("igual", "completed", { id: "b", verificar: "$ echo a" })],
+      ),
+    ).toEqual([{ indice: 0, comando: "echo a" }])
   })
 
   test("aplicarFallos: la tarea que falló vuelve a in_progress y no quedan dos en curso", () => {
@@ -163,6 +201,7 @@ const it = testEffect(
     LayerNode.compile(
       LayerNode.group([
         Todo.node,
+        EventV2Bridge.node,
         Session.node,
         SessionProjector.node,
         CrossSpawnSpawner.node,
@@ -217,7 +256,99 @@ const estados = (sessionID: Session.Info["id"]) =>
     return (yield* (yield* Todo.Service).get(sessionID)).map((x) => x.status)
   })
 
+it.instance(
+  "Todo.update conserva verificar al omitirlo y respeta una retirada expresa",
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const todos = yield* Todo.Service
+    const events = yield* EventV2Bridge.Service
+    const sessionID = (yield* sessions.create({})).id
+    yield* todos.update({ sessionID, todos: [t("antes", "pending", { id: "a", verificar: "$ echo a" })] })
+    const received = yield* Deferred.make<ReadonlyArray<Todo.Info>>()
+    const unsubscribe = yield* events.listen((event) => {
+      if (event.type !== Todo.Event.Updated.type) return Effect.void
+      const data = event.data as typeof Todo.Event.Updated.data.Type
+      if (data.sessionID !== sessionID) return Effect.void
+      return Deferred.succeed(received, data.todos)
+    })
+    yield* Effect.addFinalizer(() => unsubscribe)
+    yield* todos.update({ sessionID, todos: [t("después", "in_progress", { id: "a" })] })
+    expect((yield* todos.get(sessionID))[0]!.verificar).toBe("$ echo a")
+    expect((yield* awaitWithTimeout(Deferred.await(received), "faltó todo.updated"))[0]!.verificar).toBe("$ echo a")
+    yield* todos.update({ sessionID, todos: [t("después", "pending", { id: "a", verificar: "" })] })
+    yield* todos.update({ sessionID, todos: [t("después", "completed", { id: "a" })] })
+    expect((yield* todos.get(sessionID))[0]!.verificar).toBeUndefined()
+  }),
+)
+
 describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
+  it.instance(
+    "cerrar sin verificar ejecuta el comando guardado una vez aunque se renombre la tarea con id",
+    Effect.gen(function* () {
+      const tmp = yield* TestInstance
+      const sessions = yield* Session.Service
+      const todos = yield* Todo.Service
+      const sessionID = (yield* sessions.create({})).id
+      const tool = yield* herramienta
+      yield* tool.execute(
+        { todos: [t("antes", "pending", { id: "a", verificar: "$ echo x >> heredada.txt" })] },
+        contexto(sessionID),
+      )
+      const r = yield* tool.execute({ todos: [t("después", "completed", { id: "a" })] }, contexto(sessionID))
+      yield* tool.execute({ todos: [t("otro nombre", "completed", { id: "a" })] }, contexto(sessionID))
+      expect(fs.readFileSync(path.join(tmp.directory, "heredada.txt"), "utf8")).toBe("x\n")
+      expect(r.output).toContain("verificación OK")
+      expect(r.metadata.todos[0]!.verificar).toBe("$ echo x >> heredada.txt")
+      expect((yield* todos.get(sessionID))[0]!.status).toBe("completed")
+    }),
+  )
+
+  it.instance(
+    "cerrar sin verificar conserva el permiso shell y no marca completed si se niega",
+    Effect.gen(function* () {
+      const tmp = yield* TestInstance
+      const sessions = yield* Session.Service
+      const sessionID = (yield* sessions.create({})).id
+      const tool = yield* herramienta
+      yield* tool.execute(
+        { todos: [t("marca", "pending", { verificar: "$ touch heredada.txt" })] },
+        contexto(sessionID),
+      )
+      const error = yield* fallo(
+        tool.execute(
+          { todos: [t("marca", "completed")] },
+          contexto(sessionID, {
+            ask: (permission) => (permission === "bash" ? Effect.die(new Error("RejectedError")) : Effect.void),
+          }),
+        ),
+      )
+      expect(error.message).toContain("RejectedError")
+      expect(fs.existsSync(path.join(tmp.directory, "heredada.txt"))).toBe(false)
+      expect(yield* estados(sessionID)).toEqual(["in_progress"])
+    }),
+  )
+
+  it.instance(
+    "verificar vacío retira el comando guardado sin ejecutarlo al cerrar",
+    Effect.gen(function* () {
+      const tmp = yield* TestInstance
+      const sessions = yield* Session.Service
+      const todos = yield* Todo.Service
+      const sessionID = (yield* sessions.create({})).id
+      const tool = yield* herramienta
+      yield* tool.execute(
+        { todos: [t("marca", "pending", { verificar: "$ touch retirada.txt" })] },
+        contexto(sessionID),
+      )
+      const r = yield* tool.execute({ todos: [t("marca", "completed", { verificar: "" })] }, contexto(sessionID))
+      yield* tool.execute({ todos: [t("marca", "completed")] }, contexto(sessionID))
+      expect(fs.existsSync(path.join(tmp.directory, "retirada.txt"))).toBe(false)
+      expect(r.output).not.toContain("Verificación")
+      expect((yield* todos.get(sessionID))[0]!.verificar).toBeUndefined()
+      expect(yield* estados(sessionID)).toEqual(["completed"])
+    }),
+  )
+
   it.instance(
     "un hito comprueba y cierra varias tareas y abre solo la siguiente en una actualización",
     Effect.gen(function* () {

@@ -14,6 +14,27 @@ export type Info = SessionTodo.Info
 
 export const Event = SessionTodo.Event
 
+/** Un id identifica la tarea incluso si cambia el texto; sin id se exige el mismo contenido. */
+export function mismaTarea(a: Pick<Info, "id" | "content">, b: Pick<Info, "id" | "content">) {
+  if (a.id !== undefined || b.id !== undefined) return a.id === b.id
+  return a.content === b.content
+}
+
+/** Omitir `verificar` conserva el criterio; una cadena vacía lo retira expresamente. */
+export function conservarVerificar(
+  previas: ReadonlyArray<Pick<Info, "id" | "content" | "verificar">>,
+  nuevas: ReadonlyArray<Info>,
+): Info[] {
+  return nuevas.map((todo) => {
+    if (todo.verificar !== undefined) return { ...todo }
+    const candidatas = previas.filter((previa) => mismaTarea(previa, todo))
+    // Los textos duplicados sin id no permiten atribuir un comando a una tarea concreta.
+    if (candidatas.length !== 1 || nuevas.filter((nueva) => mismaTarea(nueva, todo)).length !== 1) return { ...todo }
+    if (candidatas[0]!.verificar === undefined) return { ...todo }
+    return { ...todo, verificar: candidatas[0]!.verificar }
+  })
+}
+
 export interface Interface {
   readonly update: (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) => Effect.Effect<void>
   readonly get: (sessionID: SessionID) => Effect.Effect<Info[]>
@@ -28,15 +49,24 @@ const layer = Layer.effect(
     const { db } = yield* Database.Service
 
     const update = Effect.fn("Todo.update")(function* (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) {
-      yield* db
+      const todos = yield* db
         .transaction((tx) =>
           Effect.gen(function* () {
+            const rows = yield* tx.select().from(TodoTable).where(eq(TodoTable.session_id, input.sessionID)).all()
+            const todos = conservarVerificar(
+              rows.map((row) => ({
+                content: row.content,
+                id: row.tarea_id ?? undefined,
+                verificar: row.verificar ?? undefined,
+              })),
+              input.todos,
+            )
             yield* tx.delete(TodoTable).where(eq(TodoTable.session_id, input.sessionID)).run()
-            if (input.todos.length === 0) return
+            if (todos.length === 0) return todos
             yield* tx
               .insert(TodoTable)
               .values(
-                input.todos.map((todo, position) => ({
+                todos.map((todo, position) => ({
                   session_id: input.sessionID,
                   content: todo.content,
                   status: todo.status,
@@ -49,10 +79,11 @@ const layer = Layer.effect(
                 })),
               )
               .run()
+            return todos
           }),
         )
         .pipe(Effect.orDie)
-      yield* events.publish(Event.Updated, input)
+      yield* events.publish(Event.Updated, { sessionID: input.sessionID, todos })
     })
 
     const get = Effect.fn("Todo.get")(function* (sessionID: SessionID) {

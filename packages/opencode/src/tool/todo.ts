@@ -122,7 +122,7 @@ export interface PorVerificar {
 }
 
 /**
- * Las tareas que pasan a `completed` con un comando por verificar. Una tarea que YA estaba `completed` con el mismo texto y el
+ * Las tareas que pasan a `completed` con un comando por verificar. Una tarea que YA estaba `completed` con la misma identidad y el
  * mismo `verificar` no se vuelve a verificar al reescribir la lista (sería correr el comando en cada actualización).
  */
 export function porVerificar(previas: ReadonlyArray<Todo.Info>, nuevas: ReadonlyArray<Todo.Info>): PorVerificar[] {
@@ -132,7 +132,7 @@ export function porVerificar(previas: ReadonlyArray<Todo.Info>, nuevas: Readonly
     const comando = comandoDeVerificar(todo.verificar)
     if (!comando) return
     const yaHecha = previas.some(
-      (p) => p.status === "completed" && p.content === todo.content && p.verificar === todo.verificar,
+      (p) => p.status === "completed" && Todo.mismaTarea(p, todo) && p.verificar === todo.verificar,
     )
     if (!yaHecha) out.push({ indice, comando })
   })
@@ -201,11 +201,11 @@ export const TodoWriteTool = Tool.define(
                 metadata: {},
               })
 
-              const { todos: entrantes, aviso } = normalizarEnCurso(params.todos)
+              const previas = yield* todo.get(ctx.sessionID)
+              const { todos: entrantes, aviso } = normalizarEnCurso(Todo.conservarVerificar(previas, params.todos))
               const dependencias = validarDependencias(entrantes)
               if (dependencias) throw new Error(dependencias)
 
-              const previas = yield* todo.get(ctx.sessionID)
               const pendientes = porVerificar(previas, entrantes)
               let final: Todo.Info[] = entrantes
               const resultados: ResultadoVerificacion[] = []
