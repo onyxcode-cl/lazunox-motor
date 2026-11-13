@@ -5,8 +5,9 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { expect, setSystemTime, afterAll } from "bun:test"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
+import { expect, setSystemTime, afterAll, spyOn } from "bun:test"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { LLMEvent } from "@opencode-ai/llm"
 import path from "path"
 import { fileURLToPath } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -28,6 +29,7 @@ import { Todo } from "../../src/session/todo"
 import { Session } from "@/session/session"
 import { SessionMessageTable } from "@opencode-ai/core/session/sql"
 import { LLM } from "../../src/session/llm"
+import { LLMRequestPrep } from "../../src/session/llm/request"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
@@ -226,6 +228,59 @@ const it = testEffect(
   ] as const),
 )
 
+// Sin sockets: solo se sustituye el transporte. Se ejecutan el bucle, el procesador,
+// SystemPrompt y la preparación de la petición reales, con cambios reales en disco.
+const cambiosSinRed: Array<Effect.Effect<void, unknown>> = []
+const peticionesSinRed: LLMRequestPrep.Prepared[] = []
+const sinRed = testEffect(
+  LayerNode.compile(promptRoot, [
+    [SessionSummary.node, summary],
+    [LSP.node, lsp],
+    [MCP.node, makeMcp()],
+    [RuntimeFlags.node, runtimeFlags],
+    [
+      LLM.node,
+      LayerNode.make({
+        service: LLM.Service,
+        layer: Layer.effect(
+          LLM.Service,
+          Effect.gen(function* () {
+            const provider = yield* ProviderSvc.Service
+            const plugin = yield* Plugin.Service
+            const flags = yield* RuntimeFlags.Service
+            return LLM.Service.of({
+              stream: (input) =>
+                input.small
+                  ? Stream.empty
+                  : Stream.unwrap(
+                      Effect.gen(function* () {
+                        peticionesSinRed.push(
+                          yield* LLMRequestPrep.prepare({
+                            ...input,
+                            provider: yield* provider.getProvider(input.model.providerID),
+                            auth: undefined,
+                            plugin,
+                            flags,
+                            isWorkflow: false,
+                          }),
+                        )
+                        const cambio = cambiosSinRed.shift()
+                        if (cambio) yield* cambio
+                        return Stream.make(
+                          LLMEvent.stepStart({ index: 0 }),
+                          LLMEvent.stepFinish({ index: 0, reason: cambio ? "tool-calls" : "stop" }),
+                        )
+                      }),
+                    ),
+            })
+          }),
+        ),
+        deps: [ProviderSvc.node, Plugin.node, RuntimeFlags.node],
+      }),
+    ],
+  ]),
+)
+
 // Config that registers a custom "test" provider with a "test-model" model
 // so provider model lookup succeeds inside the loop.
 const cfg = {
@@ -373,6 +428,58 @@ const reinicio = () => {
   mcpEstado.pendientes = []
 }
 
+sinRed.instance("V23C sin red: crear, mover, borrar y cruzar medianoche no cambian el sistema dentro del turno", () =>
+  Effect.gen(function* () {
+    reinicio()
+    cambiosSinRed.length = 0
+    peticionesSinRed.length = 0
+    const dir = yield* TestInstance
+    const fs = yield* FSUtil.Service
+    yield* writeConfig(dir.directory, providerCfg("http://localhost:1/v1"))
+    yield* writeText(path.join(dir.directory, "carta.txt"), "carta inicial")
+    const chat = yield* sesion()
+    const lecturas = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(fs, "readDirectoryEntries")),
+      (read) => Effect.sync(() => read.mockRestore()),
+    )
+    setSystemTime(new Date(2026, 10, 10, 23, 59, 59))
+    cambiosSinRed.push(
+      fs.writeFileString(path.join(dir.directory, "nuevo.txt"), "nuevo"),
+      fs.rename(path.join(dir.directory, "nuevo.txt"), path.join(dir.directory, "movido.txt")).pipe(
+        Effect.tap(() => Effect.sync(() => setSystemTime(new Date(2026, 10, 11, 0, 0, 1)))),
+      ),
+      fs.remove(path.join(dir.directory, "movido.txt")),
+    )
+    yield* turno(chat.id, "resume esto")
+    expect(peticionesSinRed).toHaveLength(4)
+    const first = peticionesSinRed[0]!.system
+    expect(first.join("\n")).toContain("carta.txt")
+    expect(first.join("\n")).toContain("Today's date: Tue Nov 10 2026")
+    expect(first.join("\n")).not.toContain("nuevo.txt")
+    for (const peticion of peticionesSinRed) {
+      expect(peticion.system).toEqual(first)
+      expect(peticion.messages[0]).toEqual(peticionesSinRed[0]!.messages[0])
+      expect(Object.keys(peticion.tools)).toEqual(Object.keys(peticionesSinRed[0]!.tools))
+    }
+    expect(lecturas.mock.calls.filter(([directory]) => directory === dir.directory)).toHaveLength(1)
+
+    yield* writeText(path.join(dir.directory, "otro-turno.txt"), "externo")
+    yield* turno(chat.id, "ahora esto")
+    expect(peticionesSinRed).toHaveLength(5)
+    expect(peticionesSinRed[4]!.system.join("\n")).toContain("otro-turno.txt")
+    expect(peticionesSinRed[4]!.system.join("\n")).toContain("Today's date: Wed Nov 11 2026")
+    expect(lecturas.mock.calls.filter(([directory]) => directory === dir.directory)).toHaveLength(2)
+
+    yield* writeText(path.join(dir.directory, "otra-sesion.txt"), "otra sesión")
+    const otra = yield* sesion()
+    yield* turno(otra.id, "mira esto")
+    expect(peticionesSinRed).toHaveLength(6)
+    expect(peticionesSinRed[5]!.system.join("\n")).toContain("otra-sesion.txt")
+    expect(lecturas.mock.calls.filter(([directory]) => directory === dir.directory)).toHaveLength(3)
+  }).pipe(Effect.ensuring(Effect.sync(() => setSystemTime()))),
+  30_000,
+)
+
 it.instance("Q12 (a) conversación normal: 4 pasos y un segundo mensaje", () =>
   Effect.gen(function* () {
     reinicio()
@@ -389,6 +496,35 @@ it.instance("Q12 (a) conversación normal: 4 pasos y un segundo mensaje", () =>
     const filas = reportar("a-normal", yield* llm.hits)
     expect(filas.length).toBeGreaterThanOrEqual(4)
     for (const f of filas) expect(f.ok).toBe(true)
+  }),
+  30_000,
+)
+
+it.instance("V23C: crear un archivo conserva el prefijo entre pasos y el turno siguiente renueva el vistazo", () =>
+  Effect.gen(function* () {
+    reinicio()
+    const { dir, llm } = yield* useServerConfig(providerCfg)
+    const fs = yield* FSUtil.Service
+    const chat = yield* sesion()
+    yield* writeText(path.join(dir, "carta.txt"), "carta inicial")
+    yield* llm.tool("write", { filePath: path.join(dir, "resumen.txt"), content: "resumen creado" })
+    yield* llm.tool("glob", { pattern: "*.txt" })
+    yield* llm.text("listo")
+    yield* turno(chat.id, "resume esto en resumen.txt")
+
+    expect(yield* fs.readFileString(path.join(dir, "resumen.txt"))).toBe("resumen creado")
+    const pasos = (yield* llm.hits).map((hit) => hit.body as Cuerpo).filter((body) => (body.tools?.length ?? 0) > 0)
+    expect(pasos).toHaveLength(3)
+    expect(JSON.stringify(unica(pasos[0]!))).toContain("carta.txt")
+    expect(JSON.stringify(unica(pasos[0]!))).not.toContain("resumen.txt")
+    for (const fila of reportar("v23c-crear-archivo", yield* llm.hits)) expect(fila.ok).toBe(true)
+
+    yield* llm.text("segundo turno")
+    yield* turno(chat.id, "ahora mira esto")
+    const siguiente = (yield* llm.hits).map((hit) => hit.body as Cuerpo).filter((body) => (body.tools?.length ?? 0) > 0)
+    expect(siguiente).toHaveLength(4)
+    expect(JSON.stringify(unica(siguiente[3]!))).toContain("carta.txt")
+    expect(JSON.stringify(unica(siguiente[3]!))).toContain("resumen.txt")
   }),
   30_000,
 )

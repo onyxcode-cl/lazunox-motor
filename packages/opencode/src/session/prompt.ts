@@ -1424,6 +1424,9 @@ const layer = Layer.effect(
       "SessionPrompt.run",
     )(function* (sessionID: SessionID, ganchos: number = 0) {
         const ctx = yield* InstanceState.context
+        // El vistazo, la fecha y las referencias se fijan al primer paso del turno, por modelo.
+        // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.
+        const environments = new Map<string, Effect.Effect<string[]>>()
         let structured: unknown
         let step = 0
         // B4: los permisos de la SESIÓN pueden cambiar entre pasos (p. ej. una skill con `allowed-tools` escribe su bloque al cargarse):
@@ -1635,9 +1638,12 @@ const layer = Layer.effect(
                 `contexto "minimo" ignorado para el agente ${agent.name} (${contexto === "rechazado-edita" ? "puede editar" : "agente que nunca lo usa"})`,
               )
             const minimo = contexto === "minimo"
+            const environmentKey = JSON.stringify([model.providerID, model.api.id])
+            const environment = environments.get(environmentKey) ?? (yield* Effect.cached(sys.environment(model)))
+            environments.set(environmentKey, environment)
             const [skillsActual, env, instructionsActual, mcpInstructions] = yield* Effect.all([
               minimo ? Effect.succeed(undefined) : sys.skills(agent),
-              sys.environment(model),
+              environment,
               minimo ? Effect.succeed([] as string[]) : instruction.system().pipe(Effect.orDie),
               minimo ? sys.mcp(agent, session.permission, true) : sys.mcp(agent, session.permission),
             ])
