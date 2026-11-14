@@ -14,6 +14,10 @@ export type Info = SessionTodo.Info
 
 export const Event = SessionTodo.Event
 
+export function pendientes(todos: ReadonlyArray<Pick<Info, "status">>) {
+  return todos.some((todo) => todo.status === "pending" || todo.status === "in_progress")
+}
+
 /** Un id identifica la tarea incluso si cambia el texto; sin id se exige el mismo contenido. */
 export function mismaTarea(a: Pick<Info, "id" | "content">, b: Pick<Info, "id" | "content">) {
   if (a.id !== undefined || b.id !== undefined) return a.id === b.id

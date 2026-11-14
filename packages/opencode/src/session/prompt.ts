@@ -61,6 +61,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
+import { Todo } from "./todo"
 import { SessionTools } from "./tools"
 import { Objetivo } from "./objetivo"
 import * as Presupuesto from "./presupuesto"
@@ -159,6 +160,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const todos = yield* Todo.Service
     const { db } = database
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
@@ -1420,9 +1422,14 @@ const layer = Layer.effect(
       return { seguir: true, ganchos: ganchos + 1 }
     })
 
-    const runLoop: (sessionID: SessionID, ganchos?: number) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
+    const runLoop: (
+      sessionID: SessionID,
+      ganchos?: number,
+      todoProgress?: ReturnType<typeof SessionReminders.todoProgress>,
+      closeTodo?: boolean,
+    ) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
       "SessionPrompt.run",
-    )(function* (sessionID: SessionID, ganchos: number = 0) {
+    )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false) {
         const ctx = yield* InstanceState.context
         // El vistazo, la fecha y las referencias se fijan al primer paso del turno, por modelo.
         // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.
@@ -1474,7 +1481,8 @@ const layer = Layer.effect(
             lastAssistant?.finish &&
             !["tool-calls", "unknown"].includes(lastAssistant.finish) &&
             !hasToolCalls &&
-            lastAssistant.parentID === lastUser.id
+            lastAssistant.parentID === lastUser.id &&
+            !closeTodo
           ) {
             const orphan = lastAssistantMsg?.parts.find(
               (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
@@ -1500,7 +1508,11 @@ const layer = Layer.effect(
               history: msgs,
             }).pipe(Effect.ignore, Effect.forkIn(scope))
 
-          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
+          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID).pipe(
+            Effect.map((model) => closeTodo
+              ? { ...model, limit: { ...model.limit, output: Math.min(model.limit.output, SessionReminders.TODO_CLOSE_TOKENS) } }
+              : model),
+          )
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
@@ -1540,7 +1552,17 @@ const layer = Layer.effect(
           // Lazunox (6.3 · H4): nivel de exhaustividad pedido a `explore`; solo puede BAJAR el tope propio del agente.
           const maxSteps = ExhaustividadExplore.topeEfectivo(agent.steps, ExhaustividadExplore.nivelDe(sessionID)) ?? Infinity
           const isLastStep = step >= maxSteps
-          msgs = yield* SessionReminders.apply({ messages: msgs, agent, session }).pipe(
+          const trackTodo = SessionReminders.tracksTodos(session, agent.name)
+          if (
+            closeTodo &&
+            Permission.disabled(["todowrite"], Permission.efectivo({ agent, session, directory: ctx.directory })).has("todowrite")
+          ) break
+          msgs = yield* SessionReminders.apply({
+            messages: msgs,
+            agent,
+            session,
+            todo: closeTodo ? SessionReminders.TODO_CLOSE : trackTodo ? todoProgress.next() : undefined,
+          }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
             Effect.provideService(Session.Service, sessions),
@@ -1590,11 +1612,11 @@ const layer = Layer.effect(
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
           const outcome: "break" | "continue" = yield* Effect.gen(function* () {
-            const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
+            const lastUserMsg = msgs.findLast((m) => m.info.id === lastUser.id)
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
             const promptOps = yield* ops()
 
-            const tools = yield* SessionTools.resolve({
+            const availableTools = yield* SessionTools.resolve({
               agent,
               session,
               model,
@@ -1611,6 +1633,12 @@ const layer = Layer.effect(
               Effect.provideService(Truncate.Service, truncate),
               Effect.provideService(RuntimeFlags.Service, flags),
             )
+            // También se restringe el ejecutor, no solo el catálogo anunciado al proveedor.
+            if (closeTodo && !availableTools.todowrite) {
+              yield* sessions.removeMessage({ sessionID, messageID: msg.id })
+              return "break" as const
+            }
+            const tools = closeTodo ? { todowrite: availableTools.todowrite } : availableTools
 
             if (lastUser.format?.type === "json_schema") {
               tools["StructuredOutput"] = createStructuredOutputTool({
@@ -1704,12 +1732,25 @@ const layer = Layer.effect(
               messages: [
                 ...modelMsgs,
                 ...(notaMcp ? [{ role: "user" as const, content: notaMcp }] : []),
-                ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
+                ...(isLastStep && !closeTodo ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
               ],
               tools,
               model,
-              toolChoice: format.type === "json_schema" ? "required" : isLastStep && ultimoPasoSinHerramientas() ? "none" : undefined,
+              toolChoice: closeTodo
+                ? "auto"
+                : format.type === "json_schema"
+                  ? "required"
+                  : isLastStep && ultimoPasoSinHerramientas() ? "none" : undefined,
             })
+
+            // No se entrega el resultado de todowrite en otro turno ni se reintenta el cierre si el modelo lo ignora.
+            if (closeTodo) return "break" as const
+            if (trackTodo) {
+              todoProgress.observe(
+                yield* MessageV2.parts(handle.message.id).pipe(Effect.provideService(Database.Service, database)),
+                yield* todos.get(sessionID),
+              )
+            }
 
             if (structured !== undefined) {
               handle.message.structured = structured
@@ -1762,8 +1803,25 @@ const layer = Layer.effect(
         }
 
         // Lazunox (3A): objetivo y gancho Stop. Si dejaron un mensaje sintético, se da otro turno (acotado por los topes de arriba).
-        const despues = yield* despuesDelBucle(sessionID, ganchos)
-        if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos)
+        if (!closeTodo) {
+          const despues = yield* despuesDelBucle(sessionID, ganchos)
+          if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos, todoProgress)
+
+          const msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+          const latest = MessageV2.latest(msgs)
+          const final = msgs.findLast((msg) => msg.info.id === latest.assistant?.id)
+          if (
+            step > 0 &&
+            latest.user && latest.assistant &&
+            SessionReminders.tracksTodos(session, latest.user.agent) &&
+            latest.user.format?.type !== "json_schema" && latest.user.tools?.todowrite !== false &&
+            latest.assistant.parentID === latest.user.id && latest.assistant.finish === "stop" &&
+            !latest.assistant.error && !final?.parts.some((part) => part.type === "tool") &&
+            !huboRechazo(msgs.filter((msg) => msg.info.role === "assistant" && msg.info.parentID === latest.user?.id)) &&
+            !Presupuesto.estaAgotado(String(sessionID), session.metadata) &&
+            Todo.pendientes(yield* todos.get(sessionID))
+          ) return yield* runLoop(sessionID, ganchos, todoProgress, true)
+        }
 
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
         return yield* lastAssistant(sessionID)
@@ -2055,6 +2113,7 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     RuntimeFlags.node,
     Database.node,
+    Todo.node,
   ],
 })
 

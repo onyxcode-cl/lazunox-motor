@@ -108,7 +108,7 @@ const lspVacio = Layer.succeed(
 
 const servidor = LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] })
 
-const raiz = LayerNode.group([
+export const raizSinServidor = LayerNode.group([
   SessionPrompt.node,
   Session.node,
   SessionProjector.node,
@@ -146,17 +146,20 @@ const raiz = LayerNode.group([
   SystemPrompt.node,
   CrossSpawnSpawner.node,
   RuntimeFlags.node,
-  servidor,
 ])
+
+const raiz = LayerNode.group([raizSinServidor, servidor])
+
+export const reemplazos = [
+  [SessionSummary.node, resumen],
+  [LSP.node, lspVacio],
+  [MCP.node, mcpVacio],
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
+] as const
 
 /** `it.instance(nombre, () => Effect, { config })` con el bucle real y el proveedor HTTP falso. */
 export const it = testEffect(
-  LayerNode.compile(raiz, [
-    [SessionSummary.node, resumen],
-    [LSP.node, lspVacio],
-    [MCP.node, mcpVacio],
-    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
-  ]),
+  LayerNode.compile(raiz, reemplazos),
 )
 
 /** Como `it`, pero con un Plugin falso que registra cada `trigger` (nombre y entrada) y deja la salida intacta. */
