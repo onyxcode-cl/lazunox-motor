@@ -342,7 +342,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               type: ("tool-" + part.tool) as `tool-${string}`,
               state: "output-available",
               toolCallId: part.callID,
-              input: part.state.input,
+              input: modelToolInput(part.tool, part.state.input),
               output,
               ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
               ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -355,7 +355,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-available",
                 toolCallId: part.callID,
-                input: part.state.input,
+                input: modelToolInput(part.tool, part.state.input),
                 output,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -365,7 +365,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-error",
                 toolCallId: part.callID,
-                input: part.state.input,
+                input: modelToolInput(part.tool, part.state.input),
                 errorText: part.state.error,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -379,7 +379,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               type: ("tool-" + part.tool) as `tool-${string}`,
               state: "output-error",
               toolCallId: part.callID,
-              input: part.state.input,
+              input: modelToolInput(part.tool, part.state.input),
               errorText: "[Tool execution was interrupted]",
               ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
               ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -761,3 +761,23 @@ export function fromError(
 
 export * as MessageV2 from "./message-v2"
 export const node = LayerNode.group([Database.node])
+
+// `lazunox_session` lo añade el plugin de la app, no el modelo. Se conserva en disco y en la ejecución
+// para atribuir el trabajo, pero nunca se reproduce como argumento del modelo (tampoco en historiales antiguos).
+function modelToolInput(tool: string, input: Record<string, unknown>): Record<string, unknown> {
+  if (tool.startsWith("bgshell_")) {
+    const { lazunox_session: _, ...args } = input
+    return args
+  }
+  if (
+    tool === "mcp_call" &&
+    typeof input.tool === "string" &&
+    input.tool.startsWith("bgshell_") &&
+    input.arguments &&
+    typeof input.arguments === "object" &&
+    !Array.isArray(input.arguments)
+  ) {
+    return { ...input, arguments: modelToolInput(input.tool, input.arguments as Record<string, unknown>) }
+  }
+  return input
+}

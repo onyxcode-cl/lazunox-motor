@@ -240,7 +240,12 @@ Here is some useful information about the environment you are running in:
           expect(output).toEqual(
             preview === "0"
               ? previous
-              : [previous[0].replace("\n</env>", '\n  Working directory (all 1 entries):\n  ["carta.txt"]\n</env>')],
+              : [
+                  previous[0].replace(
+                    "\n</env>",
+                    '\n  Directory snapshot refreshed for this model call, including files you created earlier in this conversation. This is NOT the initial directory state and does not imply those files existed before your writes.\n  Working directory (all 1 entries):\n  ["carta.txt"]\n</env>',
+                  ),
+                ],
           )
           // También se comprueba el ensamblado: instrucciones, MCP, skills y entorno.
           expect(

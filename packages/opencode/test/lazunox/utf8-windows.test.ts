@@ -6,10 +6,15 @@ describe("utf8Command (Windows)", () => {
     expect(utf8Command("C:\\Windows\\System32\\cmd.exe", "echo áéíóú ñ", false, "win32")).toBe("echo áéíóú ñ")
   })
   test("PowerShell: fija la codificación de salida a UTF-8 sin BOM", () => {
-    const out = utf8Command("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "Write-Output 'ñ'", true, "win32")
+    const out = utf8Command(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "Write-Output 'ñ'",
+      true,
+      "win32",
+    )
     expect(out).toContain("[Console]::OutputEncoding")
     expect(out).toContain("UTF8Encoding]::new($false)")
-    expect(out.endsWith("Write-Output 'ñ'")).toBe(true)
+    expect(out).toContain("Write-Output 'ñ'\n$lazunoxSucceeded = $?")
   })
   test("Git Bash y otros shells no se tocan", () => {
     expect(utf8Command("C:\\Program Files\\Git\\bin\\bash.exe", "echo ñ", false, "win32")).toBe("echo ñ")
@@ -18,4 +23,28 @@ describe("utf8Command (Windows)", () => {
     expect(utf8Command("/bin/zsh", "echo ñ", false, "darwin")).toBe("echo ñ")
     expect(utf8Command("/bin/bash", "echo ñ", true, "linux")).toBe("echo ñ")
   })
+})
+
+test("PowerShell conserva el comando y usa LASTEXITCODE sin confundir stderr con errores de cmdlet", () => {
+  const command = "python -m unittest test_estadistica 2>&1"
+  const script = utf8Command("powershell", command, true, "win32")
+  expect(script).toContain(command + "\n$lazunoxSucceeded = $?")
+  expect(script).toContain("exit $LASTEXITCODE")
+  expect(script).toContain("NativeCommandError")
+})
+
+describe("PowerShell real en Windows: código con stderr nativo", () => {
+  for (const [command, code] of [
+    ["python -c \"import sys; print('OK', file=sys.stderr)\" 2>&1", 0],
+    ["python -c \"import sys; print('FAILED', file=sys.stderr); sys.exit(7)\" 2>&1", 7],
+    ["Write-Error 'fallo real'", 1],
+    ["python -c \"print('ok')\"; Write-Error 'fallo real'", 1],
+    ["exit 4", 4],
+  ] as const) {
+    test.skipIf(process.platform !== "win32")(`${command} → ${code}`, () => {
+      const script = utf8Command("powershell", command, true, "win32")
+      const result = Bun.spawnSync(["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
+      expect(result.exitCode).toBe(code)
+    })
+  }
 })

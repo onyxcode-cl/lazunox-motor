@@ -155,7 +155,12 @@ const layer = Layer.effect(
               ? [`  Temporary directory (exists, pre-approved for external directory access): ${Global.Path.tmp}`]
               : []),
             `  Today's date: ${stableDate()}`,
-            ...(preview === undefined ? [] : [preview]),
+            ...(preview === undefined
+              ? []
+              : [
+                  "  Directory snapshot refreshed for this model call, including files you created earlier in this conversation. This is NOT the initial directory state and does not imply those files existed before your writes.",
+                  preview,
+                ]),
             `</env>`,
           ].join("\n"),
           references.length === 0

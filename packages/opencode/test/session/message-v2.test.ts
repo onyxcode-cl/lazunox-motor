@@ -1917,3 +1917,37 @@ describe("session.message-v2.latest", () => {
     expect(state.tasks[0]).toMatchObject({ type: "subtask", prompt: "inspect" })
   })
 })
+
+describe("V28: argumentos de sesión inyectados en bgshell", () => {
+  test.each(["bgshell_start", "bgshell_stop", "mcp_call"])(
+    "%s conserva la llamada real sin presentar el argumento interno al modelo",
+    async (tool) => {
+      const args = {
+        id: "bg_test",
+        command: "python -m http.server 8133",
+        cwd: "/project",
+        lazunox_session: "ses_injected",
+      }
+      const input = tool === "mcp_call" ? { tool: "bgshell_start", arguments: args } : args
+      const messages: SessionV1.WithParts[] = [
+        {
+          info: assistantInfo("m-assistant", "m-user"),
+          parts: [
+            {
+              ...basePart("m-assistant", "p"),
+              type: "tool",
+              tool,
+              callID: "call-bg",
+              state: { status: "completed", input, output: "ok", title: "", metadata: {}, time: { start: 0, end: 1 } },
+            },
+          ] as SessionV1.Part[],
+        },
+      ]
+      const result = JSON.stringify(await MessageV2.toModelMessages(messages, model))
+      expect(result).not.toContain("lazunox_session")
+      expect(result).not.toContain("ses_injected")
+      expect(result).toContain("python -m http.server 8133")
+      expect(args.lazunox_session).toBe("ses_injected")
+    },
+  )
+})
