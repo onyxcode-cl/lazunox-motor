@@ -14,7 +14,7 @@ describe("utf8Command (Windows)", () => {
     )
     expect(out).toContain("[Console]::OutputEncoding")
     expect(out).toContain("UTF8Encoding]::new($false)")
-    expect(out).toContain("Write-Output 'ñ'\n$lazunoxSucceeded = $?")
+    expect(out).toContain("Write-Output 'ñ'\n$script:lazunoxSucceeded = $?")
   })
   test("Git Bash y otros shells no se tocan", () => {
     expect(utf8Command("C:\\Program Files\\Git\\bin\\bash.exe", "echo ñ", false, "win32")).toBe("echo ñ")
@@ -28,8 +28,8 @@ describe("utf8Command (Windows)", () => {
 test("PowerShell conserva el comando y usa LASTEXITCODE sin confundir stderr con errores de cmdlet", () => {
   const command = "python -m unittest test_estadistica 2>&1"
   const script = utf8Command("powershell", command, true, "win32")
-  expect(script).toContain(command + "\n$lazunoxSucceeded = $?")
-  expect(script).toContain("exit $LASTEXITCODE")
+  expect(script).toContain(command + "\n$script:lazunoxSucceeded = $?")
+  expect(script).toContain("exit $lazunoxExit")
   expect(script).toContain("NativeCommandError")
 })
 
@@ -37,6 +37,8 @@ describe("PowerShell real en Windows: código con stderr nativo", () => {
   for (const [command, code] of [
     ["python -c \"import sys; print('OK', file=sys.stderr)\" 2>&1", 0],
     ["python -c \"import sys; print('FAILED', file=sys.stderr); sys.exit(7)\" 2>&1", 7],
+    ['python -c "import sys; print(\'OK\', file=sys.stderr)" 2>&1; echo "Código de salida: $LASTEXITCODE"', 0],
+    ['python -c "import sys; print(\'OK\', file=sys.stderr)" 2>&1; Write-Output "---EXIT $LASTEXITCODE"', 0],
     ["Write-Error 'fallo real'", 1],
     ["python -c \"print('ok')\"; Write-Error 'fallo real'", 1],
     ["exit 4", 4],
@@ -45,6 +47,13 @@ describe("PowerShell real en Windows: código con stderr nativo", () => {
       const script = utf8Command("powershell", command, true, "win32")
       const result = Bun.spawnSync(["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
       expect(result.exitCode).toBe(code)
+      const output = new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr)
+      if (command.includes("file=sys.stderr")) {
+        expect(output).toContain(code === 0 ? "OK" : "FAILED")
+        expect(output).not.toContain("NativeCommandError")
+        expect(output).not.toContain("CategoryInfo")
+      }
+      if (command.includes("Write-Error")) expect(output).toContain("fallo real")
     })
   }
 })

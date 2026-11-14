@@ -56,6 +56,9 @@ export function resumenLista(todos: ReadonlyArray<Todo.Info>): string {
 function avanceLista(todos: ReadonlyArray<Todo.Info>) {
   const actual = todos.find((todo) => todo.status === "in_progress")
   if (!actual) return ""
+  const posterior = todos.slice(todos.indexOf(actual) + 1).find((todo) => todo.status === "completed")
+  if (posterior)
+    return `\nPlan: marcaste «${posterior.content.slice(0, 120)}» como lista pero «${actual.content.slice(0, 120)}» sigue en curso; si ya está, márcala completed.`
   const siguiente = todos.find((todo) => todo.status === "pending")
   return `\nEn curso: «${actual.content}». ${siguiente ? `Al terminarla, márcala completed junto con la llamada que empiece «${siguiente.content}».` : "Es la última: ciérrala al terminar."}`
 }
@@ -75,8 +78,10 @@ export function validarDependencias(todos: ReadonlyArray<Todo.Info>): string | u
   for (let i = 0; i < todos.length; i++) {
     const id = todos[i]!.id
     if (id === undefined) continue
-    if (!ID_VALIDO.test(id)) return `El id «${id.slice(0, 60)}» no es válido: usa letras, números, «-», «_» o «.» (máximo 40). Corrige y vuelve a llamar a todowrite.`
-    if (porId.has(id)) return `El id «${id}» está repetido en la lista: cada id debe ser único. Corrige y vuelve a llamar a todowrite.`
+    if (!ID_VALIDO.test(id))
+      return `El id «${id.slice(0, 60)}» no es válido: usa letras, números, «-», «_» o «.» (máximo 40). Corrige y vuelve a llamar a todowrite.`
+    if (porId.has(id))
+      return `El id «${id}» está repetido en la lista: cada id debe ser único. Corrige y vuelve a llamar a todowrite.`
     porId.set(id, i)
   }
   const nombre = (i: number) => `«${todos[i]!.content}»`
@@ -110,7 +115,8 @@ export function validarDependencias(todos: ReadonlyArray<Todo.Info>): string | u
   for (let i = 0; i < todos.length; i++) {
     if (color[i] !== 0) continue
     const ciclo = visitar(i)
-    if (ciclo) return `Hay un ciclo de dependencias: ${ciclo.map(nombre).join(" -> ")}. Rompe el ciclo y vuelve a llamar a todowrite.`
+    if (ciclo)
+      return `Hay un ciclo de dependencias: ${ciclo.map(nombre).join(" -> ")}. Rompe el ciclo y vuelve a llamar a todowrite.`
   }
   // Orden: no se empieza ni se termina una tarea antes que sus dependencias.
   for (let i = 0; i < todos.length; i++) {

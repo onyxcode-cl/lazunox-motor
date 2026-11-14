@@ -24,6 +24,21 @@ export function avisoAvance(actual: string | undefined, siguiente: string | unde
     return `Si «${actual}» ya está lista, márcala completed; es la última: ciérrala al terminar. Si no, sigue sin llamar a todowrite.`
   return `Si «${actual}» ya está lista, márcala completed y pon «${siguiente}» in_progress junto con tu próxima herramienta; si no, sigue sin llamar a todowrite.`
 }
+/** Aviso corto pegado al resultado; no decide por el modelo qué tarea terminó. */
+export function avanceEnResultado(todos: ReadonlyArray<Todo.Info>) {
+  const actual = todos.find((todo) => todo.status === "in_progress") ?? todos.find((todo) => todo.status === "pending")
+  if (!actual) return
+  const siguiente = todos.find((todo) => todo !== actual && todo.status === "pending")
+  const nombre = (text: string) => text.replace(/\s+/g, " ").slice(0, 120)
+  return `Plan: si «${nombre(actual.content)}» quedó lista, márcala completed${siguiente ? ` y pon «${nombre(siguiente.content)}» in_progress` : ""} junto con tu próxima herramienta.`
+}
+
+/** Incluye PowerShell y shell: una comprobación exitosa también puede cerrar la etapa de verificar. */
+export function avisaResultado(tool: string, metadata: Record<string, unknown>) {
+  if (["edit", "write", "apply_patch", "multiedit", "cuaderno_editar"].includes(tool)) return true
+  return ["bash", "shell", "shell_wait"].includes(tool) && metadata.exit === 0 && metadata.running !== true
+}
+
 export const TODO_CLOSE =
   "Antes de terminar, actualiza el plan con todowrite: marca completed lo hecho y cancelled lo que no harás, con un motivo breve en el contenido. Conserva los criterios verificar. Este es el único turno de cierre: usa solo todowrite y no añadas explicaciones ni hagas más trabajo."
 

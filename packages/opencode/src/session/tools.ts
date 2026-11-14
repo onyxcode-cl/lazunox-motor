@@ -1,3 +1,5 @@
+import { SessionReminders } from "./reminders"
+import { Todo } from "./todo"
 import { Agent } from "@/agent/agent"
 import { conGanchoDeFallo } from "./ganchos-fallo"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -69,6 +71,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const flags = yield* RuntimeFlags.Service
   // Lazunox (4D): opcional para no exigirlo a quien arma esta capa sin instrucciones.
   const instruction = Option.getOrUndefined(yield* Effect.serviceOption(Instruction.Service))
+  // También se usa este resolvedor fuera del bucle de sesión, sin servicio de plan.
+  const todos = Option.getOrUndefined(yield* Effect.serviceOption(Todo.Service))
 
   // Lazunox (4D): tras editar un archivo se adjuntan las reglas por ruta que le corresponden (una vez por turno, con tope).
   const conReglas = Effect.fnUntraced(function* <T extends { output: string }>(
@@ -77,7 +81,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     ctx: Tool.Context,
     result: T,
   ) {
-    if (!instruction || (id !== "edit" && id !== "write" && id !== "apply_patch" && id !== "cuaderno_editar")) return result
+    if (!instruction || (id !== "edit" && id !== "write" && id !== "apply_patch" && id !== "cuaderno_editar"))
+      return result
     const dir = yield* InstanceState.directory
     const archivos =
       id === "apply_patch"
@@ -192,7 +197,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             )
             const result = yield* Effect.gen(function* () {
               return yield* conReglas(item.id, args as Record<string, unknown>, ctx, yield* item.execute(args, ctx))
-            }).pipe(conGanchoDeFallo(plugin, { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID ?? "", args }))
+            }).pipe(
+              conGanchoDeFallo(plugin, { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID ?? "", args }),
+            )
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -207,6 +214,15 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
               output,
             )
+            if (
+              todos &&
+              !options.abortSignal?.aborted &&
+              SessionReminders.tracksTodos(input.session, input.agent.name) &&
+              SessionReminders.avisaResultado(item.id, output.metadata)
+            ) {
+              const aviso = SessionReminders.avanceEnResultado(yield* todos.get(ctx.sessionID))
+              if (aviso) output.output += `\n\n${aviso}`
+            }
             if (options.abortSignal?.aborted) {
               yield* input.processor.completeToolCall(options.toolCallId, output)
             }
@@ -474,7 +490,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const conParalelismoSeguro = (mcpLectura: (key: string, args: unknown) => boolean) => {
     // Lazunox (7.20): último filtro de la política de la organización, para TODAS las herramientas que se arman aquí (registro, MCP directas,
     // recursos MCP, tool_search, mcp_call): lo denegado no se ofrece al modelo y, si lo nombra igual, no existe para el bucle.
-    if (Politica.hayPolitica()) for (const key of Object.keys(tools)) if (Politica.herramientaDenegada(key)) delete tools[key]
+    if (Politica.hayPolitica())
+      for (const key of Object.keys(tools)) if (Politica.herramientaDenegada(key)) delete tools[key]
     for (const [key, def] of Object.entries(tools)) {
       const original = def.execute
       if (!original) continue
@@ -508,7 +525,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       def: source.def,
       source,
     }))
-    const visibleByRules = Permission.visibleTools(Object.fromEntries(entries.map((entry) => [entry.key, entry])), ruleset)
+    const visibleByRules = Permission.visibleTools(
+      Object.fromEntries(entries.map((entry) => [entry.key, entry])),
+      ruleset,
+    )
     const visible = new Set(Object.keys(visibleByRules).filter((key) => input.userTools?.[key] !== false))
     return { entries, visible, decision: ToolSearch.decide(entries, visible, searchConfig, false) }
   })
@@ -552,7 +572,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           type: "object",
           properties: {
             query: { type: "string", description: "Texto libre o `select:nombre1,nombre2` (nombres exactos)." },
-            limit: { type: "integer", minimum: 1, maximum: ToolSearch.MAX_LIMIT, description: "Máximo de resultados (5 por defecto)." },
+            limit: {
+              type: "integer",
+              minimum: 1,
+              maximum: ToolSearch.MAX_LIMIT,
+              description: "Máximo de resultados (5 por defecto).",
+            },
           },
           required: ["query"],
         }),
@@ -593,7 +618,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           type: "object",
           properties: {
             tool: { type: "string", description: "Nombre exacto de la herramienta (del índice de tool_search)." },
-            arguments: { type: "object", description: "Argumentos según el esquema devuelto por tool_search.", additionalProperties: true },
+            arguments: {
+              type: "object",
+              description: "Argumentos según el esquema devuelto por tool_search.",
+              additionalProperties: true,
+            },
           },
           required: ["tool"],
         }),
