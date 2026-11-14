@@ -1169,3 +1169,57 @@ itFragmentFailure.live("session.processor effect tests retain partial legacy par
     { config: cfg },
   ),
 )
+
+const repetitionLLM = Layer.succeed(
+  LLM.Service,
+  LLM.Service.of({
+    stream: () =>
+      Stream.make(
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id: "text-1" }),
+        LLMEvent.textDelta({
+          id: "text-1",
+          text: "Voy a revisar el archivo de configuración para entender el problema. ".repeat(12),
+        }),
+        LLMEvent.textEnd({ id: "text-1" }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+        LLMEvent.finish({ reason: "stop" }),
+      ),
+  }),
+)
+const itRepetition = testEffect(LayerNode.compile(root, [...replacements, [LLM.node, repetitionLLM]]))
+
+itRepetition.live("V28: un bucle real se corta con un mensaje español, sin reglas internas", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const services = yield* boot()
+        const chat = yield* services.session.create({})
+        const parent = yield* user(chat.id, "continúa")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* services.provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* services.processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+        expect(
+          yield* handle.process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: ref,
+            },
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "continúa" }],
+            tools: {},
+          }),
+        ).toBe("stop")
+        expect(JSON.stringify(msg.error)).toContain("repitiendo lo mismo sin avanzar")
+        expect(JSON.stringify(msg.error)).not.toMatch(/specified a rule|doom_loop|ruleset/)
+      }),
+    { config: { ...cfg, permission: { doom_loop: "deny" } } },
+  ),
+)

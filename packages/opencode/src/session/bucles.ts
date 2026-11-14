@@ -5,7 +5,7 @@ export * as Bucles from "./bucles"
 //  - Ciclos de 2 a 5 llamadas que se repiten (A-B-A-B…): se compara herramienta + argumentos, así que leer muchos archivos distintos
 //    con la misma herramienta NO cuenta. Umbral conservador: el ciclo completo repetido 4 veces si es de largo 2 (8 llamadas) y 3 veces
 //    si es de largo 3 a 5 (9 a 15 llamadas), todas seguidas al final del turno.
-//  - Texto repetido del asistente: el mismo trozo de 64 caracteres (con letras) 8 o más veces en los últimos 6000, sin contar bloques de
+//  - Texto repetido del asistente: un ciclo idéntico repetido 8 veces seguidas al final de los últimos 6000 caracteres, sin contar bloques de
 //    código, tablas, listas, encabezados ni citas (donde repetir es normal).
 // Al detectar, el procesador hace lo mismo que el detector de siempre: pide el permiso `doom_loop` (la persona decide si seguir).
 // LAZUNOX_BUCLES_AMPLIADOS=0 apaga los dos detectores nuevos.
@@ -40,24 +40,37 @@ const MIN_VECES = 8
 
 /** Quita lo que suele repetirse sin ser un bucle: bloques de código, tablas, listas, encabezados, citas y líneas vacías. */
 export function sinEstructura(texto: string): string {
-  const sinCodigo = texto.replace(/```[\s\S]*?(```|$)/g, "\n")
-  return sinCodigo
-    .split("\n")
-    .filter((l) => {
-      const t = l.trim()
-      if (!t) return false
-      return !/^(\||[-*+]\s|\d+[.)]\s|#|>)/.test(t)
-    })
-    .join("\n")
+  // Se conserva el contexto desde el inicio: cortar antes a 12 kB perdía la apertura de la cerca.
+  const lineas: string[] = []
+  let cerca: string | undefined
+  for (const linea of texto.split("\n")) {
+    const marca = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(linea)
+    if (cerca) {
+      if (marca && marca[1][0] === cerca[0] && marca[1].length >= cerca.length && !marca[2].trim()) cerca = undefined
+      continue
+    }
+    if (marca) {
+      cerca = marca[1]
+      continue
+    }
+    const t = linea.trim()
+    if (!t || /^(\||[-*+]\s|\d+[.)]\s|#|>)/.test(t)) continue
+    lineas.push(linea)
+  }
+  return lineas.join("\n")
 }
 
 /** ¿El asistente está repitiendo el mismo trozo de texto una y otra vez? */
 export function textoRepetido(texto: string): boolean {
-  const limpio = sinEstructura(texto.slice(-VENTANA * 2)).slice(-VENTANA)
+  const limpio = sinEstructura(texto).slice(-VENTANA)
   if (limpio.length < TROZO * MIN_VECES) return false
   const trozo = limpio.slice(-TROZO)
   if ((trozo.match(/\p{L}/gu) ?? []).length < 24) return false
-  let veces = 0
-  for (let i = limpio.indexOf(trozo); i >= 0; i = limpio.indexOf(trozo, i + 1)) veces++
-  return veces >= MIN_VECES
+  // Repetir una clase CSS, cabecera o pie no basta: TODO el ciclo debe ser idéntico,
+  // sin texto nuevo entre las coincidencias. Así una lámina nueva cuenta como avance.
+  for (let largo = 1; largo <= Math.floor(limpio.length / MIN_VECES); largo++) {
+    const patron = limpio.slice(-largo)
+    if (limpio.endsWith(patron.repeat(MIN_VECES))) return true
+  }
+  return false
 }
