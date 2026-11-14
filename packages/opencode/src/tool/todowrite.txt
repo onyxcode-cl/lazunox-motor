@@ -7,7 +7,7 @@ Use proactively when:
 - The user provides multiple tasks (numbered or comma-separated) or explicitly asks for a todo list
 - New instructions arrive - capture them as todos
 - You start a task - mark it `in_progress` (only one at a time) before working
-- You reach a milestone - close verified tasks and add any follow-ups discovered during the work
+- You finish a task - mark it `completed` immediately and add any follow-ups discovered during the work
 
 ## When NOT to use
 Skip when:
@@ -28,8 +28,8 @@ Skip when:
 - Several `in_progress` are reduced to the first one.
 
 ## Rules
-- Keep the list visible for multi-step work and update at milestones. One update may close several verified tasks and mark the next `in_progress` before starting it.
-- Mark `completed` only after the required work is actually done, including any required verification. Never based on intent.
+- Keep the list visible for multi-step work. Mark each task `completed` as soon as its work and its own verification are done (never on intent), in the same response as the tool call that starts the next task; mark that next task `in_progress` there too.
+- Never leave a finished task unmarked while doing another. Final verification is its own task: do not wait for it to close earlier tasks.
 - Keep exactly one `in_progress` while work remains
 - If blocked or partial, keep it `in_progress` and add a follow-up todo describing the blocker
 - Preserve user-provided commands verbatim (flags, args, order)

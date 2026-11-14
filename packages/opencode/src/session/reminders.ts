@@ -15,10 +15,15 @@ import PLAN_APP from "./prompt/plan-app.txt"
 import { Todo } from "./todo"
 import { marcaModoPlan } from "./plan-modo"
 
-export const TODO_TOOL_STEPS = 8
+export const TODO_TOOL_STEPS = 3
 export const TODO_CLOSE_TOKENS = 2048
-export const TODO_PROGRESS =
-  "Actualiza el plan con todowrite: marca como completed lo terminado y pon in_progress lo que estás haciendo."
+export function avisoAvance(actual: string | undefined, siguiente: string | undefined) {
+  if (!actual)
+    return `Si ya terminaste alguna tarea, márcala completed y pon «${siguiente}» in_progress junto con tu próxima herramienta; si no, sigue sin llamar a todowrite.`
+  if (!siguiente)
+    return `Si «${actual}» ya está lista, márcala completed; es la última: ciérrala al terminar. Si no, sigue sin llamar a todowrite.`
+  return `Si «${actual}» ya está lista, márcala completed y pon «${siguiente}» in_progress junto con tu próxima herramienta; si no, sigue sin llamar a todowrite.`
+}
 export const TODO_CLOSE =
   "Antes de terminar, actualiza el plan con todowrite: marca completed lo hecho y cancelled lo que no harás, con un motivo breve en el contenido. Conserva los criterios verificar. Este es el único turno de cierre: usa solo todowrite y no añadas explicaciones ni hagas más trabajo."
 
@@ -29,8 +34,10 @@ export function tracksTodos(session: Pick<Session.Info, "parentID" | "permission
 /** Estado del bucle principal, fuera del historial que puede eliminar la compactación. */
 export function todoProgress() {
   let steps = 0
+  let aviso: string | undefined
   return {
     observe(parts: ReadonlyArray<SessionV1.Part>, todos: ReadonlyArray<Todo.Info>) {
+      aviso = undefined
       const tools = parts.filter(
         (part): part is SessionV1.ToolPart =>
           part.type === "tool" &&
@@ -43,11 +50,24 @@ export function todoProgress() {
       }
       // Un lote paralelo cuenta como un paso; los pasos de sesiones hijas nunca llegan aquí.
       steps = tools.length ? steps + 1 : 0
+      const actual = todos.find((todo) => todo.status === "in_progress")
+      if (
+        steps >= TODO_TOOL_STEPS ||
+        (actual &&
+          tools.some(
+            (part) =>
+              ["edit", "write", "apply_patch", "multiedit"].includes(part.tool) && part.state.status === "completed",
+          ))
+      ) {
+        aviso = avisoAvance(actual?.content, todos.find((todo) => todo.status === "pending")?.content)
+      }
     },
     next() {
-      if (steps < TODO_TOOL_STEPS) return
+      if (!aviso) return
+      const text = aviso
+      aviso = undefined
       steps = 0
-      return TODO_PROGRESS
+      return text
     },
   }
 }

@@ -162,7 +162,7 @@ test("la lista corta omite la invitación por duda y conserva la verificación a
   const text = await Bun.file(path.resolve(import.meta.dir, "../../src/tool/todowrite-corto.txt")).text()
   expect(text).not.toContain("When in doubt, use it")
   expect(text).toContain("Skip it for a single straightforward task")
-  expect(text).toContain("Mark `completed` only after the work and its verification are done")
+  expect(text).toContain("as soon as its work and its own verification are done")
 })
 
 test("las dos reglas nuevas se seleccionan por separado y no cambian las cinco anteriores", () => {
@@ -179,6 +179,8 @@ test("menos turnos: solo gpt-6 recibe el bloque, una vez, al final, con coste ac
   const bloque = Ritmo.bloque()
   expect(bloque).toContain("Never send `todowrite` alone")
   expect(bloque).toContain("run in the order given")
+  expect(bloque).toContain("Only for the last task")
+  expect(bloque).not.toContain("close the list with that single call")
   expect(astra("gpt-6-luna").split(bloque)).toHaveLength(2)
   expect(astra("gpt-6-luna").endsWith(bloque)).toBe(true)
   for (const id of ["gpt-5", "gpt-5-codex", "claude-sonnet", "gemini-3", "kimi-k2", "otro"]) expect(astra(id)).not.toContain(bloque)

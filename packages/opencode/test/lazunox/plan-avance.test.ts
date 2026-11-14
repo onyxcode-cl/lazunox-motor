@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test"
 import { Context, Effect, Layer } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Config } from "../../src/config/config"
+import { InstanceState } from "../../src/effect/instance-state"
 import path from "path"
 import { SessionReminders } from "../../src/session/reminders"
 import { SessionPrompt } from "../../src/session/prompt"
@@ -104,11 +105,114 @@ const tarea = (status = "in_progress"): Todo.Info => ({
   status,
   verificar: "Revisar el juego",
 })
+const aviso = SessionReminders.avisoAvance(tarea().content, undefined)
+const siguiente = (status = "pending"): Todo.Info => ({
+  content: "Verificar el juego",
+  status,
+  priority: "medium",
+})
 const pasos = (n: number) => Array.from({ length: n }, () => reply().tool("glob", { pattern: "*.txt" }))
 const mensajes = (input: Record<string, unknown>) => JSON.stringify(input.messages)
 
-describe("V27: avance del plan en el bucle real", () => {
-  it.instance("avisa a los 8 pasos, una sola vez, y espera otros 8; los avisos no se guardan", () =>
+describe("V28: avance del plan en el bucle real", () => {
+  it.instance("write exitoso avisa en la próxima petición con ambos nombres, una sola vez y sin guardarse", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("crea y revisa el juego")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea(), siguiente()] })
+      yield* llm.push(
+        reply().tool("write", { filePath: path.join(dir, "juego.txt"), content: "juego" }),
+        ...pasos(1),
+        reply().tool("todowrite", { todos: [tarea("completed"), siguiente("in_progress")] }),
+        reply().tool("todowrite", { todos: [tarea("completed"), siguiente("completed")] }),
+        reply().text("Listo").stop(),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      const inputs = yield* llm.inputs
+      const recordatorio = SessionReminders.avisoAvance(tarea().content, siguiente().content)
+      expect(inputs.flatMap((input, i) => (mensajes(input).includes(recordatorio) ? [i] : []))).toEqual([1])
+      expect(mensajes(inputs[1]!)).toContain("Si «Crear el juego» ya está lista")
+      expect(mensajes(inputs[1]!)).toContain("pon «Verificar el juego» in_progress junto con tu próxima herramienta")
+      expect(mensajes(inputs[1]!)).toContain("si no, sigue sin llamar a todowrite")
+      expect(JSON.stringify((yield* todasLasPartes(session.id)).partes)).not.toContain(recordatorio)
+      expect(inputs.some((input) => mensajes(input).includes(SessionReminders.TODO_CLOSE))).toBe(false)
+      expect(yield* Effect.promise(() => Bun.file(path.join(dir, "juego.txt")).text())).toBe("juego")
+    }),
+  )
+
+  it.instance("write fallido no dispara el aviso temprano", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("crea el juego")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea()] })
+      // Escribir encima del directorio falla en ambos sistemas, sin depender de permisos Unix.
+      yield* llm.push(
+        reply().tool("write", { filePath: dir, content: "juego" }),
+        reply().text("No pude escribir").stop(),
+        reply().tool("todowrite", { todos: [tarea("cancelled")] }),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      expect((yield* llm.inputs).some((input) => mensajes(input).includes(aviso))).toBe(false)
+      expect(
+        (yield* todasLasPartes(session.id)).partes.some(
+          (part) => part.type === "tool" && part.tool === "write" && part.state.status === "error",
+        ),
+      ).toBe(true)
+    }),
+  )
+
+  it.instance("write junto con todowrite no dispara aviso aunque quedan tareas pendientes", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("crea el juego")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea(), siguiente()] })
+      yield* llm.push(
+        reply()
+          .toolAt(0, "todowrite", { todos: [tarea("completed"), siguiente("in_progress")] })
+          .toolAt(1, "write", { filePath: path.join(dir, "juego.txt"), content: "juego" }),
+        ...pasos(2),
+        reply().tool("todowrite", { todos: [tarea("completed"), siguiente("completed")] }),
+        reply().text("Listo").stop(),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      expect(
+        (yield* llm.inputs).some((input) =>
+          mensajes(input).includes(SessionReminders.avisoAvance(siguiente().content, undefined)),
+        ),
+      ).toBe(false)
+      expect((yield* llm.inputs).some((input) => mensajes(input).includes(aviso))).toBe(false)
+      expect(
+        (yield* todasLasPartes(session.id)).partes.some(
+          (part) => part.type === "tool" && part.tool === "write" && part.state.status === "completed",
+        ),
+      ).toBe(true)
+    }),
+  )
+
+  it.instance("sin tarea in_progress, write no avisa antes de los tres pasos", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("crea el juego")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea("pending")] })
+      yield* llm.push(
+        reply().tool("write", { filePath: path.join(dir, "juego.txt"), content: "juego" }),
+        ...pasos(2),
+        reply().tool("todowrite", { todos: [tarea("completed")] }),
+        reply().text("Listo").stop(),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      const recordatorio = SessionReminders.avisoAvance(undefined, tarea().content)
+      expect((yield* llm.inputs).flatMap((input, i) => (mensajes(input).includes(recordatorio) ? [i] : []))).toEqual([
+        3,
+      ])
+    }),
+  )
+
+  it.instance("avisa a los 3 pasos, una sola vez, y espera otros 3; los avisos no se guardan", () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig()
       const { prompt, session } = yield* sesionConPeticion("crea el juego")
@@ -119,11 +223,9 @@ describe("V27: avance del plan en el bucle real", () => {
       yield* prompt.loop({ sessionID: session.id })
 
       const inputs = yield* llm.inputs
-      expect(
-        inputs.flatMap((input, i) => (mensajes(input).includes(SessionReminders.TODO_PROGRESS) ? [i] : [])),
-      ).toEqual([8, 16])
+      expect(inputs.flatMap((input, i) => (mensajes(input).includes(aviso) ? [i] : []))).toEqual([3, 6])
       expect(inputs.filter((input) => mensajes(input).includes(SessionReminders.TODO_CLOSE))).toHaveLength(1)
-      expect(JSON.stringify((yield* todasLasPartes(session.id)).partes)).not.toContain(SessionReminders.TODO_PROGRESS)
+      expect(JSON.stringify((yield* todasLasPartes(session.id)).partes)).not.toContain(aviso)
       expect((yield* todos.get(session.id))[0]!.status).toBe("completed")
     }),
   )
@@ -135,18 +237,14 @@ describe("V27: avance del plan en el bucle real", () => {
       const todos = yield* Todo.Service
       yield* todos.update({ sessionID: session.id, todos: [tarea()] })
       yield* llm.push(
-        ...pasos(7),
+        ...pasos(2),
         reply().tool("todowrite", { todos: [tarea()] }),
-        ...pasos(8),
+        ...pasos(3),
         reply().text("Listo").stop(),
       )
       yield* llm.tool("todowrite", { todos: [tarea("completed")] })
       yield* prompt.loop({ sessionID: session.id })
-      expect(
-        (yield* llm.inputs).flatMap((input, i) =>
-          mensajes(input).includes(SessionReminders.TODO_PROGRESS) ? [i] : [],
-        ),
-      ).toEqual([16])
+      expect((yield* llm.inputs).flatMap((input, i) => (mensajes(input).includes(aviso) ? [i] : []))).toEqual([6])
     }),
   )
 
@@ -225,13 +323,13 @@ describe("V27: avance del plan en el bucle real", () => {
       yield* llm.push(...pasos(9), reply().text("Listo").stop())
       yield* prompt.loop({ sessionID: session.id })
       expect(yield* llm.calls).toBe(10)
-      expect((yield* llm.inputs).some((input) => mensajes(input).includes(SessionReminders.TODO_PROGRESS))).toBe(false)
+      expect((yield* llm.inputs).some((input) => mensajes(input).includes(aviso))).toBe(false)
     }),
   )
 
   it.instance("los pasos de una sesión hija no avisan ni cuentan en la principal", () =>
     Effect.gen(function* () {
-      const { llm } = yield* useServerConfig()
+      const { dir, llm } = yield* useServerConfig()
       const { prompt, session, sessions } = yield* sesionConPeticion("coordina")
       const todos = yield* Todo.Service
       yield* todos.update({ sessionID: session.id, todos: [tarea()] })
@@ -243,18 +341,23 @@ describe("V27: avance del plan en el bucle real", () => {
         parts: [{ type: "text", text: "busca" }],
       })
       yield* todos.update({ sessionID: child.id, todos: [tarea()] })
-      yield* llm.push(...pasos(9), reply().text("Ayudante listo").stop())
+      yield* llm.push(
+        reply().tool("write", { filePath: path.join(dir, "ayudante.txt"), content: "listo" }),
+        ...pasos(8),
+        reply().text("Ayudante listo").stop(),
+      )
       yield* prompt.loop({ sessionID: child.id })
       expect(yield* llm.calls).toBe(10)
       yield* llm.push(
-        ...pasos(7),
+        ...pasos(2),
         reply().text("Listo").stop(),
         reply().tool("todowrite", { todos: [tarea("completed")] }),
       )
       yield* prompt.loop({ sessionID: session.id })
-      expect(yield* llm.calls).toBe(19)
-      expect((yield* llm.inputs).some((input) => mensajes(input).includes(SessionReminders.TODO_PROGRESS))).toBe(false)
+      expect(yield* llm.calls).toBe(14)
+      expect((yield* llm.inputs).some((input) => mensajes(input).includes(aviso))).toBe(false)
       expect((yield* todos.get(child.id))[0]!.status).toBe("in_progress")
+      expect(yield* Effect.promise(() => Bun.file(path.join(dir, "ayudante.txt")).text())).toBe("listo")
     }),
   )
 
@@ -268,6 +371,8 @@ describe("V27: avance del plan en el bucle real", () => {
         title: "Plan",
         permission: [{ permission: "*", pattern: "*", action: "allow" }],
       })
+      const instance = yield* InstanceState.context
+      const plan = Session.plan(session, instance)
       yield* prompt.prompt({
         sessionID: session.id,
         agent: "plan",
@@ -275,10 +380,15 @@ describe("V27: avance del plan en el bucle real", () => {
         parts: [{ type: "text", text: "planifica" }],
       })
       yield* todos.update({ sessionID: session.id, todos: [tarea()] })
-      yield* llm.push(...pasos(9), reply().text("Plan listo").stop())
+      yield* llm.push(
+        reply().tool("write", { filePath: plan, content: "plan" }),
+        ...pasos(8),
+        reply().text("Plan listo").stop(),
+      )
       yield* prompt.loop({ sessionID: session.id })
       expect(yield* llm.calls).toBe(10)
-      expect((yield* llm.inputs).some((input) => mensajes(input).includes(SessionReminders.TODO_PROGRESS))).toBe(false)
+      expect((yield* llm.inputs).some((input) => mensajes(input).includes(aviso))).toBe(false)
+      expect(yield* Effect.promise(() => Bun.file(plan).text())).toBe("plan")
     }),
   )
 
@@ -294,13 +404,13 @@ describe("V27: avance del plan en el bucle real", () => {
       )
       yield* llm.push(
         batch,
-        ...pasos(6),
+        ...pasos(2),
         reply().text("Listo").stop(),
         reply().tool("todowrite", { todos: [tarea("completed")] }),
       )
       yield* prompt.loop({ sessionID: session.id })
-      expect((yield* llm.inputs).some((input) => mensajes(input).includes(SessionReminders.TODO_PROGRESS))).toBe(false)
-      expect(yield* llm.calls).toBe(9)
+      expect((yield* llm.inputs).flatMap((input, i) => (mensajes(input).includes(aviso) ? [i] : []))).toEqual([3])
+      expect(yield* llm.calls).toBe(5)
     }),
   )
 
@@ -311,7 +421,7 @@ describe("V27: avance del plan en el bucle real", () => {
       const todos = yield* Todo.Service
       yield* todos.update({ sessionID: session.id, todos: [tarea()] })
       yield* llm.push(
-        ...pasos(6),
+        ...pasos(1),
         reply().tool("glob", { pattern: "*.txt" }).usage({ input: 95000, output: 10 }),
         reply().text("Resumen: continuar con la etapa del juego.").stop(),
         ...pasos(1),
@@ -322,11 +432,9 @@ describe("V27: avance del plan en el bucle real", () => {
       )
       yield* prompt.loop({ sessionID: session.id })
       const inputs = yield* llm.inputs
-      expect(inputs).toHaveLength(11)
-      expect(
-        inputs.flatMap((input, i) => (mensajes(input).includes(SessionReminders.TODO_PROGRESS) ? [i] : [])),
-      ).toEqual([9])
-      expect(mensajes(inputs[8]!)).toContain("Revisar el juego")
+      expect(inputs).toHaveLength(6)
+      expect(inputs.flatMap((input, i) => (mensajes(input).includes(aviso) ? [i] : []))).toEqual([4])
+      expect(mensajes(inputs[3]!)).toContain("Revisar el juego")
       expect(
         (yield* todasLasPartes(session.id)).msgs.some((msg) => msg.info.role === "assistant" && msg.info.summary),
       ).toBe(true)

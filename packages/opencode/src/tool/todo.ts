@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect"
-import * as Tool from "./tool"
+import { Tool } from "./tool"
 import DESCRIPTION_WRITE from "./todowrite.txt"
 import DESCRIPTION_WRITE_CORTA from "./todowrite-corto.txt"
 import { recorteActivo } from "./ahorro-tokens"
@@ -50,7 +50,14 @@ export function normalizarEnCurso(todos: ReadonlyArray<Todo.Info>): { todos: Tod
 /** Salida corta de una lista sin cambios: no se repite al modelo lo que acaba de enviar. */
 export function resumenLista(todos: ReadonlyArray<Todo.Info>): string {
   const n = (s: string) => todos.filter((t) => t.status === s).length
-  return `Lista guardada: ${todos.length} tareas (${n("completed")} completed, ${n("in_progress")} in_progress, ${n("pending")} pending).`
+  return `Lista guardada: ${todos.length} tareas (${n("completed")} completed, ${n("in_progress")} in_progress, ${n("pending")} pending).${avanceLista(todos)}`
+}
+
+function avanceLista(todos: ReadonlyArray<Todo.Info>) {
+  const actual = todos.find((todo) => todo.status === "in_progress")
+  if (!actual) return ""
+  const siguiente = todos.find((todo) => todo.status === "pending")
+  return `\nEn curso: «${actual.content}». ${siguiente ? `Al terminarla, márcala completed junto con la llamada que empiece «${siguiente.content}».` : "Es la última: ciérrala al terminar."}`
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -231,7 +238,9 @@ export const TodoWriteTool = Tool.define(
                 title: `${final.filter((x) => x.status !== "completed").length} todos`,
                 // Sin cambios respecto a lo enviado (ni aviso ni verificación): solo un resumen; si no, la lista final en JSON compacto.
                 output:
-                  (aviso === undefined && resultados.length === 0 ? resumenLista(final) : JSON.stringify(final)) +
+                  (aviso === undefined && resultados.length === 0
+                    ? resumenLista(final)
+                    : JSON.stringify(final) + avanceLista(final)) +
                   (aviso ? `\n${aviso}` : "") +
                   informe(entrantes, resultados),
                 metadata: {

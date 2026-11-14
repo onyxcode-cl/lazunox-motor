@@ -57,7 +57,9 @@ describe("plan ejecutable: funciones puras", () => {
     const n = normalizarEnCurso([t("a", "in_progress"), t("b", "in_progress"), t("c", "in_progress")])
     expect(n.todos.map((x) => x.status)).toEqual(["in_progress", "pending", "pending"])
     expect(n.aviso).toContain("3 tareas in_progress")
-    expect(resumenLista(n.todos)).toBe("Lista guardada: 3 tareas (0 completed, 1 in_progress, 2 pending).")
+    expect(resumenLista(n.todos)).toBe(
+      "Lista guardada: 3 tareas (0 completed, 1 in_progress, 2 pending).\nEn curso: «a». Al terminarla, márcala completed junto con la llamada que empiece «b».",
+    )
   })
 
   test("conserva verificar por id o contenido sin id; permite sustituirlo y retirarlo", () => {
@@ -257,6 +259,24 @@ const estados = (sessionID: Session.Info["id"]) =>
   })
 
 it.instance(
+  "todowrite con aviso devuelve el avance de la lista normalizada junto al JSON",
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const sessionID = (yield* sessions.create({})).id
+    const tool = yield* herramienta
+    const r = yield* tool.execute(
+      { todos: [t("primera", "in_progress"), t("siguiente", "in_progress")] },
+      contexto(sessionID),
+    )
+    expect(JSON.parse(r.output.split("\n")[0]!)).toEqual(r.metadata.todos)
+    expect(r.output).toContain("Aviso: había 2 tareas in_progress")
+    expect(r.output).toContain(
+      "En curso: «primera». Al terminarla, márcala completed junto con la llamada que empiece «siguiente».",
+    )
+  }),
+)
+
+it.instance(
   "Todo.update conserva verificar al omitirlo y respeta una retirada expresa",
   Effect.gen(function* () {
     const sessions = yield* Session.Service
@@ -368,6 +388,7 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
       )
       expect(fs.readFileSync(path.join(tmp.directory, "verificadas.txt"), "utf8")).toBe("primera\nsegunda\n")
       expect(r.metadata.todos.map((todo) => todo.status)).toEqual(["completed", "completed", "in_progress"])
+      expect(r.output).toContain("En curso: «siguiente». Es la última: ciérrala al terminar.")
       expect(yield* estados(sessionID)).toEqual(["completed", "completed", "in_progress"])
     }),
   )
@@ -406,6 +427,9 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
       expect(r.output).toContain("FALLÓ")
       expect(r.output).toContain("código 3")
       expect(r.output).toContain("rotas")
+      expect(r.output).toContain(
+        "En curso: «pasar pruebas». Al terminarla, márcala completed junto con la llamada que empiece «siguiente».",
+      )
       expect(r.metadata.todos.map((x) => x.status)).toEqual(["in_progress", "pending"])
       expect(yield* estados(sessionID)).toEqual(["in_progress", "pending"])
     }),
@@ -505,7 +529,9 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
       const sessionID = (yield* (yield* Session.Service).create({})).id
       const tool = yield* herramienta
       const r = yield* tool.execute({ todos: [t("a", "completed"), t("b", "in_progress")] }, contexto(sessionID))
-      expect(r.output).toBe("Lista guardada: 2 tareas (1 completed, 1 in_progress, 0 pending).")
+      expect(r.output).toBe(
+        "Lista guardada: 2 tareas (1 completed, 1 in_progress, 0 pending).\nEn curso: «b». Es la última: ciérrala al terminar.",
+      )
     }),
   )
 

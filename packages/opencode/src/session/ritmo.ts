@@ -8,7 +8,7 @@
 
 const lineas = [
   "Every response re-sends the whole conversation. Put all the independent work you already can into each response, but never drop a check the task needs:",
-  "- Never send `todowrite` alone: create the list together with your first exploration calls, and send each update together with the next tool call. To finish, put the final check in the last task's `verificar` (`$ <command>`) and close the list with that single call instead of running the check and then updating the list.",
+  "- Never send `todowrite` alone: create the list with your first exploration calls. Mark each finished task `completed` and the next `in_progress` together with the tool call that starts it. Only for the last task, put the final check in its `verificar` (`$ <command>`) and close it with that single call.",
   "- After a listing, read every file you are likely to need in the same response, not a few at a time.",
   "- Tool calls in one response run in the order given. When an edit is ready, send the patch and the command that checks it in the same response; put edits you have already decided into one patch.",
   "- Do not rerun a check that already passed unless something it depends on changed since; checks of behavior not yet tested still belong in your work.",
