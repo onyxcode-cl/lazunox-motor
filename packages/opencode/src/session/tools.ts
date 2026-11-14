@@ -1,5 +1,6 @@
 import { SessionReminders } from "./reminders"
 import { Todo } from "./todo"
+import { completeWrittenTask, writtenFiles } from "./todo-files"
 import { Agent } from "@/agent/agent"
 import { conGanchoDeFallo } from "./ganchos-fallo"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -220,7 +221,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               SessionReminders.tracksTodos(input.session, input.agent.name) &&
               SessionReminders.avisaResultado(item.id, output.metadata)
             ) {
-              const aviso = SessionReminders.avanceEnResultado(yield* todos.get(ctx.sessionID))
+              const previous = yield* todos.get(ctx.sessionID)
+              const completed = completeWrittenTask(
+                previous,
+                writtenFiles(item.id, args, output.metadata),
+                ctx.messages,
+              )
+              if (completed) yield* todos.update({ sessionID: ctx.sessionID, todos: completed.todos })
+              const aviso = completed?.notice ?? SessionReminders.avanceEnResultado(previous)
               if (aviso) output.output += `\n\n${aviso}`
             }
             if (options.abortSignal?.aborted) {

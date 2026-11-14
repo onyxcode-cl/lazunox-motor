@@ -62,6 +62,7 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { Todo } from "./todo"
+import { finalTitle } from "./title"
 import { SessionTools } from "./tools"
 import { Objetivo } from "./objetivo"
 import * as Presupuesto from "./presupuesto"
@@ -255,13 +256,15 @@ const layer = Layer.effect(
         .stream({
           agent: ag,
           user: firstInfo,
-          system: [],
           small: true,
           tools: {},
           model: mdl,
           sessionID: input.session.id,
           retries: 2,
-          messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
+          messages: msgs,
+          system: [
+            "Generate only the final conversation title in the language of the user's message. Return it inside <title>...</title>, with no reasoning or explanation.",
+          ],
         })
         .pipe(
           Stream.filter(LLMEvent.is.textDelta),
@@ -269,13 +272,11 @@ const layer = Layer.effect(
           Stream.mkString,
           Effect.orDie,
         )
-      const cleaned = text
-        .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
-        .split("\n")
-        .map((line) => line.trim())
-        .find((line) => line.length > 0)
-      if (!cleaned) return
-      const t = cleaned.length > 100 ? cleaned.substring(0, 97) + "..." : cleaned
+      const fallback = firstUser.parts
+        .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+        .join(" ")
+      const t = finalTitle(text, fallback)
+      if (!t) return
       yield* sessions
         .setTitle({ sessionID: input.session.id, title: t })
         .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))

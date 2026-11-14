@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Config } from "../../src/config/config"
 import { InstanceState } from "../../src/effect/instance-state"
@@ -8,6 +8,7 @@ import { SessionReminders } from "../../src/session/reminders"
 import { SessionPrompt } from "../../src/session/prompt"
 import { Session } from "../../src/session/session"
 import { Todo } from "../../src/session/todo"
+import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { reply } from "../lib/llm-server"
 import { TestConfig } from "../fixture/config"
 import { TestInstance } from "../fixture/fixture"
@@ -19,6 +20,7 @@ class PlanProvider extends Context.Service<
   PlanProvider,
   {
     push: (...replies: ReturnType<typeof reply>[]) => Effect.Effect<void>
+    title: (text: string) => Effect.Effect<void>
     text: (text: string) => Effect.Effect<void>
     tool: (name: string, input: unknown) => Effect.Effect<void>
     inputs: Effect.Effect<Record<string, unknown>[]>
@@ -31,9 +33,14 @@ const transporte = LayerNode.make({
   service: PlanProvider,
   deps: [],
   layer: Layer.sync(PlanProvider, () => {
+    let title: string | undefined
     const queue: ReturnType<typeof reply>[] = []
     const inputs: Record<string, unknown>[] = []
     return PlanProvider.of({
+      title: (text) =>
+        Effect.sync(() => {
+          title = text
+        }),
       push: (...replies) =>
         Effect.sync(() => {
           queue.push(...replies)
@@ -52,7 +59,10 @@ const transporte = LayerNode.make({
         async (url: RequestInfo | URL, init?: RequestInit) => {
           const input = (await new Request(url, init).json()) as Record<string, unknown>
           inputs.push(input)
-          const response = queue.shift()?.item()
+          const response =
+            title && JSON.stringify(input.messages).includes("Return it inside <title>")
+              ? reply().text(title).stop().item()
+              : queue.shift()?.item()
           if (!response || response.type !== "sse") throw new Error("No hay respuesta SSE preparada")
           return new Response(
             [...response.head, ...response.tail].map((line) => `data: ${JSON.stringify(line)}\n\n`).join("") +
@@ -552,7 +562,9 @@ for (const platform of ["darwin", "win32"] as const) {
       expect(line.length).toBeLessThan(230)
       for (const index of [1, 2, 3]) {
         const messages = inputs[index].messages as { role: string; content: unknown }[]
-        expect(messages.filter((m) => m.role === "tool").at(-1)?.content).toContain(line)
+        expect(messages.filter((m) => m.role === "tool").at(-1)?.content).toContain(
+          `Plan: marqué «${names[index - 1]}» como lista; sigue con «${names[index]}».`,
+        )
       }
       expect(mensajes(inputs[4])).toContain(
         "marcaste «Crear menu.html» como lista pero «Crear index.html» sigue en curso",
@@ -596,10 +608,10 @@ for (const platform of ["darwin", "win32"] as const) {
       yield* prompt.loop({ sessionID: session.id })
       const inputs = yield* llm.inputs
       expect(mensajes(inputs[1])).toContain(
-        SessionReminders.avanceEnResultado(list(["in_progress", "pending", "pending"]))!,
+        "Plan: marqué «Crear estadistica.py» como lista; sigue con «Crear tests/test_estadistica.py».",
       )
       expect(mensajes(inputs[3])).toContain(
-        SessionReminders.avanceEnResultado(list(["completed", "in_progress", "pending"]))!,
+        "Plan: marqué «Crear tests/test_estadistica.py» como lista; sigue con «Ejecutar las pruebas».",
       )
       expect(mensajes(inputs[4])).toContain("En curso: «Ejecutar las pruebas»")
     }),
@@ -635,5 +647,203 @@ it.instance("ronda 3: shell real que escribe avisa; shell con código no cero no
     expect(lastResult(1)).toContain("Plan: si «Crear el juego» quedó lista")
     expect(lastResult(2)).not.toContain("Plan:")
     expect(yield* Effect.promise(() => Bun.file(path.join(dir, "shell.txt")).text())).toContain("contenido")
+  }),
+)
+
+it.instance("V28 ronda 4: cafetería, cuatro escrituras marcan 1, 2, 3 y 4 de 5 antes de verificar", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const { prompt, session } = yield* sesionConPeticion("crea la cafetería")
+    const todos = yield* Todo.Service
+    const events = yield* EventV2Bridge.Service
+    const files = ["index.html", "menu.html", "contacto.html", "style.css"]
+    const plan = [
+      ...files.map((file, index) => ({
+        content: `Crear ${file}`,
+        status: index === 0 ? "in_progress" : "pending",
+        priority: "medium",
+      })),
+      { content: "Verificar enlaces", status: "pending", priority: "medium" },
+    ]
+    yield* todos.update({ sessionID: session.id, todos: plan })
+    const updates: (readonly Todo.Info[])[] = []
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type !== Todo.Event.Updated.type) return
+        const data = Schema.decodeUnknownSync(Todo.Event.Updated.data)(event.data)
+        if (data.sessionID === session.id) updates.push(data.todos)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
+    yield* llm.push(
+      ...files.map((file) => reply().tool("write", { filePath: path.join(dir, file), content: file })),
+      reply().tool("todowrite", { todos: plan.map((todo) => ({ ...todo, status: "completed" })) }),
+      reply().text("Listo").stop(),
+    )
+    yield* prompt.loop({ sessionID: session.id })
+    expect(updates.slice(0, 4).map((list) => list.filter((todo) => todo.status === "completed").length)).toEqual([
+      1, 2, 3, 4,
+    ])
+    expect(updates.slice(0, 4).map((list) => list.find((todo) => todo.status === "in_progress")?.content)).toEqual([
+      "Crear menu.html",
+      "Crear contacto.html",
+      "Crear style.css",
+      "Verificar enlaces",
+    ])
+    const inputs = yield* llm.inputs
+    for (let i = 0; i < 4; i++)
+      expect(mensajes(inputs[i + 1]!)).toContain(
+        `Plan: marqué «Crear ${files[i]}» como lista; sigue con «${i === 3 ? "Verificar enlaces" : `Crear ${files[i + 1]}`}».`,
+      )
+    expect((yield* todos.get(session.id)).every((todo) => todo.status === "completed")).toBe(true)
+  }),
+)
+
+it.instance("V28 ronda 4: varios archivos requieren ambas escrituras y no completan una tarea con verificar", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const { prompt, session } = yield* sesionConPeticion("crea dos páginas y comprueba otra")
+    const todos = yield* Todo.Service
+    const plan = [
+      { content: "Crear index.html y menu.html", status: "pending", priority: "medium" },
+      { content: "Crear contacto.html", status: "pending", priority: "medium", verificar: "$ exit 9" },
+    ]
+    yield* todos.update({ sessionID: session.id, todos: plan })
+    yield* llm.push(
+      reply().tool("write", { filePath: path.join(dir, "index.html"), content: "Inicio" }),
+      reply().tool("write", { filePath: path.join(dir, "menu.html"), content: "Menú" }),
+      reply().tool("write", { filePath: path.join(dir, "contacto.html"), content: "Contacto" }),
+      reply().tool("todowrite", {
+        todos: [
+          { ...plan[0], status: "completed" },
+          { ...plan[1], status: "cancelled" },
+        ],
+      }),
+      reply().text("Falta verificar contacto").stop(),
+    )
+    yield* prompt.loop({ sessionID: session.id })
+    const inputs = yield* llm.inputs
+    expect(mensajes(inputs[1]!)).not.toContain("Plan: marqué")
+    expect(mensajes(inputs[2]!)).toContain("Plan: marqué «Crear index.html y menu.html» como lista")
+    const latest = JSON.stringify(
+      (inputs[3]!.messages as { role: string }[]).filter((message) => message.role === "tool").at(-1),
+    )
+    expect(latest).not.toContain("Plan: marqué «Crear contacto.html»")
+    expect((yield* todos.get(session.id))[1]!.status).toBe("cancelled")
+  }),
+)
+
+it.instance("V28 ronda 4: una escritura fallida o un nombre ambiguo nunca completan la tarea", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const { prompt, session } = yield* sesionConPeticion("escribe y revisa index.html")
+    const todos = yield* Todo.Service
+    const plan = [
+      { content: "Crear index.html", status: "in_progress", priority: "medium" },
+      { content: "Revisar index.html", status: "pending", priority: "medium" },
+    ]
+    yield* todos.update({ sessionID: session.id, todos: plan })
+    const events = yield* EventV2Bridge.Service
+    const updates: (readonly Todo.Info[])[] = []
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type !== Todo.Event.Updated.type) return
+        const data = Schema.decodeUnknownSync(Todo.Event.Updated.data)(event.data)
+        if (data.sessionID === session.id) updates.push(data.todos)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
+    yield* llm.push(
+      reply().tool("write", { filePath: dir, content: "fallará" }),
+      reply().tool("write", { filePath: path.join(dir, "index.html"), content: "Inicio" }),
+      reply().tool("todowrite", { todos: plan.map((todo) => ({ ...todo, status: "cancelled" })) }),
+      reply().text("Sin atribuir etapas ambiguas").stop(),
+    )
+    yield* prompt.loop({ sessionID: session.id })
+    expect(updates).toHaveLength(1)
+    expect(updates[0]!.every((todo) => todo.status === "cancelled")).toBe(true)
+    expect((yield* llm.inputs).slice(0, 3).some((input) => mensajes(input).includes("Plan: marqué"))).toBe(false)
+  }),
+)
+
+it.instance("V28 ronda 4: el generador guarda solo el título final español en una sesión real", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({})
+    yield* prompt.prompt({
+      sessionID: session.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "responde ok B" }],
+    })
+    yield* llm.title(
+      'Spanish input, so title in Spanish. Message asks to reply "ok B" — keep it short.\n\n<title>Confirmación ok B</title>',
+    )
+    yield* llm.text("ok B")
+    yield* prompt.loop({ sessionID: session.id })
+    for (let i = 0; i < 50 && (yield* sessions.get(session.id)).title !== "Confirmación ok B"; i++)
+      yield* Effect.sleep("10 millis")
+    expect((yield* sessions.get(session.id)).title).toBe("Confirmación ok B")
+    const titleInput = (yield* llm.inputs).find((input) => mensajes(input).includes("Return it inside <title>"))
+    expect(titleInput).toBeDefined()
+    expect(mensajes(titleInput!)).toContain("language of the user's message")
+    expect(mensajes(titleInput!)).toContain("responde ok B")
+    expect(mensajes(titleInput!)).not.toContain("Generate a title for this conversation:")
+  }),
+)
+
+it.instance("V28 ronda 4: write falla en el archivo nombrado por la tarea y no publica completed", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const { prompt, session } = yield* sesionConPeticion("crea index.html")
+    const todos = yield* Todo.Service
+    yield* Effect.promise(() => Bun.write(path.join(dir, "index.html", ".keep"), "directorio"))
+    const plan = [{ content: "Crear index.html", status: "in_progress", priority: "medium" }]
+    yield* todos.update({ sessionID: session.id, todos: plan })
+    yield* llm.push(
+      reply().tool("write", { filePath: path.join(dir, "index.html"), content: "fallará" }),
+      reply().tool("todowrite", { todos: [{ ...plan[0], status: "cancelled" }] }),
+      reply().text("No pude escribir").stop(),
+    )
+    yield* prompt.loop({ sessionID: session.id })
+    expect(mensajes((yield* llm.inputs)[1]!)).not.toContain("Plan: marqué")
+    expect(
+      (yield* todasLasPartes(session.id)).partes.some(
+        (part) => part.type === "tool" && part.tool === "write" && part.state.status === "error",
+      ),
+    ).toBe(true)
+    expect((yield* todos.get(session.id))[0]!.status).toBe("cancelled")
+  }),
+)
+
+it.instance("V28 ronda 4: varios archivos conservan el avance del mismo plan al continuar en otro turno", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const { prompt, session } = yield* sesionConPeticion("crea dos archivos")
+    const todos = yield* Todo.Service
+    const plan = [{ content: "Crear index.html y menu.html", status: "pending", priority: "medium" }]
+    yield* llm.push(
+      reply().tool("todowrite", { todos: plan }),
+      reply().tool("write", { filePath: path.join(dir, "index.html"), content: "Inicio" }),
+      reply().text("Falta menú").stop(),
+      reply().tool("todowrite", { todos: plan }),
+    )
+    yield* prompt.loop({ sessionID: session.id })
+    expect((yield* todos.get(session.id))[0]!.status).toBe("pending")
+    yield* prompt.prompt({
+      sessionID: session.id,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "sigue con el menú" }],
+    })
+    yield* llm.push(
+      reply().tool("write", { filePath: path.join(dir, "menu.html"), content: "Menú" }),
+      reply().text("Listo").stop(),
+    )
+    yield* prompt.loop({ sessionID: session.id })
+    expect((yield* todos.get(session.id))[0]!.status).toBe("completed")
+    expect(mensajes((yield* llm.inputs).at(-1)!)).toContain("Plan: marqué «Crear index.html y menu.html» como lista.")
   }),
 )
