@@ -1,6 +1,6 @@
 export * as PermissionReview from "./review"
 
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { PermissionReview } from "@opencode-ai/core/permission/review"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
@@ -9,6 +9,9 @@ import { ProviderTransform } from "@/provider/transform"
 import { MessageV2 } from "@/session/message-v2"
 import { Session } from "@/session/session"
 import { InstanceState } from "@/effect/instance-state"
+import { RuntimeFlags } from "@/effect/runtime-flags"
+import { ProviderHeaders } from "@opencode-ai/core/provider-headers"
+import { Flag } from "@opencode-ai/core/flag/flag"
 
 export function userTexts(messages: readonly SessionV1.WithParts[]) {
   return messages
@@ -28,6 +31,8 @@ export const review = (request: PermissionV1.Request, provider: Provider.Interfa
     Effect.gen(function* () {
       if (request.permission !== "bash" || typeof request.metadata.command !== "string") return ""
       const instance = yield* InstanceState.context
+      // Provider's RuntimeFlags dependency is private in some callers of the reviewer.
+      const flags = Option.getOrUndefined(yield* Effect.serviceOption(RuntimeFlags.Service))
       const sessions = yield* Session.Service
       let session = yield* sessions.get(request.sessionID)
       const visited = new Set<string>()
@@ -71,6 +76,16 @@ export const review = (request: PermissionV1.Request, provider: Provider.Interfa
             ...(model.variants?.minimal ?? model.variants?.low),
           }),
           maxOutputTokens: PermissionReview.MAX_TOKENS,
+          headers: {
+            ...ProviderHeaders.identification({
+              providerID: model.providerID,
+              projectID: instance.project.id,
+              sessionID: session.id,
+              requestID: user.id,
+              client: flags?.client ?? Flag.OPENCODE_CLIENT,
+            }),
+            ...model.headers,
+          },
           abortSignal: signal,
         }),
       )

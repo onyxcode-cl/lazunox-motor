@@ -9,6 +9,8 @@ import { SessionRunnerModel } from "../session/runner/model"
 import { Catalog } from "../catalog"
 import { Location } from "../location"
 import { ProviderV2 } from "../provider"
+import { ProviderHeaders } from "../provider-headers"
+import { Flag } from "../flag/flag"
 
 export const review = (request: PermissionV2.Request) =>
   PermissionReview.run(
@@ -46,8 +48,9 @@ export const review = (request: PermissionV2.Request) =>
             })
           : current
       const messages = yield* store.context(session.id)
+      const user = messages.findLast((message) => message.type === "user")
       const userMessages = messages.flatMap((message) => (message.type === "user" ? [message.text] : []))
-      if (!userMessages.length) return ""
+      if (!user) return ""
       const input = PermissionReview.payload({
         userMessages,
         command: request.metadata.command,
@@ -63,6 +66,19 @@ export const review = (request: PermissionV2.Request) =>
         .stream(
           LLM.request({
             model,
+            http: {
+              headers: {
+                ...ProviderHeaders.identification({
+                  providerID: String(model.provider),
+                  projectID: location.project.id,
+                  sessionID: session.id,
+                  requestID: user.id,
+                  client: Flag.OPENCODE_CLIENT,
+                }),
+                ...model.route.defaults.headers,
+                ...model.defaults?.http?.headers,
+              },
+            },
             system: [SystemPart.make(PermissionReview.SYSTEM)],
             messages: [Message.user(input)],
             generation: { maxTokens: PermissionReview.MAX_TOKENS },

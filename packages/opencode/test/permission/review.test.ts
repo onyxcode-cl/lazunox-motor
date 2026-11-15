@@ -209,6 +209,7 @@ for (const output of [
         expect(calls[1]?.providerOptions?.["review-test"]).toMatchObject({ reasoningEffort: "low" })
         expect(calls[2]?.providerOptions?.["review-test"]).toMatchObject({ reasoningEffort: "minimal" })
         expect(calls[0]?.responseFormat).toEqual({ type: "json" })
+        expect(Object.keys(calls[0]?.headers ?? {}).filter((name) => name.startsWith("x-opencode-"))).toEqual([])
       }),
     { config },
   )
