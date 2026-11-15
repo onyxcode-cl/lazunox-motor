@@ -113,6 +113,36 @@ function basePart(messageID: string, id: string) {
 }
 
 describe("session.message-v2.toModelMessage", () => {
+  test("an old unknown file recovers on the next turn without changing the stored history", async () => {
+    const input: SessionV1.WithParts[] = [
+      {
+        info: userInfo("m-old"),
+        parts: [
+          {
+            ...basePart("m-old", "p-old-file"),
+            type: "file",
+            mime: "application/octet-stream",
+            filename: "datos.gld",
+            url: `data:application/octet-stream;base64,${Buffer.from("contenido legible del gld").toString("base64")}`,
+          },
+        ],
+      },
+      {
+        info: userInfo("m-next"),
+        parts: [{ ...basePart("m-next", "p-next-text"), type: "text", text: "continúa" }],
+      },
+    ]
+    const snapshot = structuredClone(input)
+    const history = await MessageV2.toModelMessages(input, model)
+    expect(history[0].content).toMatchObject([{ type: "file", mediaType: "application/octet-stream" }])
+    const result = ProviderTransform.message(history, model, {})
+    expect(result[0].content).toEqual([
+      { type: "text", text: 'Archivo adjunto "datos.gld" (application/octet-stream):\ncontenido legible del gld' },
+    ])
+    expect(result[1].content).toEqual([{ type: "text", text: "continúa" }])
+    expect(input).toEqual(snapshot)
+  })
+
   test("filters out messages with no parts", async () => {
     const input: SessionV1.WithParts[] = [
       {

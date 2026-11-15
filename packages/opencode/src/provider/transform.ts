@@ -413,6 +413,48 @@ function applyCaching(msgs: ModelMessage[], model: Provider.Model): ModelMessage
   return msgs
 }
 
+// Only inspect/send the first MiB. Streaming decode avoids rejecting a UTF-8 character cut at the limit.
+function attachmentText(data: string | Uint8Array | ArrayBuffer | URL) {
+  const limit = 1024 * 1024
+  try {
+    const bytes = (() => {
+      if (data instanceof ArrayBuffer) return new Uint8Array(data, 0, Math.min(data.byteLength, limit + 1))
+      if (data instanceof Uint8Array) return data.subarray(0, limit + 1)
+      const source = String(data)
+      if (data instanceof URL && data.protocol !== "data:") return undefined
+      if (!source.startsWith("data:")) return Buffer.from(source.slice(0, Math.ceil((limit + 1) / 3) * 4), "base64")
+      const comma = source.indexOf(",")
+      if (comma === -1) return undefined
+      if (source.slice(0, comma).endsWith(";base64")) {
+        return Buffer.from(source.slice(comma + 1, comma + 1 + Math.ceil((limit + 1) / 3) * 4), "base64")
+      }
+      // Non-base64 data URLs encode bytes as %XX. Decode a bounded prefix without fetching URLs.
+      const payload = new URL(source).href.slice(comma + 1)
+      const result = new Uint8Array(Math.min(payload.length, limit + 1))
+      let count = 0
+      for (let i = 0; i < payload.length && count < result.length; i++) {
+        if (payload[i] !== "%") {
+          result[count++] = payload.charCodeAt(i)
+          continue
+        }
+        const hex = payload.slice(i + 1, i + 3)
+        if (!/^[\da-f]{2}$/i.test(hex)) return undefined
+        result[count++] = Number.parseInt(hex, 16)
+        i += 2
+      }
+      return result.subarray(0, count)
+    })()
+    if (!bytes) return undefined
+    const truncated = bytes.length > limit
+    const prefix = bytes.subarray(0, limit)
+    if (prefix.includes(0)) return undefined
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(prefix, { stream: truncated })
+    return { text, truncated }
+  } catch {
+    return undefined
+  }
+}
+
 function unsupportedParts(msgs: ModelMessage[], model: Provider.Model): ModelMessage[] {
   return msgs.map((msg) => {
     if (msg.role !== "user" || !Array.isArray(msg.content)) return msg
@@ -437,6 +479,15 @@ function unsupportedParts(msgs: ModelMessage[], model: Provider.Model): ModelMes
       const mime = part.type === "image" ? String(part.image).split(";")[0].replace("data:", "") : part.mediaType
       const filename = part.type === "file" ? part.filename : undefined
       const modality = mimeToModality(mime)
+      if (part.type === "file" && !modality) {
+        const decoded = attachmentText(part.data)
+        return {
+          type: "text" as const,
+          text: decoded
+            ? `Archivo adjunto "${filename ?? "archivo"}" (${mime}):\n${decoded.text}${decoded.truncated ? "\n[Contenido recortado: se muestra solo el comienzo del archivo, hasta 1 MiB.]" : ""}`
+            : `[Archivo adjunto "${filename ?? "archivo"}" (${mime}): archivo binario no legible directamente. Si está en el proyecto, se puede inspeccionar con herramientas.]`,
+        }
+      }
       if (!modality) return part
       if (model.capabilities.input[modality]) return part
 
