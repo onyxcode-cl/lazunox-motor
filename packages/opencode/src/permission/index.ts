@@ -7,7 +7,8 @@ import os from "os"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "@/plugin"
-import * as SiempreDisco from "./siempre-disco"
+import { SiempreDisco } from "./siempre-disco"
+import { ShellRules } from "@opencode-ai/core/permission/shell-rules"
 import * as RutasProtegidas from "./rutas-protegidas"
 import * as Sugerencia from "./sugerencia"
 import * as Capas from "./capas"
@@ -19,7 +20,9 @@ export type AskInput = PermissionV1.AskInput & { readonly efectivo?: Capas.Efect
 
 export interface Interface {
   readonly ask: (input: AskInput) => Effect.Effect<void, PermissionV1.Error>
-  readonly reply: (input: PermissionV1.ReplyInput) => Effect.Effect<void, PermissionV1.NotFoundError>
+  readonly reply: (
+    input: PermissionV1.ReplyInput,
+  ) => Effect.Effect<void, PermissionV1.NotFoundError | PermissionV1.InvalidRulesError>
   readonly list: () => Effect.Effect<ReadonlyArray<PermissionV1.Request>>
   /** Lazunox (Ola 7, 7.22): gestionar los «siempre» guardados de esta carpeta (opcional para no romper dobles de prueba). */
   readonly siempre?: {
@@ -65,16 +68,36 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const events = yield* EventV2Bridge.Service
     const plugin = yield* Plugin.Service
+    const instances = new Set<State>()
     const state = yield* InstanceState.make<State>(
       Effect.fn("Permission.state")(function* (ctx) {
         // Lazunox: los «siempre» guardados de esta carpeta (si la app lo encendió) arrancan ya aprobados.
         const state: State = {
           pending: new Map<PermissionV1.ID, PendingEntry>(),
-          approved: SiempreDisco.cargar(ctx.directory).map((r) => ({ ...r, action: "allow" as const })),
-          directory: ctx.directory,
+          approved: [],
+          directory: ctx.worktree && ctx.worktree !== "/" ? ctx.worktree : ctx.directory,
           worktree: ctx.worktree && ctx.worktree !== "/" ? ctx.worktree : ctx.directory,
           baseRutas: ctx.worktree || ctx.directory,
         }
+
+        // Import valid legacy folder rules into the project once; remove the source so revocation stays effective.
+        if (state.directory !== ctx.directory && SiempreDisco.activo()) {
+          const legacy = SiempreDisco.cargar(ctx.directory)
+          if (legacy.length) SiempreDisco.guardar(state.directory, legacy)
+          if (
+            legacy.length &&
+            legacy.every((rule) =>
+              SiempreDisco.cargar(state.directory).some(
+                (saved) => saved.permission === rule.permission && saved.pattern === rule.pattern,
+              ),
+            )
+          )
+            SiempreDisco.olvidar(ctx.directory)
+        }
+        state.approved.push(
+          ...SiempreDisco.cargar(state.directory).map((rule) => ({ ...rule, action: "allow" as const })),
+        )
+        instances.add(state)
 
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
@@ -82,6 +105,7 @@ const layer = Layer.effect(
               yield* Deferred.fail(item.deferred, new PermissionV1.RejectedError())
             }
             state.pending.clear()
+            instances.delete(state)
           }),
         )
 
@@ -90,27 +114,35 @@ const layer = Layer.effect(
     )
 
     const ask = Effect.fn("Permission.ask")(function* (input: AskInput) {
-      const { approved, pending, worktree, baseRutas } = yield* InstanceState.get(state)
+      const current = yield* InstanceState.get(state)
+      const { approved, pending, worktree, baseRutas } = current
+      for (const rule of SiempreDisco.cargar(current.directory)) {
+        if (!approved.some((saved) => saved.permission === rule.permission && saved.pattern === rule.pattern))
+          approved.push({ ...rule, action: "allow" })
+      }
       const { ruleset: rulesetPlano, efectivo: efectivoIn, ...request } = input
       // Lazunox (B1): con capas, `decidir` aplica política > `deny` de la config > agente+modo > padre; sin ellas es `evaluate(ruleset)`.
       const ef: Capas.Efectivo = efectivoIn ?? { ruleset: rulesetPlano, piso: [] }
       const ruleset: PermissionV1.Ruleset = ef.piso.length ? [...ef.ruleset, ...ef.piso.flat()] : ef.ruleset
       const decidir = (pattern: string) => Capas.decidir(ef, request.permission, pattern)
-      const agente = typeof request.metadata?.["lazunox_agente"] === "string" ? request.metadata["lazunox_agente"] : undefined
+      const agente =
+        typeof request.metadata?.["lazunox_agente"] === "string" ? request.metadata["lazunox_agente"] : undefined
       let needsAsk = false
       // Lazunox (6.8): aviso `permission.denied` a los plugins (solo informa; sin argumentos de la llamada) y el error de siempre.
-      const negar = (ruleset: PermissionV1.Ruleset, origen: "regla" | "plugin") =>
+      const negar = (ruleset: PermissionV1.Ruleset, origen: "regla" | "plugin", permission = request.permission) =>
         Effect.gen(function* () {
-          const reglas = ruleset.filter((rule) => Wildcard.match(request.permission, rule.permission))
+          const reglas = ruleset.filter((rule) => Wildcard.match(permission, rule.permission))
           yield* plugin
             .trigger(
               "permission.denied",
               {
                 sessionID: String(request.sessionID),
                 ...(request.tool?.callID ? { callID: request.tool.callID } : {}),
-                permission: request.permission,
+                permission,
                 origen,
-                reglas: reglas.slice(0, 20).map((r) => ({ permission: r.permission, pattern: r.pattern, action: r.action })),
+                reglas: reglas
+                  .slice(0, 20)
+                  .map((r) => ({ permission: r.permission, pattern: r.pattern, action: r.action })),
               },
               {},
             )
@@ -121,7 +153,11 @@ const layer = Layer.effect(
       let protegido = false
 
       for (const pattern of request.patterns) {
-        if (request.permission === "edit" && RutasProtegidas.activo() && RutasProtegidas.esProtegida(pattern, process.env, { agente, raiz: worktree, base: baseRutas })) {
+        if (
+          request.permission === "edit" &&
+          RutasProtegidas.activo() &&
+          RutasProtegidas.esProtegida(pattern, process.env, { agente, raiz: worktree, base: baseRutas })
+        ) {
           if (decidir(pattern).action === "deny") {
             return yield* negar(ruleset, "regla")
           }
@@ -131,13 +167,30 @@ const layer = Layer.effect(
         }
         // Lazunox: un «siempre» (de esta sesión o guardado en disco) nunca levanta un `deny` vigente de las reglas de la llamada.
         const base = decidir(pattern)
-        const rule = base.action === "deny" ? base : (approved.findLast(coincide(request.permission, pattern)) ?? base)
+        const rule =
+          base.action === "deny" || request.metadata.unparsed === true
+            ? base
+            : (approved.findLast(coincide(request.permission, pattern)) ?? base)
         yield* Effect.logInfo("evaluated", { permission: request.permission, pattern, action: rule })
         if (rule.action === "deny") {
           return yield* negar(ruleset, "regla")
         }
         if (rule.action === "allow") continue
         needsAsk = true
+      }
+
+      // Shell access checks share the bash card. Explicit deny still wins; approval covers this whole invocation.
+      if (request.permission === "bash") {
+        for (const permission of ["external_directory", "read"]) {
+          const values = request.metadata[permission === "read" ? "readPatterns" : "patterns"]
+          if (!Array.isArray(values)) continue
+          for (const pattern of values.filter((value): value is string => typeof value === "string")) {
+            const rule = Capas.decidir(ef, permission, pattern)
+            if (rule.action === "deny") return yield* negar([rule], "regla", permission)
+            const remembered = approved.findLast(coincide(permission, pattern))
+            if (rule.action === "ask" && remembered?.action !== "allow") needsAsk = true
+          }
+        }
       }
 
       if (!needsAsk) return
@@ -196,7 +249,7 @@ const layer = Layer.effect(
               }
             : request.metadata,
         // Una ruta protegida no se puede aprobar con «siempre» (el «siempre» de un archivo no debe cubrir los demás).
-        always: protegido ? [] : request.always,
+        always: protegido ? [] : request.permission === "bash" ? ShellRules.selected(request.always) : request.always,
         tool: request.tool,
       }
       yield* Effect.logInfo("asking", { id, permission: info.permission, patterns: info.patterns })
@@ -218,6 +271,16 @@ const layer = Layer.effect(
       const existing = pending.get(input.requestID)
       if (!existing) return yield* new PermissionV1.NotFoundError({ requestID: input.requestID })
 
+      if (
+        input.reply === "always" &&
+        input.rules &&
+        existing.info.permission === "bash" &&
+        input.rules.some((rule) => !existing.info.always.includes(rule) || !ShellRules.valid(rule))
+      )
+        return yield* new PermissionV1.InvalidRulesError({
+          message: "Las reglas deben ser un subconjunto de las sugeridas y no tener prefijos vetados.",
+        })
+
       pending.delete(input.requestID)
       yield* events.publish(Event.Replied, {
         sessionID: existing.info.sessionID,
@@ -228,28 +291,23 @@ const layer = Layer.effect(
       if (input.reply === "reject") {
         yield* Deferred.fail(
           existing.deferred,
-          input.message
-            ? new PermissionV1.CorrectedError({ feedback: input.message })
-            : new PermissionV1.RejectedError(),
+          existing.info.permission === "doom_loop"
+            ? new PermissionV1.RejectedError()
+            : new PermissionV1.CorrectedError({
+                feedback: input.message?.trim() || "La persona no aprobó esta acción.",
+              }),
         )
-
-        for (const [id, item] of pending.entries()) {
-          if (item.info.sessionID !== existing.info.sessionID) continue
-          pending.delete(id)
-          yield* events.publish(Event.Replied, {
-            sessionID: item.info.sessionID,
-            requestID: item.info.id,
-            reply: "reject",
-          })
-          yield* Deferred.fail(item.deferred, new PermissionV1.RejectedError())
-        }
         return
       }
 
       yield* Deferred.succeed(existing.deferred, undefined)
       if (input.reply === "once") return
 
-      for (const pattern of existing.info.always) {
+      const rules =
+        existing.info.permission === "bash"
+          ? ShellRules.selected(existing.info.always, input.rules)
+          : existing.info.always
+      for (const pattern of rules) {
         approved.push({
           permission: existing.info.permission,
           pattern,
@@ -258,12 +316,24 @@ const layer = Layer.effect(
       }
       SiempreDisco.guardar(
         state_.directory,
-        existing.info.always.map((pattern) => ({ permission: existing.info.permission, pattern })),
+        rules.map((pattern) => ({ permission: existing.info.permission, pattern })),
       )
 
       for (const [id, item] of pending.entries()) {
         if (item.info.sessionID !== existing.info.sessionID) continue
-        if (item.info.metadata?.lazunoxProtegido) continue
+        if (item.info.metadata?.lazunoxProtegido || item.info.metadata?.unparsed === true) continue
+        if (
+          item.info.permission === "bash" &&
+          Array.isArray(item.info.metadata.externalDirectories) &&
+          item.info.metadata.externalDirectories.length
+        )
+          continue
+        if (
+          item.info.permission === "bash" &&
+          Array.isArray(item.info.metadata.readPatterns) &&
+          item.info.metadata.readPatterns.length
+        )
+          continue
         const ok = item.info.patterns.every(
           (pattern) => evaluate(item.info.permission, pattern, approved).action === "allow",
         )
@@ -304,13 +374,15 @@ const layer = Layer.effect(
         const st = yield* InstanceState.get(state)
         const quitada = SiempreDisco.borrarUno(st.directory, id)
         if (!quitada) return false
-        olvidarEnMemoria(st.approved, quitada)
+        for (const instance of instances)
+          if (instance.directory === st.directory) olvidarEnMemoria(instance.approved, quitada)
         return true
       }),
       borrarTodos: Effect.fn("Permission.siempre.borrarTodos")(function* () {
         const st = yield* InstanceState.get(state)
         const quitadas = SiempreDisco.borrarTodas(st.directory)
-        for (const r of quitadas) olvidarEnMemoria(st.approved, r)
+        for (const instance of instances)
+          if (instance.directory === st.directory) for (const r of quitadas) olvidarEnMemoria(instance.approved, r)
         return quitadas.length
       }),
     }
@@ -376,7 +448,10 @@ export function disabled(tools: string[], rulesetOEfectivo: PermissionV1.Ruleset
   )
 }
 
-export function visibleTools<T>(tools: Record<string, T>, ruleset: PermissionV1.Ruleset | Capas.Efectivo): Record<string, T> {
+export function visibleTools<T>(
+  tools: Record<string, T>,
+  ruleset: PermissionV1.Ruleset | Capas.Efectivo,
+): Record<string, T> {
   const hidden = disabled(Object.keys(tools), ruleset)
   return Object.fromEntries(Object.entries(tools).filter(([name]) => !hidden.has(name)))
 }

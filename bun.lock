@@ -294,6 +294,9 @@
         "opencode": "./bin/opencode",
       },
       "dependencies": {
+        "web-tree-sitter": "0.25.10",
+        "tree-sitter-bash": "0.25.0",
+        "tree-sitter-powershell": "0.25.10",
         "@ai-sdk/alibaba": "1.0.17",
         "@ai-sdk/amazon-bedrock": "4.0.166",
         "@ai-sdk/anthropic": "3.0.111",

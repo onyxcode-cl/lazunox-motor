@@ -77,6 +77,8 @@ import type {
   PermissionsGetOutput,
   PermissionsReplyInput,
   PermissionsReplyOutput,
+  PermissionsReviewInput,
+  PermissionsReviewOutput,
   FilesListInput,
   FilesListOutput,
   FilesFindInput,
@@ -746,10 +748,21 @@ export function make(options: ClientOptions) {
           {
             method: "POST",
             path: `/api/session/${encodeURIComponent(input.sessionID)}/permission/${encodeURIComponent(input.requestID)}/reply`,
-            body: { reply: input["reply"], message: input["message"] },
+            body: { reply: input["reply"], message: input["message"], rules: input["rules"] },
             successStatus: 204,
             declaredStatuses: [404, 400, 401],
             empty: true,
+          },
+          requestOptions,
+        ),
+      review: (input: PermissionsReviewInput, requestOptions?: RequestOptions) =>
+        request<PermissionsReviewOutput>(
+          {
+            method: "POST",
+            path: `/api/session/${encodeURIComponent(input.sessionID)}/permission/${encodeURIComponent(input.requestID)}/review`,
+            successStatus: 200,
+            declaredStatuses: [404, 400, 401],
+            empty: false,
           },
           requestOptions,
         ),

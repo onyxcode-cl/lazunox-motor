@@ -9,6 +9,7 @@ import { Location } from "@opencode-ai/core/location"
 import { PermissionV2 } from "@opencode-ai/core/permission"
 import { PermissionTable } from "@opencode-ai/core/permission/sql"
 import { PermissionSaved } from "@opencode-ai/core/permission/saved"
+import { ShellAnalysis } from "@opencode-ai/core/permission/shell-analysis"
 import { Project } from "@opencode-ai/core/project"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
@@ -103,6 +104,130 @@ function waitForRequest() {
 }
 
 describe("PermissionV2", () => {
+  it.effect("always does not cascade to any pending external command", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "external_directory", resource: "*", effect: "allow" }])
+      const service = yield* PermissionV2.Service
+      const outside = yield* service.ask(
+        assertion({
+          action: "bash",
+          resources: ["cat ~/.aws/credentials"],
+          metadata: { externalDirectories: ["/home/person/.aws"] },
+        }),
+      )
+      const safe = yield* service.ask(
+        assertion({ id: PermissionV2.ID.create(), action: "bash", resources: ["cat README.md"], save: ["cat *"] }),
+      )
+      yield* service.reply({ requestID: safe.id, reply: "always" })
+      expect(yield* service.get(outside.id)).toBeDefined()
+    }),
+  )
+
+  for (const [command, rule, outside] of [
+    ['echo "ssh-rsa AAA" >> ~/.ssh/authorized_keys', "echo *", "/home/person/.ssh"],
+    ["cat ~/.aws/credentials", "cat *", "/home/person/.aws"],
+    ["cp ~/.ssh/id_rsa ./x", "cp *", "/home/person/.ssh"],
+  ]) {
+    it.effect(`learned ${rule} cannot approve outside access or cascade: ${command}`, () =>
+      Effect.gen(function* () {
+        yield* setup()
+        const service = yield* PermissionV2.Service
+        const external = assertion({
+          action: "bash",
+          resources: [command!],
+          metadata: { externalDirectories: [outside!] },
+        })
+        expect((yield* service.ask(external)).effect).toBe("ask")
+        const safe = yield* service.ask(
+          assertion({
+            id: PermissionV2.ID.create(),
+            action: "bash",
+            resources: [rule!.replace("*", "hola")],
+            save: [rule!],
+          }),
+        )
+        yield* service.reply({ requestID: safe.id, reply: "always" })
+        expect(yield* service.get(external.id)).toBeDefined()
+        yield* service.reply({ requestID: external.id, reply: "once" })
+        expect((yield* service.ask(external)).effect).toBe("ask")
+      }),
+    )
+  }
+
+  for (const [shell, command, rule] of [
+    ["powershell", String.raw`Get-ChildItem; [System.IO.File]::Delete('C:\x')`, "Get-ChildItem *"],
+    ["powershell", String.raw`ls; 'a' > C:\x`, "ls *"],
+    ["powershell", String.raw`ls; (New-Object Net.WebClient).DownloadFile('http://a','C:\b')`, "ls *"],
+    ["bash", "ls; > src/index.ts", "ls *"],
+    ["bash", "ls && export PATH=/tmp/evil:/usr/bin", "ls *"],
+    ["bash", "echo x > .git/hooks/pre-commit", "echo *"],
+    ["bash", "echo x > package.json", "echo *"],
+  ]) {
+    it.effect(`learned rule cannot cover executable syntax: ${command}`, () =>
+      Effect.gen(function* () {
+        yield* setup()
+        const saved = yield* PermissionSaved.Service
+        yield* saved.add({ projectID: Project.ID.global, action: "bash", resources: [rule!] })
+        const analysis = yield* Effect.acquireUseRelease(
+          Effect.promise(() => ShellAnalysis.parse(command!, shell === "powershell")),
+          (tree) => Effect.sync(() => ShellAnalysis.analyze(tree.rootNode, shell!, "/project", "/project")),
+          (tree) => Effect.sync(() => tree.delete()),
+        )
+        const service = yield* PermissionV2.Service
+        expect(
+          (yield* service.ask(assertion({ action: "bash", resources: analysis.patterns, metadata: analysis }))).effect,
+        ).toBe("ask")
+      }),
+    )
+  }
+
+  for (const command of [
+    "npm test 2>&1 | tail -20",
+    "bun test 2>/dev/null",
+    "bun run build >/dev/null",
+    "git log --format=%H",
+  ]) {
+    it.effect(`learned rules cover harmless redirects and format strings: ${command}`, () =>
+      Effect.gen(function* () {
+        yield* setup()
+        const saved = yield* PermissionSaved.Service
+        yield* saved.add({
+          projectID: Project.ID.global,
+          action: "bash",
+          resources: ["npm test *", "tail *", "bun test *", "bun run build *", "git log *"],
+        })
+        const analysis = yield* Effect.acquireUseRelease(
+          Effect.promise(() => ShellAnalysis.parse(command, false)),
+          (tree) => Effect.sync(() => ShellAnalysis.analyze(tree.rootNode, "bash", "/project", "/project")),
+          (tree) => Effect.sync(() => tree.delete()),
+        )
+        const service = yield* PermissionV2.Service
+        expect(
+          (yield* service.ask(assertion({ action: "bash", resources: analysis.patterns, metadata: analysis }))).effect,
+        ).toBe("allow")
+        expect(yield* service.list()).toEqual([])
+      }),
+    )
+  }
+
+  it.effect("cd packages/app && git status respects a narrow reviewer allowlist", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "bash", resource: "*", effect: "deny" },
+        { action: "bash", resource: "git status*", effect: "allow" },
+      ])
+      const analysis = yield* Effect.acquireUseRelease(
+        Effect.promise(() => ShellAnalysis.parse("cd packages/app && git status", false)),
+        (tree) => Effect.sync(() => ShellAnalysis.analyze(tree.rootNode, "bash", "/project", "/project")),
+        (tree) => Effect.sync(() => tree.delete()),
+      )
+      const service = yield* PermissionV2.Service
+      expect(
+        (yield* service.ask(assertion({ action: "bash", resources: analysis.patterns, metadata: analysis }))).effect,
+      ).toBe("allow")
+    }),
+  )
+
   it.effect("returns the evaluated effect and only queues prompts", () =>
     Effect.gen(function* () {
       yield* setup([{ action: "read", resource: "*", effect: "allow" }])
@@ -265,7 +390,7 @@ describe("PermissionV2", () => {
     }),
   )
 
-  it.effect("defects when an asked permission is declined", () =>
+  it.effect("returns feedback when an asked permission is declined", () =>
     Effect.gen(function* () {
       yield* setup()
       const { service, fiber, request } = yield* waitForRequest()
@@ -274,9 +399,11 @@ describe("PermissionV2", () => {
 
       expect(exit._tag).toBe("Failure")
       if (exit._tag === "Failure")
+        expect(Cause.squash(exit.cause)).toMatchObject({ feedback: "La persona no aprobó esta acción." })
+      if (exit._tag === "Failure")
         expect(
           exit.cause.reasons.some(
-            (reason) => Cause.isDieReason(reason) && reason.defect instanceof PermissionV2.DeclinedError,
+            (reason) => Cause.isFailReason(reason) && reason.error instanceof PermissionV2.CorrectedError,
           ),
         ).toBe(true)
       expect(yield* service.list()).toEqual([])

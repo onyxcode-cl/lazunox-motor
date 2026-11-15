@@ -453,12 +453,23 @@ type Endpoint9_6Input = {
   readonly requestID: Endpoint9_6Request["params"]["requestID"]
   readonly reply: Endpoint9_6Request["payload"]["reply"]
   readonly message?: Endpoint9_6Request["payload"]["message"]
+  readonly rules?: Endpoint9_6Request["payload"]["rules"]
 }
 const Endpoint9_6 = (raw: RawClient["server.permission"]) => (input: Endpoint9_6Input) =>
   raw["session.permission.reply"]({
     params: { sessionID: input["sessionID"], requestID: input["requestID"] },
-    payload: { reply: input["reply"], message: input["message"] },
+    payload: { reply: input["reply"], message: input["message"], rules: input["rules"] },
   }).pipe(Effect.mapError(mapClientError))
+
+type Endpoint9_7Request = Parameters<RawClient["server.permission"]["session.permission.review"]>[0]
+type Endpoint9_7Input = {
+  readonly sessionID: Endpoint9_7Request["params"]["sessionID"]
+  readonly requestID: Endpoint9_7Request["params"]["requestID"]
+}
+const Endpoint9_7 = (raw: RawClient["server.permission"]) => (input: Endpoint9_7Input) =>
+  raw["session.permission.review"]({ params: { sessionID: input["sessionID"], requestID: input["requestID"] } }).pipe(
+    Effect.mapError(mapClientError),
+  )
 
 const adaptGroup9 = (raw: RawClient["server.permission"]) => ({
   listRequests: Endpoint9_0(raw),
@@ -468,6 +479,7 @@ const adaptGroup9 = (raw: RawClient["server.permission"]) => ({
   list: Endpoint9_4(raw),
   get: Endpoint9_5(raw),
   reply: Endpoint9_6(raw),
+  review: Endpoint9_7(raw),
 })
 
 type Endpoint10_0Request = Parameters<RawClient["server.fs"]["fs.list"]>[0]

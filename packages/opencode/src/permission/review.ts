@@ -1,0 +1,79 @@
+export * as PermissionReview from "./review"
+
+import { Effect } from "effect"
+import { PermissionReview } from "@opencode-ai/core/permission/review"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Provider } from "@/provider/provider"
+import { ProviderTransform } from "@/provider/transform"
+import { MessageV2 } from "@/session/message-v2"
+import { Session } from "@/session/session"
+import { InstanceState } from "@/effect/instance-state"
+
+export function userTexts(messages: readonly SessionV1.WithParts[]) {
+  return messages
+    .filter((message) => message.info.role === "user")
+    .toSorted((a, b) => a.info.time.created - b.info.time.created)
+    .flatMap((message) =>
+      message.parts.flatMap((part) =>
+        part.type === "text" && !part.synthetic && !part.ignored && part.metadata?.permissionReviewExclude !== true
+          ? [part.text]
+          : [],
+      ),
+    )
+}
+
+export const review = (request: PermissionV1.Request, provider: Provider.Interface) =>
+  PermissionReview.run(
+    Effect.gen(function* () {
+      if (request.permission !== "bash" || typeof request.metadata.command !== "string") return ""
+      const instance = yield* InstanceState.context
+      const sessions = yield* Session.Service
+      let session = yield* sessions.get(request.sessionID)
+      const visited = new Set<string>()
+      while (session.parentID) {
+        if (visited.has(session.id)) return ""
+        visited.add(session.id)
+        session = yield* sessions.get(session.parentID)
+      }
+      const messages = yield* MessageV2.stream(session.id)
+      const user = MessageV2.latest(messages).user
+      if (!user) return ""
+      const texts = userTexts(messages)
+      if (!texts.length) return ""
+      const small = yield* provider.getSmallModel(user.model.providerID)
+      const model =
+        small?.providerID === user.model.providerID
+          ? small
+          : yield* provider.getModel(user.model.providerID, user.model.modelID)
+      const language = yield* provider.getLanguage(model)
+      const text = PermissionReview.payload({
+        userMessages: texts,
+        command: request.metadata.command,
+        shell: typeof request.metadata.shell === "string" ? request.metadata.shell : "unknown",
+        os: process.platform,
+        cwd: typeof request.metadata.cwd === "string" ? request.metadata.cwd : instance.directory,
+        project: instance.worktree === "/" ? instance.directory : instance.worktree,
+        externalDirectories: Array.isArray(request.metadata.externalDirectories)
+          ? request.metadata.externalDirectories.filter((value): value is string => typeof value === "string")
+          : [],
+      })
+      // Direct provider call: no agent prompt, plugins, tools, conversation transforms, or telemetry payloads.
+      const result = yield* Effect.tryPromise((signal) =>
+        language.doGenerate({
+          prompt: [
+            { role: "system", content: PermissionReview.SYSTEM },
+            { role: "user", content: [{ type: "text", text }] },
+          ],
+          responseFormat: { type: "json" },
+          providerOptions: ProviderTransform.providerOptions(model, {
+            ...ProviderTransform.smallOptions(model),
+            ...(model.variants?.minimal ?? model.variants?.low),
+          }),
+          maxOutputTokens: PermissionReview.MAX_TOKENS,
+          abortSignal: signal,
+        }),
+      )
+      return result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+    }),
+  )

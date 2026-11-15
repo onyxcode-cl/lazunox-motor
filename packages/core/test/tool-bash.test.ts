@@ -172,7 +172,7 @@ describe("BashTool", () => {
               combineOutput: true,
               maxOutputBytes: BashTool.MAX_CAPTURE_BYTES,
             })
-            expect(assertions).toMatchObject([{ sessionID, action: "bash", resources: ["pwd"], save: ["pwd"] }])
+            expect(assertions).toMatchObject([{ sessionID, action: "bash", resources: ["pwd"], save: ["pwd *"] }])
           }),
         )
       },
@@ -270,9 +270,9 @@ describe("BashTool", () => {
         ).pipe(
           Effect.andThen(
             Effect.sync(() => {
-              expect(assertions.map((item) => item.action)).toEqual(["external_directory", "bash"])
+              expect(assertions.map((item) => item.action)).toEqual(["bash"])
               expect(assertions[0]).toMatchObject({
-                resources: [path.join(realpathSync(outside.path), "*").replaceAll("\\", "/")],
+                metadata: { externalDirectories: [realpathSync(outside.path)] },
               })
               expect(runs).toHaveLength(1)
             }),
@@ -286,17 +286,17 @@ describe("BashTool", () => {
     ),
   )
 
-  it.live("does not execute after external-directory or bash denial", () =>
+  it.live("does not execute after the unified bash request is denied", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
       ([active, outside]) =>
         Effect.gen(function* () {
           reset()
-          denyAction = "external_directory"
+          denyAction = "bash"
           yield* withTool(active.path, (registry) =>
             executeTool(registry, call({ command: "pwd", workdir: outside.path })),
           )
-          expect(assertions.map((item) => item.action)).toEqual(["external_directory"])
+          expect(assertions.map((item) => item.action)).toEqual(["bash"])
           expect(runs).toEqual([])
 
           reset()
@@ -312,7 +312,7 @@ describe("BashTool", () => {
     ),
   )
 
-  it.live("reports external command arguments as advisory warnings without enforcing approval", () =>
+  it.live("includes external command arguments in the bash permission", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
       ([active, outside]) => {
@@ -421,9 +421,6 @@ describe("BashTool", () => {
 test("keeps locked deferred parity TODOs visible", async () => {
   const source = await fs.readFile(new URL("../src/tool/bash.ts", import.meta.url), "utf8")
   for (const todo of [
-    "Port tree-sitter bash / PowerShell parser-based approval reduction.",
-    "Port BashArity reusable command-prefix approvals.",
-    "Replace token-based command-argument external-directory advisories with parser-based detection.",
     "Restore PowerShell and cmd-specific invocation/path handling on Windows.",
     "Add plugin shell.env environment augmentation once V2 plugin hooks exist.",
     "Add durable/live progress metadata streaming for long-running commands once V2 tool invocation progress context is wired.",

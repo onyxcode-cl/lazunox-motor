@@ -11,7 +11,7 @@ import { Shell } from "@opencode-ai/core/shell"
 import { ShellTool } from "../../src/tool/shell"
 import { Filesystem } from "@/util/filesystem"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
-import type { Permission } from "../../src/permission"
+import { Permission } from "../../src/permission"
 import { Agent } from "../../src/agent/agent"
 import { Truncate } from "@/tool/truncate"
 import { SessionID, MessageID } from "../../src/session/schema"
@@ -364,7 +364,7 @@ describe("tool.shell permissions", () => {
               ).toMatchObject({ message: err.message })
               const bashReq = requests.find((r) => r.permission === "bash")
               expect(bashReq).toBeDefined()
-              expect(bashReq!.always).toContain("Remove-Item *")
+              expect(bashReq!.always).not.toContain("Remove-Item *")
               expect(bashReq!.always).not.toContain("Remove-Item -Recurse *")
             }),
           )
@@ -389,9 +389,9 @@ describe("tool.shell permissions", () => {
             capture(requests, err),
           ),
         ).toMatchObject({ message: err.message })
-        const extDirReq = requests.find((r) => r.permission === "external_directory")
+        const extDirReq = requests.find((r) => r.permission === "bash")
         expect(extDirReq).toBeDefined()
-        expect(extDirReq!.patterns).toContain(want)
+        expect(extDirReq!.metadata.patterns).toContain(want)
       }),
     ),
   )
@@ -415,10 +415,10 @@ describe("tool.shell permissions", () => {
                   },
                   capture(requests),
                 )
-                const extDirReq = requests.find((r) => r.permission === "external_directory")
+                const extDirReq = requests.find((r) => r.permission === "bash")
                 const bashReq = requests.find((r) => r.permission === "bash")
                 expect(extDirReq).toBeDefined()
-                expect(extDirReq!.patterns).toContain(glob(path.join(outerTmp, "*")))
+                expect(extDirReq!.metadata.patterns).toContain(glob(path.join(outerTmp, "*")))
                 expect(bashReq).toBeDefined()
                 expect(bashReq!.patterns).toContain(`cat "${file}"`)
               }),
@@ -445,9 +445,9 @@ describe("tool.shell permissions", () => {
                   capture(requests, err),
                 ),
               ).toMatchObject({ message: err.message })
-              const extDirReq = requests.find((r) => r.permission === "external_directory")
+              const extDirReq = requests.find((r) => r.permission === "bash")
               expect(extDirReq).toBeDefined()
-              expect(extDirReq!.patterns).toContain(glob(path.join(process.env.WINDIR!, "*")))
+              expect(extDirReq!.metadata.patterns).toContain(glob(path.join(process.env.WINDIR!, "*")))
             }),
           ),
         ),
@@ -469,10 +469,10 @@ describe("tool.shell permissions", () => {
                 },
                 capture(requests),
               )
-              const extDirReq = requests.find((r) => r.permission === "external_directory")
+              const extDirReq = requests.find((r) => r.permission === "bash")
               const bashReq = requests.find((r) => r.permission === "bash")
               expect(extDirReq).toBeDefined()
-              expect(extDirReq!.patterns).toContain(glob(path.join(process.env.WINDIR!, "*")))
+              expect(extDirReq!.metadata.patterns).toContain(glob(path.join(process.env.WINDIR!, "*")))
               expect(bashReq).toBeDefined()
               expect(bashReq!.patterns).toContain(`Get-Content ${file}`)
             }),
@@ -500,9 +500,9 @@ describe("tool.shell permissions", () => {
                     capture(requests, err),
                   ),
                 ).toMatchObject({ message: err.message })
-                expect(requests[0]?.permission).toBe("external_directory")
-                if (requests[0]?.permission !== "external_directory") return
-                expect(requests[0].patterns).toContain(glob(path.join(path.dirname(tmp), "*")))
+                expect(requests[0]?.permission).toBe("bash")
+                if (requests[0]?.permission !== "bash") return
+                expect(requests[0].metadata.patterns).toContain(glob(path.join(path.dirname(tmp), "*")))
               }),
             )
           }),
@@ -527,9 +527,9 @@ describe("tool.shell permissions", () => {
                   capture(requests, err),
                 ),
               ).toMatchObject({ message: err.message })
-              expect(requests[0]?.permission).toBe("external_directory")
-              if (requests[0]?.permission !== "external_directory") return
-              expect(requests[0].patterns).toContain(glob(path.join(os.homedir(), ".ssh", "*")))
+              expect(requests[0]?.permission).toBe("bash")
+              if (requests[0]?.permission !== "bash") return
+              expect(requests[0].metadata.patterns).toContain(glob(path.join(os.homedir(), ".ssh", "*")))
             }),
           ),
         ),
@@ -555,9 +555,9 @@ describe("tool.shell permissions", () => {
                     capture(requests, err),
                   ),
                 ).toMatchObject({ message: err.message })
-                expect(requests[0]?.permission).toBe("external_directory")
-                if (requests[0]?.permission !== "external_directory") return
-                expect(requests[0].patterns).toContain(glob(path.join(path.dirname(tmp), "*")))
+                expect(requests[0]?.permission).toBe("bash")
+                if (requests[0]?.permission !== "bash") return
+                expect(requests[0].metadata.patterns).toContain(glob(path.join(path.dirname(tmp), "*")))
               }),
             )
           }),
@@ -582,9 +582,9 @@ describe("tool.shell permissions", () => {
                   capture(requests, err),
                 ),
               ).toMatchObject({ message: err.message })
-              expect(requests[0]?.permission).toBe("external_directory")
-              if (requests[0]?.permission !== "external_directory") return
-              expect(requests[0].patterns).toContain(glob(path.join(path.dirname(item.shell), "*")))
+              expect(requests[0]?.permission).toBe("bash")
+              if (requests[0]?.permission !== "bash") return
+              expect(requests[0].metadata.patterns).toContain(glob(path.join(path.dirname(item.shell), "*")))
             }),
           ),
         ),
@@ -617,9 +617,9 @@ describe("tool.shell permissions", () => {
                       capture(requests, err),
                     ),
                   ).toMatchObject({ message: err.message })
-                  const extDirReq = requests.find((r) => r.permission === "external_directory")
+                  const extDirReq = requests.find((r) => r.permission === "bash")
                   expect(extDirReq).toBeDefined()
-                  expect(extDirReq!.patterns).toContain(glob(path.join(process.env.WINDIR!, "*")))
+                  expect(extDirReq!.metadata.patterns).toContain(glob(path.join(process.env.WINDIR!, "*")))
                 }),
               ),
             ({ key, prev }) =>
@@ -646,9 +646,9 @@ describe("tool.shell permissions", () => {
                 },
                 capture(requests),
               )
-              const extDirReq = requests.find((r) => r.permission === "external_directory")
+              const extDirReq = requests.find((r) => r.permission === "bash")
               expect(extDirReq).toBeDefined()
-              expect(extDirReq!.patterns).toContain(
+              expect(extDirReq!.metadata.patterns).toContain(
                 Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")),
               )
             }),
@@ -674,9 +674,9 @@ describe("tool.shell permissions", () => {
                   capture(requests, err),
                 ),
               ).toMatchObject({ message: err.message })
-              expect(requests[0]?.permission).toBe("external_directory")
-              if (requests[0]?.permission !== "external_directory") return
-              expect(requests[0].patterns).toContain(
+              expect(requests[0]?.permission).toBe("bash")
+              if (requests[0]?.permission !== "bash") return
+              expect(requests[0].metadata.patterns).toContain(
                 Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")),
               )
             }),
@@ -702,9 +702,9 @@ describe("tool.shell permissions", () => {
                   capture(requests, err),
                 ),
               ).toMatchObject({ message: err.message })
-              expect(requests[0]?.permission).toBe("external_directory")
-              if (requests[0]?.permission !== "external_directory") return
-              expect(requests[0].patterns).toContain(
+              expect(requests[0]?.permission).toBe("bash")
+              if (requests[0]?.permission !== "bash") return
+              expect(requests[0].metadata.patterns).toContain(
                 Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")),
               )
             }),
@@ -727,13 +727,14 @@ describe("tool.shell permissions", () => {
                 },
                 capture(requests),
               )
-              const extDirReq = requests.find((r) => r.permission === "external_directory")
+              const extDirReq = requests.find((r) => r.permission === "bash")
               const bashReq = requests.find((r) => r.permission === "bash")
               expect(extDirReq).toBeDefined()
-              expect(extDirReq!.patterns).toContain(
+              expect(extDirReq!.metadata.patterns).toContain(
                 Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")),
               )
-              expect(bashReq).toBeUndefined()
+              expect(bashReq?.patterns).toEqual([])
+              expect(bashReq?.always).toEqual([])
             }),
           ),
         ),
@@ -779,9 +780,9 @@ describe("tool.shell permissions", () => {
               },
               capture(requests),
             )
-            const extDirReq = requests.find((r) => r.permission === "external_directory")
+            const extDirReq = requests.find((r) => r.permission === "bash")
             expect(extDirReq).toBeDefined()
-            expect(extDirReq!.patterns).toContain(Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")))
+            expect(extDirReq!.metadata.patterns).toContain(Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")))
           }),
         ),
       ),
@@ -804,7 +805,7 @@ describe("tool.shell permissions", () => {
               capture(requests, err),
             ),
           ).toMatchObject({ message: err.message })
-          const extDirReq = requests.find((r) => r.permission === "external_directory")
+          const extDirReq = requests.find((r) => r.permission === "bash")
           expect(extDirReq).toBeDefined()
         }),
       )
@@ -828,9 +829,9 @@ describe("tool.shell permissions", () => {
               capture(requests, err),
             ),
           ).toMatchObject({ message: err.message })
-          const extDirReq = requests.find((r) => r.permission === "external_directory")
+          const extDirReq = requests.find((r) => r.permission === "bash")
           expect(extDirReq).toBeDefined()
-          expect(extDirReq!.patterns).toContain(glob(path.join(os.tmpdir(), "*")))
+          expect(extDirReq!.metadata.patterns).toContain(glob(path.join(os.tmpdir(), "*")))
         }),
       )
     }),
@@ -859,8 +860,8 @@ describe("tool.shell permissions", () => {
                 ),
               ).toMatchObject({ message: err.message })
 
-              const extDirReq = requests.find((r) => r.permission === "external_directory")
-              expect({ dir, patterns: extDirReq?.patterns, always: extDirReq?.always }).toEqual({
+              const extDirReq = requests.find((r) => r.permission === "bash")
+              expect({ dir, patterns: extDirReq?.metadata.patterns, always: extDirReq?.metadata.patterns }).toEqual({
                 dir,
                 patterns: [want],
                 always: [want],
@@ -891,9 +892,8 @@ describe("tool.shell permissions", () => {
                 ),
               ).toMatchObject({ message: err.message })
               expect(requests[0]).toMatchObject({
-                permission: "external_directory",
-                patterns: [want],
-                always: [want],
+                permission: "bash",
+                metadata: { patterns: [want] },
               })
             }),
           ),
@@ -918,9 +918,8 @@ describe("tool.shell permissions", () => {
                 ),
               ).toMatchObject({ message: err.message })
               expect(requests[0]).toMatchObject({
-                permission: "external_directory",
-                patterns: [want],
-                always: [want],
+                permission: "bash",
+                metadata: { patterns: [want] },
               })
             }),
           ),
@@ -948,11 +947,11 @@ describe("tool.shell permissions", () => {
               capture(requests, err),
             ),
           ).toMatchObject({ message: err.message })
-          const extDirReq = requests.find((r) => r.permission === "external_directory")
+          const extDirReq = requests.find((r) => r.permission === "bash")
           const expected = glob(path.join(outerTmp, "*"))
           expect(extDirReq).toBeDefined()
-          expect(extDirReq!.patterns).toContain(expected)
-          expect(extDirReq!.always).toContain(expected)
+          expect(extDirReq!.metadata.patterns).toContain(expected)
+          expect(extDirReq!.always).toContain("cat *")
           expect(extDirReq!.metadata).toMatchObject({
             command: `cat ${filepath}`,
             directories: [outerTmp],
@@ -977,8 +976,8 @@ describe("tool.shell permissions", () => {
             },
             capture(requests),
           )
-          const extDirReq = requests.find((r) => r.permission === "external_directory")
-          expect(extDirReq).toBeUndefined()
+          const extDirReq = requests.find((r) => r.permission === "bash")
+          expect(extDirReq?.metadata.externalDirectories).toEqual([])
         }),
       )
     }),
@@ -1005,7 +1004,25 @@ describe("tool.shell permissions", () => {
     }),
   )
 
-  each("does not ask for bash permission when command is cd only", () =>
+  each("allows cd packages/app && git status with the reviewer bash allowlist", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped({ git: true })
+      yield* Effect.promise(() => Bun.write(path.join(tmp, "packages/app/file"), ""))
+      yield* runIn(tmp, Effect.gen(function* () {
+        const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+        yield* run({ command: "cd packages/app && git status" }, capture(requests))
+        const bash = requests.find((request) => request.permission === "bash")!
+        expect(bash.patterns).toEqual(["git status"])
+        expect(bash.always).toEqual(["git status *"])
+        expect(bash.patterns.every((pattern) => Permission.evaluate("bash", pattern, [
+          { permission: "bash", pattern: "*", action: "deny" },
+          { permission: "bash", pattern: "git status*", action: "allow" },
+        ]).action === "allow")).toBe(true)
+      }))
+    }),
+  )
+
+  each("excludes cd from bash patterns and learned prefixes", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped()
       yield* runIn(
@@ -1019,7 +1036,8 @@ describe("tool.shell permissions", () => {
             capture(requests),
           )
           const bashReq = requests.find((r) => r.permission === "bash")
-          expect(bashReq).toBeUndefined()
+          expect(bashReq?.patterns).toEqual([])
+              expect(bashReq?.always).toEqual([])
         }),
       )
     }),
@@ -1310,3 +1328,24 @@ describe("tool.shell truncation", () => {
     ),
   )
 })
+
+// Replay the real server/curl/kill command through the tool, stopping at permission before any process starts.
+it.live("V29 real replay emits exactly one bash request", () => Effect.gen(function* () {
+  const tmp = yield* tmpdirScoped()
+  yield* runIn(tmp, Effect.gen(function* () {
+    const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+    const command = "python3 -m http.server 8123 >/tmp/caf-server.log 2>&1 & pid=$!; curl --retry 5 --retry-connrefused http://localhost:8123; kill $pid"
+    yield* fail({ command }, capture(requests, new Error("stop at permission")))
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.permission).toBe("bash")
+    expect(requests[0]?.metadata.command).toBe(command)
+    // macOS also checks /tmp's physical target to preserve symlink permission checks.
+    expect(requests[0]?.metadata.externalDirectories).toEqual([...new Set(["/tmp", fsSync.realpathSync("/tmp")])])
+    expect(requests[0]?.metadata.subcommands).toMatchObject([
+      { command: "python3 -m http.server 8123 >/tmp/caf-server.log 2>&1", rule: null },
+      { command: "curl --retry 5 --retry-connrefused http://localhost:8123", rule: null },
+      { command: "kill $pid", rule: null },
+      { command, rule: null },
+    ])
+  }))
+}))

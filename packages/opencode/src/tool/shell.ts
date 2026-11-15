@@ -8,11 +8,10 @@ import * as Tool from "./tool"
 import path from "path"
 import { containsPath, type InstanceContext } from "../project/instance-context"
 import { InstanceState } from "@/effect/instance-state"
-import { lazy } from "@/util/lazy"
-import { Language, type Node } from "web-tree-sitter"
+import { ShellAnalysis } from "@opencode-ai/core/permission/shell-analysis"
+import type { Node } from "web-tree-sitter"
 
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { fileURLToPath } from "url"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Shell } from "@opencode-ai/core/shell"
@@ -23,7 +22,6 @@ import { Plugin } from "@/plugin"
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { ShellPrompt, type Parameters } from "./shell/prompt"
-import { BashArity } from "@/permission/arity"
 import { ShellBackground, type Job } from "./shell/background"
 import { recorteActivo } from "./ahorro-tokens"
 import { ShellEndurecer } from "./shell/endurecer"
@@ -92,7 +90,6 @@ type Part = {
 type Scan = {
   dirs: Set<string>
   patterns: Set<string>
-  always: Set<string>
   /** Lazunox (7.7): archivos que una orden de lectura recibe, como los pide la herramienta `read` (relativos al worktree). */
   reads: Set<string>
 }
@@ -100,13 +97,6 @@ type Scan = {
 type Chunk = {
   text: string
   size: number
-}
-
-const resolveWasm = (asset: string) => {
-  if (asset.startsWith("file://")) return fileURLToPath(asset)
-  if (asset.startsWith("/") || /^[a-z]:/i.test(asset)) return asset
-  const url = new URL(asset, import.meta.url)
-  return fileURLToPath(url)
 }
 
 function parts(node: Node) {
@@ -291,48 +281,34 @@ function tail(text: string, maxLines: number, maxBytes: number) {
 }
 
 const parse = Effect.fn("ShellTool.parse")(function* (command: string, ps: boolean) {
-  const tree = yield* Effect.promise(() => parser().then((p) => (ps ? p.ps : p.bash).parse(command)))
+  const tree = yield* Effect.promise(() => ShellAnalysis.parse(command, ps))
   if (!tree) throw new Error("Failed to parse command")
   return tree
 })
 
-const ask = Effect.fn("ShellTool.ask")(function* (ctx: Tool.Context, scan: Scan, input: { command: string }) {
-  if (scan.dirs.size > 0) {
-    const directories = Array.from(scan.dirs)
-    const globs = directories.map((dir) => {
-      if (process.platform === "win32") return FSUtil.normalizePathPattern(path.join(dir, "*"))
-      return path.join(dir, "*")
-    })
-    yield* ctx.ask({
-      permission: "external_directory",
-      patterns: globs,
-      always: globs,
-      metadata: {
-        command: input.command,
-        directories,
-        patterns: globs,
-      },
-    })
-  }
-
-  // Lazunox (7.7): lecturas por shell, como permiso `read` (respeta `*.env: ask`, `deny`, etc. igual que la herramienta `read`).
-  if (scan.reads.size > 0) {
-    const archivos = Array.from(scan.reads)
-    yield* ctx.ask({
-      permission: "read",
-      patterns: archivos,
-      always: archivos,
-      metadata: { command: input.command, via: "shell" },
-    })
-  }
-
-  if (scan.patterns.size === 0) return
+const ask = Effect.fn("ShellTool.ask")(function* (
+  ctx: Tool.Context,
+  scan: Scan,
+  input: { command: string },
+  analysis: ReturnType<typeof ShellAnalysis.analyze>,
+  shell: string,
+  cwd: string,
+) {
+  const directories = [...scan.dirs]
   yield* ctx.ask({
     permission: ShellID.ToolID,
-    patterns: Array.from(scan.patterns),
-    always: Array.from(scan.always),
+    patterns: [...new Set([...scan.patterns, ...analysis.patterns])],
+    always: analysis.always,
     metadata: {
       command: input.command,
+      shell: Shell.ps(shell) ? "powershell" : Shell.name(shell),
+      cwd,
+      externalDirectories: directories,
+      subcommands: analysis.subcommands,
+      unparsed: analysis.unparsed,
+      directories,
+      patterns: directories.map((dir) => dir.replaceAll("\\", "/").replace(/\/$/, "") + "/*"),
+      readPatterns: [...scan.reads],
     },
   })
 })
@@ -356,33 +332,6 @@ function cmd(shell: string, original: string, cwd: string, env: NodeJS.ProcessEn
     detached: process.platform !== "win32",
   })
 }
-const parser = lazy(async () => {
-  const { Parser } = await import("web-tree-sitter")
-  const { default: treeWasm } = await import("web-tree-sitter/tree-sitter.wasm" as string, {
-    with: { type: "wasm" },
-  })
-  const treePath = resolveWasm(treeWasm)
-  await Parser.init({
-    locateFile() {
-      return treePath
-    },
-  })
-  const { default: bashWasm } = await import("tree-sitter-bash/tree-sitter-bash.wasm" as string, {
-    with: { type: "wasm" },
-  })
-  const { default: psWasm } = await import("tree-sitter-powershell/tree-sitter-powershell.wasm" as string, {
-    with: { type: "wasm" },
-  })
-  const bashPath = resolveWasm(bashWasm)
-  const psPath = resolveWasm(psWasm)
-  const [bashLanguage, psLanguage] = await Promise.all([Language.load(bashPath), Language.load(psPath)])
-  const bash = new Parser()
-  bash.setLanguage(bashLanguage)
-  const ps = new Parser()
-  ps.setLanguage(psLanguage)
-  return { bash, ps }
-})
-
     /** Espera como mucho yieldMs a que el trabajo termine y arma la respuesta con solo la salida nueva. */
 const settle = Effect.fn("ShellTool.settle")(function* (
   job: Job,
@@ -572,12 +521,12 @@ export const ShellTool = Tool.define(
       const scan: Scan = {
         dirs: new Set<string>(),
         patterns: new Set<string>(),
-        always: new Set<string>(),
         reads: new Set<string>(),
       }
       const shellKind = ShellID.toKind(Shell.name(shell))
-      // Lazunox (7.7): solo para bash/zsh/sh (el análisis de PowerShell y cmd queda como estaba).
-      const reforzado = ShellEndurecer.activo() && !ps && shellKind !== "cmd"
+      // Symlink checks apply to every shell; POSIX-only wrapper expansion remains below.
+      const reforzado = ShellEndurecer.activo()
+      const posix = !ps && shellKind !== "cmd"
       // Directorios desde los que se pueden resolver las rutas relativas: el de la llamada y, tras un `cd` estático, el nuevo (se mira en ambos).
       const cwds = [cwd]
       // La herramienta `read` pide la ruta relativa al worktree; en un proyecto sin git (worktree = «/») eso daría rutas desde la raíz y las reglas
@@ -607,7 +556,7 @@ export const ShellTool = Tool.define(
 
       const examinar = Effect.fnUntraced(function* (
         command: Part[],
-        opciones: { patron?: string; siempre: boolean; asignaciones?: string[]; palabras?: string[] },
+        opciones: { patron?: string; asignaciones?: string[]; palabras?: string[] },
       ) {
         const tokens = command.map((item) => item.text)
         // Para git, lecturas y envoltorios se usan TODAS las palabras (con números); para los archivos de siempre, `tokens`.
@@ -625,7 +574,7 @@ export const ShellTool = Tool.define(
           }
         }
 
-        if (reforzado) {
+        if (reforzado && posix) {
           // `git -C DIR`, `--git-dir=`, `--work-tree=` y `GIT_DIR=`: otro repositorio = una ruta más para external_directory.
           for (const arg of [...ShellEndurecer.rutasDeGit(todas), ...ShellEndurecer.rutasDeAsignaciones(opciones.asignaciones ?? [])]) {
             for (const dirActual of cwds) {
@@ -656,27 +605,26 @@ export const ShellTool = Tool.define(
             const normal = todas.map((t) => unquote(t)).join(" ").trim()
             if (normal && normal !== opciones.patron) scan.patterns.add(normal)
           }
-          if (opciones.siempre) scan.always.add(BashArity.prefix(tokens).join(" ") + " *")
         }
       })
 
       for (const node of commands(root)) {
         const command = parts(node)
-        const asignaciones = reforzado
+        const asignaciones = reforzado && posix
           ? Array.from({ length: node.childCount }, (_, i) => node.child(i))
               .filter((child): child is Node => child?.type === "variable_assignment")
               .map((child) => child.text)
           : []
-        const todas = reforzado ? palabras(node) : undefined
-        yield* examinar(command, { patron: source(node), siempre: true, asignaciones, palabras: todas })
+        const todas = reforzado && posix ? palabras(node) : undefined
+        yield* examinar(command, { patron: source(node), asignaciones, palabras: todas })
 
-        if (reforzado && todas) {
+        if (reforzado && posix && todas) {
           // Envoltorios y programas que ejecutan otra orden: la orden de dentro se evalúa TAMBIÉN (un `deny rm *` no se salta con `timeout 5 rm x`).
           const dentro = ShellEndurecer.desenvolver(todas)
           for (const interna of dentro.internas) {
             yield* examinar(
               interna.map((text) => ({ type: "word", text })),
-              { patron: interna.join(" "), siempre: true, palabras: interna },
+              { patron: interna.join(" "), palabras: interna },
             )
           }
           for (const script of dentro.scripts) {
@@ -716,7 +664,7 @@ export const ShellTool = Tool.define(
       }
 
       // Lazunox (7.7): el destino de una redirección (`> /etc/x`, `>> ~/.ssh/y`, `< archivo`) también es una ruta; /dev/null y las duplicaciones (2>&1) no.
-      if (reforzado) {
+      if (reforzado && posix) {
         for (const redir of root.descendantsOfType("file_redirect")) {
           if (!redir) continue
           const destino = redir.childForFieldName("destination")
@@ -1064,9 +1012,13 @@ export const ShellTool = Tool.define(
                   const tree = yield* Effect.acquireRelease(parse(params.command, ps), (tree) =>
                     Effect.sync(() => tree.delete()),
                   )
-                  const scan = yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
+                  const scan = name === "cmd"
+                    ? { dirs: new Set<string>(), patterns: new Set<string>(), reads: new Set<string>() }
+                    : yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
+                  const analysis = ShellAnalysis.analyze(tree.rootNode, name, cwd, instanceCtx.worktree === "/" ? instanceCtx.directory : instanceCtx.worktree)
+                  for (const directory of yield* Effect.promise(() => ShellAnalysis.externalDirectories(analysis, instanceCtx.worktree === "/" ? instanceCtx.directory : instanceCtx.worktree))) scan.dirs.add(directory)
                   if (!containsPath(cwd, instanceCtx)) scan.dirs.add(cwd)
-                  yield* ask(ctx, scan, params)
+                  yield* ask(ctx, scan, params, analysis, shell, cwd)
                   // Only attribute exit 1 to a search for a single direct command, never a pipeline or script.
                   const command = tree.rootNode.namedChild(0)
                   return (

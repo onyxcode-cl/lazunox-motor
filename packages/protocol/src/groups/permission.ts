@@ -1,12 +1,13 @@
 import { Agent } from "@opencode-ai/schema/agent"
 import { Location } from "@opencode-ai/schema/location"
 import { Permission } from "@opencode-ai/schema/permission"
+import { PermissionReview } from "@opencode-ai/schema/permission-review"
 import { PermissionSaved } from "@opencode-ai/schema/permission-saved"
 import { Project } from "@opencode-ai/schema/project"
 import { Session } from "@opencode-ai/schema/session"
 import { Context, Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
-import { PermissionNotFoundError, SessionNotFoundError } from "../errors"
+import { PermissionNotFoundError, SessionNotFoundError, InvalidRequestError } from "../errors"
 import { LocationQuery, locationQueryOpenApi } from "./location"
 
 export const makePermissionGroup = <
@@ -121,9 +122,10 @@ export const makePermissionGroup = <
         payload: Schema.Struct({
           reply: Permission.Reply,
           message: Schema.String.pipe(Schema.optional),
+          rules: Schema.Array(Schema.String).pipe(Schema.optional),
         }),
         success: HttpApiSchema.NoContent,
-        error: [SessionNotFoundError, PermissionNotFoundError],
+        error: [SessionNotFoundError, PermissionNotFoundError, InvalidRequestError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(
@@ -133,5 +135,14 @@ export const makePermissionGroup = <
             description: "Respond to a pending permission request owned by a session.",
           }),
         ),
+    )
+    .add(
+      HttpApiEndpoint.post("session.permission.review", "/api/session/:sessionID/permission/:requestID/review", {
+        params: { sessionID: Session.ID, requestID: Permission.ID },
+        success: PermissionReview.Result,
+        error: [SessionNotFoundError, PermissionNotFoundError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(OpenApi.annotations({ identifier: "v2.session.permission.review", summary: "Review a pending command" })),
     )
     .annotateMerge(OpenApi.annotations({ title: "permissions", description: "Experimental permission routes." }))

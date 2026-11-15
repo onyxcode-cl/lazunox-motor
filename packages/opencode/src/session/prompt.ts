@@ -1917,7 +1917,11 @@ const layer = Layer.effect(
         throw error
       }
 
-      const templateParts = yield* resolvePromptParts(template)
+      const templateParts = (yield* resolvePromptParts(template)).map((part) =>
+        shellMatches.length && part.type === "text"
+          ? { ...part, metadata: { ...part.metadata, permissionReviewExclude: true } }
+          : part,
+      )
       const inputFiles = new Set(
         input.parts?.filter((part) => new URL(part.url).protocol === "file:").map((part) => fileURLToPath(part.url)),
       )

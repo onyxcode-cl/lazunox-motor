@@ -17,6 +17,7 @@ import { Config } from "@/config/config"
 import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
 import { Permission } from "../../src/permission"
+import { PermissionReview } from "../../src/permission/review"
 import { Plugin } from "../../src/plugin"
 import { Provider as ProviderSvc } from "@/provider/provider"
 import { Env } from "../../src/env"
@@ -2491,4 +2492,31 @@ it.instance("nota de rebobinar solo código: llega al modelo con el siguiente me
     expect(cuenta(inputs[1])).toBe(1) // sigue en el historial, pero no se volvió a añadir
     expect(yield* revert.consumirNota(chat.id)).toBeUndefined()
   }),
+)
+
+raceNoLLMServer.instance(
+  "V29 R2 shell-expanded templates are excluded from reviewer human text",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({})
+      const started = defer<void>()
+      processorCreateStarted.push(started.resolve)
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          processorCreateStarted.length = 0
+        }),
+      )
+      const fiber = yield* prompt
+        .command({ sessionID: chat.id, command: "probe", arguments: "" })
+        .pipe(Effect.forkScoped)
+      yield* Effect.promise(() => started.promise)
+      const messages = yield* sessions.messages({ sessionID: chat.id })
+      expect(JSON.stringify(messages)).toContain("TEMPLATE_SHELL_OUTPUT")
+      expect(PermissionReview.userTexts(messages)).toEqual([])
+      yield* prompt.cancel(chat.id)
+      yield* Fiber.await(fiber)
+    }),
+  { config: { ...cfg, command: { probe: { template: "Probe: !`printf TEMPLATE_SHELL_OUTPUT`" } } } },
 )

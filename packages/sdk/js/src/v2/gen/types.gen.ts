@@ -77,6 +77,11 @@ export type Event =
   | EventTuiSessionSelect2
   | EventMcpToolsChanged
   | EventMcpBrowserOpenFailed
+  | EventMcpElicitationAsked
+  | EventMcpElicitationReplied
+  | EventMcpElicitationRejected
+  | EventSessionPlanListo
+  | EventSessionPlanDecidido
   | EventCommandExecuted
   | EventProjectUpdated
   | EventSessionStatus
@@ -622,6 +627,15 @@ export type CompactionPart = {
   auto: boolean
   overflow?: boolean
   tail_start_id?: string
+  manual_tail?: boolean
+  lazunox?: {
+    auto?: boolean
+    parcial?: boolean
+    mensajes?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    tokensAntes?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    tokensDespues?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    reinyectado?: Array<string>
+  }
 }
 
 export type Part =
@@ -668,6 +682,30 @@ export type Todo = {
    * Priority level of the task: high, medium, low
    */
   priority: string
+  verificar?: string
+  bloqueado?: boolean
+  id?: string
+  depende_de?: Array<string>
+}
+
+export type McpElicitationOption = {
+  value: string
+  label: string
+}
+
+export type McpElicitationField = {
+  name: string
+  type: "string" | "number" | "integer" | "boolean" | "enum"
+  title?: string
+  description?: string
+  required: boolean
+  format?: "email" | "uri" | "date" | "date-time"
+  minLength?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  maxLength?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  minimum?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  maximum?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  options?: Array<McpElicitationOption>
+  default?: string | number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN" | boolean
 }
 
 export type SessionStatus =
@@ -1468,6 +1506,67 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "mcp.elicitation.asked"
+        properties: {
+          id: string
+          sessionID: string
+          server: string
+          callID?: string
+          message: string
+          fields: Array<McpElicitationField>
+          expiresAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+      }
+    | {
+        id: string
+        type: "mcp.elicitation.replied"
+        properties: {
+          id: string
+          sessionID: string
+          action: "accept" | "decline" | "cancel"
+        }
+      }
+    | {
+        id: string
+        type: "mcp.elicitation.rejected"
+        properties: {
+          id: string
+          sessionID: string
+          reason: "timeout" | "abort" | "server-cancel" | "secret" | "schema" | "ambiguous"
+        }
+      }
+    | {
+        id: string
+        type: "session.plan.listo"
+        properties: {
+          sessionID: string
+          messageID?: string
+          callID?: string
+          /**
+           * Ruta del plan relativa a la carpeta del proyecto (o absoluta si vive fuera)
+           */
+          ruta: string
+          rutaAbsoluta: string
+          /**
+           * Texto del plan, acotado a 48 KB
+           */
+          contenido: string
+          truncado: boolean
+          bytes: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        }
+      }
+    | {
+        id: string
+        type: "session.plan.decidido"
+        properties: {
+          sessionID: string
+          callID?: string
+          decision: "aprobado" | "seguir"
+          ruta: string
+        }
+      }
+    | {
+        id: string
         type: "command.executed"
         properties: {
           name: string
@@ -1540,6 +1639,12 @@ export type GlobalEvent = {
         type: "session.compacted"
         properties: {
           sessionID: string
+          auto?: boolean
+          parcial?: boolean
+          mensajes?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          tokensAntes?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          tokensDespues?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          reinyectado?: Array<string>
         }
       }
     | {
@@ -1706,6 +1811,11 @@ export type AgentConfig = {
   steps?: number
   maxSteps?: number
   permission?: PermissionConfig
+  disallowed_tools?: Array<string>
+  max_turns?: number
+  background?: boolean
+  skills?: Array<string>
+  contexto?: "completo" | "minimo"
   [key: string]:
     | unknown
     | string
@@ -1730,6 +1840,10 @@ export type AgentConfig = {
     | "info"
     | number
     | PermissionConfig
+    | Array<string>
+    | Array<string>
+    | "completo"
+    | "minimo"
     | undefined
 }
 
@@ -1934,6 +2048,9 @@ export type Config = {
   enabled_providers?: Array<string>
   model?: string
   small_model?: string
+  small_model_por_servicio?: {
+    [key: string]: string
+  }
   default_agent?: string
   subagent_depth?: number
   username?: string
@@ -2020,6 +2137,20 @@ export type Config = {
     tail_turns?: number
     preserve_recent_tokens?: number
     reserved?: number
+    /**
+     * Lazunox: compact before the window is full. Tokens (integer) or "NN%" of the usable window, measured on what grows after the fixed prefix; minimum 16000, never above usable. Only read from the GLOBAL config (ignored in a project's opencode.json). Off by default.
+     */
+    umbral?: number | string
+    por_modelo?: {
+      [key: string]: {
+        umbral?: number | string
+        preserve_recent_tokens?: number
+      }
+    }
+  }
+  respaldo?: {
+    modelos?: Array<string>
+    otro_proveedor?: boolean
   }
   experimental?: {
     disable_paste_summary?: boolean
@@ -2030,6 +2161,37 @@ export type Config = {
     mcp_timeout?: number
     policies?: Array<ConfigV2ExperimentalPolicy>
   }
+}
+
+export type FolderTrustList = {
+  required: boolean
+  directories: Array<string>
+}
+
+export type FolderTrustResult = {
+  /**
+   * Canonical (physical) path that was trusted or untrusted
+   */
+  directory: string
+  trusted: boolean
+  /**
+   * false when the folder was already in that state
+   */
+  changed: boolean
+  /**
+   * Whether LAZUNOX_TRUST_REQUIRED is on for this engine
+   */
+  required: boolean
+}
+
+export type FolderNotFoundError = {
+  _tag: "FolderNotFoundError"
+  message: string
+}
+
+export type ForbiddenError = {
+  _tag: "ForbiddenError"
+  message: string
 }
 
 export type Model = {
@@ -2249,6 +2411,195 @@ export type GlobalSession = {
   project: ProjectSummary | null
 }
 
+export type TrabajoInfo = {
+  id: string
+  tipo: "shell" | "celda" | "ayudante"
+  titulo: string
+  estado: "en_curso" | "terminado" | "terminado_por_ti" | "tope_de_vida" | "perdido"
+  codigo: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  inicio: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  fin: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+}
+
+export type TrabajosResponse = {
+  trabajos: Array<TrabajoInfo>
+}
+
+export type TrabajoTerminarResponse = {
+  ok: boolean
+}
+
+export type TrabajoReanudarResponse = {
+  ok: boolean
+  motivo?: "no_existe" | "ya_en_curso" | "tope"
+}
+
+export type ObjetivoInfo = {
+  condicion: string
+  verificar?: string
+  tope: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  estado: "activo" | "pausado" | "cumplido" | "imposible" | "bloqueado" | "presupuesto_agotado" | "tope"
+  motivo?: string
+  iteraciones: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  creado: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  actualizado: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  ultimaVerificacion?: {
+    codigo: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    salida: string
+  }
+  ultimoVeredicto?: "cumplido" | "imposible" | "sigue"
+}
+
+export type ObjetivoResponse = {
+  objetivo: ObjetivoInfo
+}
+
+export type NotFoundError = {
+  name: "NotFoundError"
+  data: {
+    message: string
+  }
+}
+
+export type ObjetivoPayload = {
+  condicion?: string
+  verificar?: string
+  tope?: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  reanudar?: boolean
+}
+
+export type ObjetivoQuitarResponse = {
+  ok: boolean
+}
+
+export type ContextoFijoResponse = {
+  tokens: number
+  aproximado: boolean
+  partes: {
+    agentes: number
+    skills: number
+    mcp: number
+    instrucciones: number
+  }
+  reglasPorRuta: number
+  desglose: {
+    sistema: number
+    herramientas: number
+    mcpInstrucciones: number
+    mcpHerramientas: number
+    skills: number
+    memoria: number
+    agentes: number
+  }
+  listas: {
+    mcp: Array<{
+      nombre: string
+      servidor: string
+      tokens: number
+    }>
+    memoria: Array<{
+      ruta: string
+      tokens: number
+    }>
+    skills: Array<{
+      nombre: string
+      tokens: number
+    }>
+  }
+  ventana: {
+    contexto: number
+    usable: number
+    reservado: number
+  }
+}
+
+export type TurnoArchivo = {
+  file: string
+  status: "added" | "deleted" | "modified"
+  additions: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  deletions: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  origen: "herramienta" | "comando" | "otro"
+}
+
+export type TurnoInfo = {
+  messageID: string
+  time: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  files: Array<TurnoArchivo>
+  truncated: boolean
+  restaurable: boolean
+  motivo?: string
+}
+
+export type TurnosResponse = Array<TurnoInfo>
+
+export type TurnoDiffResponse = {
+  file: string
+  status: "added" | "deleted" | "modified"
+  additions: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  deletions: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  patch: string
+  binary: boolean
+  truncated: boolean
+}
+
+export type RebobinarConflicto = {
+  _tag: "RebobinarConflicto"
+  motivo: string
+  message: string
+}
+
+export type RebobinarRevision = {
+  archivos: Array<TurnoArchivo>
+  conflictos: Array<string>
+  protegidos: Array<string>
+  comandos: boolean
+  commitsDespues: Array<{
+    hash: string
+    asunto: string
+  }>
+  ayudantesActivos: Array<{
+    tipo: "sesion" | "ayudante" | "shell" | "celda"
+    id: string
+    titulo: string
+  }>
+  mensajes: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  restaurable: boolean
+  motivo?: string
+  bloqueado?: string
+}
+
+export type RebobinarPayload = {
+  messageID: string
+  modo: "todo" | "conversacion" | "codigo"
+  sobrescribir?: Array<string>
+}
+
+export type RebobinarResultado = {
+  modo: "todo" | "conversacion" | "codigo"
+  restaurados: Array<string>
+  borrados: Array<string>
+  omitidos: Array<{
+    file: string
+    motivo: string
+  }>
+  mensajesOcultos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  puedeDeshacer: boolean
+}
+
+export type RebobinarDeshacerPayload = {
+  sobrescribir?: Array<string>
+}
+
+export type RebobinarDeshacerResultado = {
+  restaurados: Array<string>
+  borrados: Array<string>
+  omitidos: Array<{
+    file: string
+    motivo: string
+  }>
+  conflictos: Array<string>
+}
+
 export type McpResource = {
   name: string
   uri: string
@@ -2364,12 +2715,18 @@ export type Agent = {
     modelID: string
     providerID: string
   }
+  modelSmall?: boolean
   variant?: string
   prompt?: string
   options: {
     [key: string]: unknown
   }
   steps?: number
+  usuario?: boolean
+  estricto?: PermissionRuleset
+  background?: boolean
+  skills?: Array<string>
+  contexto?: "completo" | "minimo"
 }
 
 export type LspStatus = {
@@ -2421,6 +2778,32 @@ export type McpUnsupportedOAuthError = {
 export type McpServerNotFoundError = {
   _tag: "McpServerNotFoundError"
   name: string
+  message: string
+}
+
+export type McpElicitationRequest = {
+  id: string
+  sessionID: string
+  server: string
+  callID?: string
+  message: string
+  fields: Array<McpElicitationField>
+  expiresAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+}
+
+export type McpElicitationInvalidReplyError = {
+  _tag: "McpElicitationInvalidReplyError"
+  requestID: string
+  message: string
+  errors: Array<{
+    campo: string
+    motivo: string
+  }>
+}
+
+export type McpElicitationNotFoundError = {
+  _tag: "McpElicitationNotFoundError"
+  requestID: string
   message: string
 }
 
@@ -2489,6 +2872,16 @@ export type PermissionNotFoundError = {
   message: string
 }
 
+export type PermissionSiempreList = {
+  activo: boolean
+  reglas: Array<{
+    id: string
+    permission: string
+    pattern: string
+  }>
+  aviso?: string
+}
+
 export type ProviderAuthMethod = {
   type: "oauth" | "api"
   label: string
@@ -2543,11 +2936,11 @@ export type ProviderAuthError1 = {
   }
 }
 
-export type NotFoundError = {
-  name: "NotFoundError"
-  data: {
-    message: string
-  }
+export type CompactionConflictError = {
+  _tag: "CompactionConflictError"
+  sessionID: string
+  motivo: "ocupada" | "pendiente" | "revert"
+  message: string
 }
 
 export type TextPartInput = {
@@ -2800,6 +3193,40 @@ export type OutputFormat1 =
       retryCount?: number
     }
 
+export type CompactionPart1 = {
+  id: string
+  sessionID: string
+  messageID: string
+  type: "compaction"
+  auto: boolean
+  overflow?: boolean
+  tail_start_id?: string
+  manual_tail?: boolean
+  lazunox?: {
+    auto?: boolean
+    parcial?: boolean
+    mensajes?: number | "NaN" | "Infinity" | "-Infinity"
+    tokensAntes?: number | "NaN" | "Infinity" | "-Infinity"
+    tokensDespues?: number | "NaN" | "Infinity" | "-Infinity"
+    reinyectado?: Array<string>
+  }
+}
+
+export type McpElicitationField1 = {
+  name: string
+  type: "string" | "number" | "integer" | "boolean" | "enum"
+  title?: string
+  description?: string
+  required: boolean
+  format?: "email" | "uri" | "date" | "date-time"
+  minLength?: number | "NaN" | "Infinity" | "-Infinity"
+  maxLength?: number | "NaN" | "Infinity" | "-Infinity"
+  minimum?: number | "NaN" | "Infinity" | "-Infinity"
+  maximum?: number | "NaN" | "Infinity" | "-Infinity"
+  options?: Array<McpElicitationOption>
+  default?: string | number | "NaN" | "Infinity" | "-Infinity" | boolean
+}
+
 export type SessionStatus2 = {
   id: string
   metadata?: {
@@ -2928,6 +3355,11 @@ export type V2Event =
   | TuiSessionSelect
   | McpToolsChanged
   | McpBrowserOpenFailed
+  | McpElicitationAsked
+  | McpElicitationReplied
+  | McpElicitationRejected
+  | SessionPlanListo
+  | SessionPlanDecidido
   | CommandExecuted
   | ProjectUpdated
   | SessionStatus2
@@ -2946,11 +3378,6 @@ export type V2Event =
   | GlobalDisposed
 
 export type V2EventStream = string
-
-export type ForbiddenError = {
-  _tag: "ForbiddenError"
-  message: string
-}
 
 export type ProjectCopyError = {
   name: "ProjectCopyError"
@@ -3855,6 +4282,11 @@ export type ProjectDirectories = Array<{
 export type PtyTicketConnectToken = {
   ticket: string
   expires_in: number
+}
+
+export type PermissionReviewResult = {
+  decision: "allow" | "block" | "unavailable"
+  reason: string
 }
 
 export type WorkspaceEventConnectionStatus = {
@@ -5869,6 +6301,120 @@ export type McpBrowserOpenFailed = {
   }
 }
 
+export type McpElicitationAsked = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "mcp.elicitation.asked"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    id: string
+    sessionID: string
+    server: string
+    callID?: string
+    message: string
+    fields: Array<McpElicitationField1>
+    /**
+     * Milisegundos desde epoch en que el formulario caduca
+     */
+    expiresAt: number | "NaN" | "Infinity" | "-Infinity"
+  }
+}
+
+export type McpElicitationReplied = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "mcp.elicitation.replied"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    id: string
+    sessionID: string
+    action: "accept" | "decline" | "cancel"
+  }
+}
+
+export type McpElicitationRejected = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "mcp.elicitation.rejected"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    id: string
+    sessionID: string
+    reason: "timeout" | "abort" | "server-cancel" | "secret" | "schema" | "ambiguous"
+  }
+}
+
+export type SessionPlanListo = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "session.plan.listo"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    messageID?: string
+    callID?: string
+    /**
+     * Ruta del plan relativa a la carpeta del proyecto (o absoluta si vive fuera)
+     */
+    ruta: string
+    rutaAbsoluta: string
+    /**
+     * Texto del plan, acotado a 48 KB
+     */
+    contenido: string
+    truncado: boolean
+    bytes: number | "NaN" | "Infinity" | "-Infinity"
+  }
+}
+
+export type SessionPlanDecidido = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "session.plan.decidido"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    callID?: string
+    decision: "aprobado" | "seguir"
+    ruta: string
+  }
+}
+
 export type CommandExecuted = {
   id: string
   metadata?: {
@@ -5967,6 +6513,12 @@ export type SessionCompacted = {
   location?: LocationRef
   data: {
     sessionID: string
+    auto?: boolean
+    parcial?: boolean
+    mensajes?: number | "NaN" | "Infinity" | "-Infinity"
+    tokensAntes?: number | "NaN" | "Infinity" | "-Infinity"
+    tokensDespues?: number | "NaN" | "Infinity" | "-Infinity"
+    reinyectado?: Array<string>
   }
 }
 
@@ -6905,6 +7457,75 @@ export type EventMcpBrowserOpenFailed = {
   }
 }
 
+export type EventMcpElicitationAsked = {
+  id: string
+  type: "mcp.elicitation.asked"
+  properties: {
+    id: string
+    sessionID: string
+    server: string
+    callID?: string
+    message: string
+    fields: Array<McpElicitationField1>
+    /**
+     * Milisegundos desde epoch en que el formulario caduca
+     */
+    expiresAt: number | "NaN" | "Infinity" | "-Infinity"
+  }
+}
+
+export type EventMcpElicitationReplied = {
+  id: string
+  type: "mcp.elicitation.replied"
+  properties: {
+    id: string
+    sessionID: string
+    action: "accept" | "decline" | "cancel"
+  }
+}
+
+export type EventMcpElicitationRejected = {
+  id: string
+  type: "mcp.elicitation.rejected"
+  properties: {
+    id: string
+    sessionID: string
+    reason: "timeout" | "abort" | "server-cancel" | "secret" | "schema" | "ambiguous"
+  }
+}
+
+export type EventSessionPlanListo = {
+  id: string
+  type: "session.plan.listo"
+  properties: {
+    sessionID: string
+    messageID?: string
+    callID?: string
+    /**
+     * Ruta del plan relativa a la carpeta del proyecto (o absoluta si vive fuera)
+     */
+    ruta: string
+    rutaAbsoluta: string
+    /**
+     * Texto del plan, acotado a 48 KB
+     */
+    contenido: string
+    truncado: boolean
+    bytes: number | "NaN" | "Infinity" | "-Infinity"
+  }
+}
+
+export type EventSessionPlanDecidido = {
+  id: string
+  type: "session.plan.decidido"
+  properties: {
+    sessionID: string
+    callID?: string
+    decision: "aprobado" | "seguir"
+    ruta: string
+  }
+}
+
 export type EventCommandExecuted = {
   id: string
   type: "command.executed"
@@ -6986,6 +7607,12 @@ export type EventSessionCompacted = {
   type: "session.compacted"
   properties: {
     sessionID: string
+    auto?: boolean
+    parcial?: boolean
+    mensajes?: number | "NaN" | "Infinity" | "-Infinity"
+    tokensAntes?: number | "NaN" | "Infinity" | "-Infinity"
+    tokensDespues?: number | "NaN" | "Infinity" | "-Infinity"
+    reinyectado?: Array<string>
   }
 }
 
@@ -7388,6 +8015,104 @@ export type GlobalUpgradeResponses = {
 }
 
 export type GlobalUpgradeResponse = GlobalUpgradeResponses[keyof GlobalUpgradeResponses]
+
+export type LazunoxTrustRemoveData = {
+  body?: {
+    /**
+     * Absolute path of the folder (must exist and be a folder)
+     */
+    directory: string
+  }
+  path?: never
+  query?: never
+  url: "/lazunox/trust"
+}
+
+export type LazunoxTrustRemoveErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+}
+
+export type LazunoxTrustRemoveError = LazunoxTrustRemoveErrors[keyof LazunoxTrustRemoveErrors]
+
+export type LazunoxTrustRemoveResponses = {
+  /**
+   * Folder untrusted and its instance unloaded
+   */
+  200: FolderTrustResult
+}
+
+export type LazunoxTrustRemoveResponse = LazunoxTrustRemoveResponses[keyof LazunoxTrustRemoveResponses]
+
+export type LazunoxTrustListData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/lazunox/trust"
+}
+
+export type LazunoxTrustListErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type LazunoxTrustListError = LazunoxTrustListErrors[keyof LazunoxTrustListErrors]
+
+export type LazunoxTrustListResponses = {
+  /**
+   * Trusted folders (canonical paths) and whether trust is required
+   */
+  200: FolderTrustList
+}
+
+export type LazunoxTrustListResponse = LazunoxTrustListResponses[keyof LazunoxTrustListResponses]
+
+export type LazunoxTrustAddData = {
+  body?: {
+    /**
+     * Absolute path of the folder (must exist and be a folder)
+     */
+    directory: string
+    preload?: boolean
+  }
+  path?: never
+  query?: never
+  url: "/lazunox/trust"
+}
+
+export type LazunoxTrustAddErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+  /**
+   * FolderNotFoundError
+   */
+  404: FolderNotFoundError
+}
+
+export type LazunoxTrustAddError = LazunoxTrustAddErrors[keyof LazunoxTrustAddErrors]
+
+export type LazunoxTrustAddResponses = {
+  /**
+   * Folder trusted
+   */
+  200: FolderTrustResult
+}
+
+export type LazunoxTrustAddResponse = LazunoxTrustAddResponses[keyof LazunoxTrustAddResponses]
 
 export type EventSubscribeData = {
   body?: never
@@ -7860,6 +8585,448 @@ export type ExperimentalSessionBackgroundResponses = {
 
 export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
+
+export type ExperimentalSessionTrabajosData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/trabajos"
+}
+
+export type ExperimentalSessionTrabajosErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalSessionTrabajosError =
+  ExperimentalSessionTrabajosErrors[keyof ExperimentalSessionTrabajosErrors]
+
+export type ExperimentalSessionTrabajosResponses = {
+  /**
+   * Background jobs of the session
+   */
+  200: TrabajosResponse
+}
+
+export type ExperimentalSessionTrabajosResponse =
+  ExperimentalSessionTrabajosResponses[keyof ExperimentalSessionTrabajosResponses]
+
+export type ExperimentalSessionTrabajosTerminarData = {
+  body?: never
+  path: {
+    sessionID: string
+    id: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/trabajos/{id}/terminar"
+}
+
+export type ExperimentalSessionTrabajosTerminarErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalSessionTrabajosTerminarError =
+  ExperimentalSessionTrabajosTerminarErrors[keyof ExperimentalSessionTrabajosTerminarErrors]
+
+export type ExperimentalSessionTrabajosTerminarResponses = {
+  /**
+   * Whether the job was terminated
+   */
+  200: TrabajoTerminarResponse
+}
+
+export type ExperimentalSessionTrabajosTerminarResponse =
+  ExperimentalSessionTrabajosTerminarResponses[keyof ExperimentalSessionTrabajosTerminarResponses]
+
+export type ExperimentalSessionTrabajosReanudarData = {
+  body?: never
+  path: {
+    sessionID: string
+    id: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/trabajos/{id}/reanudar"
+}
+
+export type ExperimentalSessionTrabajosReanudarErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalSessionTrabajosReanudarError =
+  ExperimentalSessionTrabajosReanudarErrors[keyof ExperimentalSessionTrabajosReanudarErrors]
+
+export type ExperimentalSessionTrabajosReanudarResponses = {
+  /**
+   * Whether the lost subagent was resumed
+   */
+  200: TrabajoReanudarResponse
+}
+
+export type ExperimentalSessionTrabajosReanudarResponse =
+  ExperimentalSessionTrabajosReanudarResponses[keyof ExperimentalSessionTrabajosReanudarResponses]
+
+export type ExperimentalSessionObjetivoQuitarData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/objetivo"
+}
+
+export type ExperimentalSessionObjetivoQuitarErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type ExperimentalSessionObjetivoQuitarError =
+  ExperimentalSessionObjetivoQuitarErrors[keyof ExperimentalSessionObjetivoQuitarErrors]
+
+export type ExperimentalSessionObjetivoQuitarResponses = {
+  /**
+   * Whether a goal was removed
+   */
+  200: ObjetivoQuitarResponse
+}
+
+export type ExperimentalSessionObjetivoQuitarResponse =
+  ExperimentalSessionObjetivoQuitarResponses[keyof ExperimentalSessionObjetivoQuitarResponses]
+
+export type ExperimentalSessionObjetivoGetData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/objetivo"
+}
+
+export type ExperimentalSessionObjetivoGetErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type ExperimentalSessionObjetivoGetError =
+  ExperimentalSessionObjetivoGetErrors[keyof ExperimentalSessionObjetivoGetErrors]
+
+export type ExperimentalSessionObjetivoGetResponses = {
+  /**
+   * Goal mode state of the session (objetivo is null when off)
+   */
+  200: ObjetivoResponse
+}
+
+export type ExperimentalSessionObjetivoGetResponse =
+  ExperimentalSessionObjetivoGetResponses[keyof ExperimentalSessionObjetivoGetResponses]
+
+export type ExperimentalSessionObjetivoCrearData = {
+  body?: ObjetivoPayload
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/objetivo"
+}
+
+export type ExperimentalSessionObjetivoCrearErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type ExperimentalSessionObjetivoCrearError =
+  ExperimentalSessionObjetivoCrearErrors[keyof ExperimentalSessionObjetivoCrearErrors]
+
+export type ExperimentalSessionObjetivoCrearResponses = {
+  /**
+   * Goal created or resumed
+   */
+  200: ObjetivoResponse
+}
+
+export type ExperimentalSessionObjetivoCrearResponse =
+  ExperimentalSessionObjetivoCrearResponses[keyof ExperimentalSessionObjetivoCrearResponses]
+
+export type ExperimentalSessionContextoFijoData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/contexto-fijo"
+}
+
+export type ExperimentalSessionContextoFijoErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type ExperimentalSessionContextoFijoError =
+  ExperimentalSessionContextoFijoErrors[keyof ExperimentalSessionContextoFijoErrors]
+
+export type ExperimentalSessionContextoFijoResponses = {
+  /**
+   * Approximate size of the fixed context of the session
+   */
+  200: ContextoFijoResponse
+}
+
+export type ExperimentalSessionContextoFijoResponse =
+  ExperimentalSessionContextoFijoResponses[keyof ExperimentalSessionContextoFijoResponses]
+
+export type ExperimentalSessionTurnosData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+    antesDe?: string
+    limite?: string
+  }
+  url: "/experimental/session/{sessionID}/turnos"
+}
+
+export type ExperimentalSessionTurnosErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type ExperimentalSessionTurnosError = ExperimentalSessionTurnosErrors[keyof ExperimentalSessionTurnosErrors]
+
+export type ExperimentalSessionTurnosResponses = {
+  /**
+   * Turns of the session with the files each one changed
+   */
+  200: TurnosResponse
+}
+
+export type ExperimentalSessionTurnosResponse =
+  ExperimentalSessionTurnosResponses[keyof ExperimentalSessionTurnosResponses]
+
+export type ExperimentalSessionTurnosDiffData = {
+  body?: never
+  path: {
+    sessionID: string
+    messageID: string
+  }
+  query: {
+    directory?: string
+    workspace?: string
+    file: string
+  }
+  url: "/experimental/session/{sessionID}/turnos/{messageID}/diff"
+}
+
+export type ExperimentalSessionTurnosDiffErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * RebobinarConflicto
+   */
+  409: RebobinarConflicto
+}
+
+export type ExperimentalSessionTurnosDiffError =
+  ExperimentalSessionTurnosDiffErrors[keyof ExperimentalSessionTurnosDiffErrors]
+
+export type ExperimentalSessionTurnosDiffResponses = {
+  /**
+   * Patch of one file changed by the turn
+   */
+  200: TurnoDiffResponse
+}
+
+export type ExperimentalSessionTurnosDiffResponse =
+  ExperimentalSessionTurnosDiffResponses[keyof ExperimentalSessionTurnosDiffResponses]
+
+export type ExperimentalSessionRebobinarRevisionData = {
+  body?: never
+  path: {
+    sessionID: string
+    messageID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/rebobinar/{messageID}"
+}
+
+export type ExperimentalSessionRebobinarRevisionErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * RebobinarConflicto
+   */
+  409: RebobinarConflicto
+}
+
+export type ExperimentalSessionRebobinarRevisionError =
+  ExperimentalSessionRebobinarRevisionErrors[keyof ExperimentalSessionRebobinarRevisionErrors]
+
+export type ExperimentalSessionRebobinarRevisionResponses = {
+  /**
+   * Preview of what rewinding to before this turn would do
+   */
+  200: RebobinarRevision
+}
+
+export type ExperimentalSessionRebobinarRevisionResponse =
+  ExperimentalSessionRebobinarRevisionResponses[keyof ExperimentalSessionRebobinarRevisionResponses]
+
+export type ExperimentalSessionRebobinarData = {
+  body?: RebobinarPayload
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/rebobinar"
+}
+
+export type ExperimentalSessionRebobinarErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * RebobinarConflicto
+   */
+  409: RebobinarConflicto
+}
+
+export type ExperimentalSessionRebobinarError =
+  ExperimentalSessionRebobinarErrors[keyof ExperimentalSessionRebobinarErrors]
+
+export type ExperimentalSessionRebobinarResponses = {
+  /**
+   * Rewind done
+   */
+  200: RebobinarResultado
+}
+
+export type ExperimentalSessionRebobinarResponse =
+  ExperimentalSessionRebobinarResponses[keyof ExperimentalSessionRebobinarResponses]
+
+export type ExperimentalSessionRebobinarDeshacerData = {
+  body?: RebobinarDeshacerPayload
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/rebobinar/deshacer"
+}
+
+export type ExperimentalSessionRebobinarDeshacerErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * RebobinarConflicto
+   */
+  409: RebobinarConflicto
+}
+
+export type ExperimentalSessionRebobinarDeshacerError =
+  ExperimentalSessionRebobinarDeshacerErrors[keyof ExperimentalSessionRebobinarDeshacerErrors]
+
+export type ExperimentalSessionRebobinarDeshacerResponses = {
+  /**
+   * Rewind undone
+   */
+  200: RebobinarDeshacerResultado
+}
+
+export type ExperimentalSessionRebobinarDeshacerResponse =
+  ExperimentalSessionRebobinarDeshacerResponses[keyof ExperimentalSessionRebobinarDeshacerResponses]
 
 export type ExperimentalResourceListData = {
   body?: never
@@ -8705,6 +9872,76 @@ export type McpDisconnectResponses = {
 
 export type McpDisconnectResponse = McpDisconnectResponses[keyof McpDisconnectResponses]
 
+export type McpElicitationListData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/mcp/elicitation"
+}
+
+export type McpElicitationListErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type McpElicitationListError = McpElicitationListErrors[keyof McpElicitationListErrors]
+
+export type McpElicitationListResponses = {
+  /**
+   * Pending MCP form requests
+   */
+  200: Array<McpElicitationRequest>
+}
+
+export type McpElicitationListResponse = McpElicitationListResponses[keyof McpElicitationListResponses]
+
+export type McpElicitationReplyData = {
+  body?: {
+    action: "accept" | "decline" | "cancel"
+    /**
+     * Valores del formulario (solo con action=accept). El motor los valida contra el esquema pedido.
+     */
+    content?: {
+      [key: string]: string | number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN" | boolean
+    }
+  }
+  path: {
+    requestID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/mcp/elicitation/{requestID}/reply"
+}
+
+export type McpElicitationReplyErrors = {
+  /**
+   * McpElicitationInvalidReplyError | InvalidRequestError
+   */
+  400: McpElicitationInvalidReplyError | InvalidRequestError
+  /**
+   * McpElicitationNotFoundError
+   */
+  404: McpElicitationNotFoundError
+}
+
+export type McpElicitationReplyError = McpElicitationReplyErrors[keyof McpElicitationReplyErrors]
+
+export type McpElicitationReplyResponses = {
+  /**
+   * MCP form answered
+   */
+  200: boolean
+}
+
+export type McpElicitationReplyResponse = McpElicitationReplyResponses[keyof McpElicitationReplyResponses]
+
 export type ProjectListData = {
   body?: never
   path?: never
@@ -9268,6 +10505,7 @@ export type PermissionReplyData = {
   body?: {
     reply: "once" | "always" | "reject"
     message?: string
+    rules?: Array<string>
   }
   path: {
     requestID: string
@@ -9300,6 +10538,133 @@ export type PermissionReplyResponses = {
 }
 
 export type PermissionReplyResponse = PermissionReplyResponses[keyof PermissionReplyResponses]
+
+export type PermissionReviewData = {
+  body?: never
+  path: {
+    requestID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/{requestID}/review"
+}
+
+export type PermissionReviewErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * PermissionNotFoundError
+   */
+  404: PermissionNotFoundError
+}
+
+export type PermissionReviewError = PermissionReviewErrors[keyof PermissionReviewErrors]
+
+export type PermissionReviewResponses = {
+  /**
+   * Permission.ReviewResult
+   */
+  200: PermissionReviewResult
+}
+
+export type PermissionReviewResponse = PermissionReviewResponses[keyof PermissionReviewResponses]
+
+export type PermissionSiempreRemoveAllData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/siempre"
+}
+
+export type PermissionSiempreRemoveAllErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type PermissionSiempreRemoveAllError = PermissionSiempreRemoveAllErrors[keyof PermissionSiempreRemoveAllErrors]
+
+export type PermissionSiempreRemoveAllResponses = {
+  /**
+   * How many saved rules were removed
+   */
+  200: {
+    borradas: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  }
+}
+
+export type PermissionSiempreRemoveAllResponse =
+  PermissionSiempreRemoveAllResponses[keyof PermissionSiempreRemoveAllResponses]
+
+export type PermissionSiempreListData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/siempre"
+}
+
+export type PermissionSiempreListErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type PermissionSiempreListError = PermissionSiempreListErrors[keyof PermissionSiempreListErrors]
+
+export type PermissionSiempreListResponses = {
+  /**
+   * Saved always-allow rules of this project folder
+   */
+  200: PermissionSiempreList
+}
+
+export type PermissionSiempreListResponse = PermissionSiempreListResponses[keyof PermissionSiempreListResponses]
+
+export type PermissionSiempreRemoveData = {
+  body?: never
+  path: {
+    id: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/siempre/{id}"
+}
+
+export type PermissionSiempreRemoveErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * PermissionNotFoundError
+   */
+  404: PermissionNotFoundError
+}
+
+export type PermissionSiempreRemoveError = PermissionSiempreRemoveErrors[keyof PermissionSiempreRemoveErrors]
+
+export type PermissionSiempreRemoveResponses = {
+  /**
+   * Saved rule removed
+   */
+  200: boolean
+}
+
+export type PermissionSiempreRemoveResponse = PermissionSiempreRemoveResponses[keyof PermissionSiempreRemoveResponses]
 
 export type ProviderListData = {
   body?: never
@@ -9487,6 +10852,7 @@ export type SessionCreateData = {
       [key: string]: unknown
     }
     permission?: PermissionRuleset
+    permissionMode?: "replace"
     workspaceID?: string
   }
   path?: never
@@ -9620,6 +10986,7 @@ export type SessionUpdateData = {
       [key: string]: unknown
     }
     permission?: PermissionRuleset
+    permissionMode?: "replace"
     time?: {
       archived?: number
     }
@@ -9723,6 +11090,88 @@ export type SessionTodoResponses = {
 }
 
 export type SessionTodoResponse = SessionTodoResponses[keyof SessionTodoResponses]
+
+export type SessionUsoData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/uso"
+}
+
+export type SessionUsoErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionUsoError = SessionUsoErrors[keyof SessionUsoErrors]
+
+export type SessionUsoResponses = {
+  /**
+   * Local token and prompt-cache usage of the session
+   */
+  200: {
+    sessionID: string
+    sesion: {
+      pasos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      tokensEnviadosPorPaso: {
+        mediana: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        p90: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        minimo: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        maximo: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        total: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+      salida: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      cache: {
+        datos: boolean
+        leidos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        escritos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        sinCache: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        aciertoPct: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        fallos: Array<{
+          paso: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+          mensajeID: string
+          causa: "herramientas" | "sistema" | "herramientas-y-sistema" | "modelo" | "desconocida"
+        }>
+      }
+    }
+    porPaso: Array<{
+      mensajeID: string
+      enviado: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      sinCache: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      leidos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      escritos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      salida: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }>
+    ayudantes: Array<{
+      sessionID: string
+      titulo: string
+      pasos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      tokensEnviados: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      salida: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      cache: {
+        leidos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        escritos: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+    }>
+    total: {
+      tokensEnviados: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      salida: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    }
+  }
+}
+
+export type SessionUsoResponse = SessionUsoResponses[keyof SessionUsoResponses]
 
 export type SessionDiffData = {
   body?: never
@@ -10105,9 +11554,10 @@ export type SessionShareResponse = SessionShareResponses[keyof SessionShareRespo
 
 export type SessionSummarizeData = {
   body?: {
-    providerID: string
-    modelID: string
+    providerID?: string
+    modelID?: string
     auto?: boolean
+    upTo?: string
   }
   path: {
     sessionID: string
@@ -10128,6 +11578,10 @@ export type SessionSummarizeErrors = {
    * NotFoundError
    */
   404: NotFoundError
+  /**
+   * CompactionConflictError
+   */
+  409: CompactionConflictError
 }
 
 export type SessionSummarizeError = SessionSummarizeErrors[keyof SessionSummarizeErrors]
@@ -12746,6 +14200,7 @@ export type V2SessionPermissionReplyData = {
   body: {
     reply: PermissionV2Reply
     message?: string
+    rules?: Array<string>
   }
   path: {
     sessionID: string
@@ -12781,6 +14236,43 @@ export type V2SessionPermissionReplyResponses = {
 
 export type V2SessionPermissionReplyResponse =
   V2SessionPermissionReplyResponses[keyof V2SessionPermissionReplyResponses]
+
+export type V2SessionPermissionReviewData = {
+  body?: never
+  path: {
+    sessionID: string
+    requestID: string
+  }
+  query?: never
+  url: "/api/session/{sessionID}/permission/{requestID}/review"
+}
+
+export type V2SessionPermissionReviewErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * UnauthorizedError
+   */
+  401: UnauthorizedError
+  /**
+   * SessionNotFoundError | PermissionNotFoundError
+   */
+  404: PermissionNotFoundError | SessionNotFoundError
+}
+
+export type V2SessionPermissionReviewError = V2SessionPermissionReviewErrors[keyof V2SessionPermissionReviewErrors]
+
+export type V2SessionPermissionReviewResponses = {
+  /**
+   * Permission.ReviewResult
+   */
+  200: PermissionReviewResult
+}
+
+export type V2SessionPermissionReviewResponse =
+  V2SessionPermissionReviewResponses[keyof V2SessionPermissionReviewResponses]
 
 export type V2FsReadData = {
   body?: never

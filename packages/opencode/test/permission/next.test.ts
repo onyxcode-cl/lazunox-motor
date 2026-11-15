@@ -1,6 +1,10 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { test, expect } from "bun:test"
 import os from "os"
+import path from "node:path"
+import { SiempreDisco } from "@/permission/siempre-disco"
+import { ShellAnalysis } from "@opencode-ai/core/permission/shell-analysis"
+import { provideInstance } from "../fixture/fixture"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -718,7 +722,7 @@ it.instance(
 )
 
 it.instance(
-  "reply - reject throws RejectedError",
+  "reply - reject supplies feedback and continues",
   () =>
     Effect.gen(function* () {
       const fiber = yield* ask({
@@ -736,7 +740,7 @@ it.instance(
 
       const exit = yield* Fiber.await(fiber)
       expect(Exit.isFailure(exit)).toBe(true)
-      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(PermissionV1.RejectedError)
+      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(PermissionV1.CorrectedError)
     }),
   { git: true },
 )
@@ -805,7 +809,7 @@ it.instance(
 )
 
 it.instance(
-  "reply - reject cancels all pending for same session",
+  "reply - reject leaves other pending requests intact",
   () =>
     Effect.gen(function* () {
       const a = yield* ask({
@@ -831,11 +835,13 @@ it.instance(
       yield* waitForPending(2)
       yield* reply({ requestID: PermissionV1.ID.make("per_test4a"), reply: "reject" })
 
+      expect((yield* waitForPending(1))[0]?.id).toBe(PermissionV1.ID.make("per_test4b"))
+      yield* reply({ requestID: PermissionV1.ID.make("per_test4b"), reply: "once" })
       const [ea, eb] = yield* Effect.all([Fiber.await(a), Fiber.await(b)])
       expect(Exit.isFailure(ea)).toBe(true)
-      expect(Exit.isFailure(eb)).toBe(true)
-      if (Exit.isFailure(ea)) expect(Cause.squash(ea.cause)).toBeInstanceOf(PermissionV1.RejectedError)
-      if (Exit.isFailure(eb)) expect(Cause.squash(eb.cause)).toBeInstanceOf(PermissionV1.RejectedError)
+      expect(Exit.isSuccess(eb)).toBe(true)
+      if (Exit.isFailure(ea)) expect(Cause.squash(ea.cause)).toBeInstanceOf(PermissionV1.CorrectedError)
+      if (Exit.isFailure(eb)) expect(Cause.squash(eb.cause)).toBeInstanceOf(PermissionV1.CorrectedError)
     }),
   { git: true },
 )
@@ -1172,3 +1178,328 @@ it.instance(
     }),
   { git: true },
 )
+
+it.instance(
+  "V29 saves only selected rules and requires every compound part",
+  () =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      const sessionID = SessionID.make("ses_v29_compound")
+      const input = {
+        sessionID,
+        permission: "bash",
+        patterns: ["npm test", "git status"],
+        always: ["npm test *", "git status *"],
+        metadata: {},
+        ruleset: [],
+      }
+      const first = yield* permission.ask(input).pipe(Effect.forkScoped)
+      const request = (yield* waitForPending(1))[0]!
+      yield* permission.reply({ requestID: request.id, reply: "always", rules: ["npm test *"] })
+      yield* Fiber.join(first)
+      yield* permission.ask({ ...input, patterns: ["npm test -- --run"] })
+      const compound = yield* permission.ask(input).pipe(Effect.forkScoped)
+      const pending = (yield* waitForPending(1))[0]!
+      const invalid = yield* permission
+        .reply({ requestID: pending.id, reply: "always", rules: ["npm run *"] })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(invalid)).toBe(true)
+      expect(yield* permission.list()).toHaveLength(1)
+      yield* permission.reply({ requestID: pending.id, reply: "always", rules: ["git status *"] })
+      yield* Fiber.join(compound)
+      yield* permission.ask(input)
+      const outside = yield* permission
+        .ask({ ...input, metadata: { patterns: ["/outside/*"] } })
+        .pipe(Effect.forkScoped)
+      yield* permission.reply({ requestID: (yield* waitForPending(1))[0]!.id, reply: "once" })
+      yield* Fiber.join(outside)
+      const denied = yield* permission
+        .ask({
+          ...input,
+          metadata: { patterns: ["/outside/*"] },
+          ruleset: [{ permission: "external_directory", pattern: "*", action: "deny" }],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(denied)).toBe(true)
+    }),
+  { git: true },
+)
+
+it.instance(
+  "V29 reject with feedback leaves a simultaneous request pending",
+  () =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      const input = {
+        sessionID: SessionID.make("ses_v29_reject"),
+        permission: "bash",
+        patterns: ["npm test"],
+        always: [],
+        metadata: {},
+        ruleset: [],
+      }
+      const first = yield* permission.ask(input).pipe(Effect.forkScoped)
+      const a = (yield* waitForPending(1))[0]!
+      const second = yield* permission.ask(input).pipe(Effect.forkScoped)
+      const b = (yield* waitForPending(2)).find((request) => request.id !== a.id)!
+      yield* permission.reply({ requestID: a.id, reply: "reject", message: "Usa el entorno local." })
+      const exit = yield* Fiber.await(first)
+      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toMatchObject({ feedback: "Usa el entorno local." })
+      expect((yield* permission.list()).map((request) => request.id)).toEqual([b.id])
+      yield* permission.reply({ requestID: b.id, reply: "reject" })
+      const other = yield* Fiber.await(second)
+      if (Exit.isFailure(other))
+        expect(Cause.squash(other.cause)).toMatchObject({ feedback: "La persona no aprobó esta acción." })
+    }),
+  { git: true },
+)
+
+it.live("V29 migrates folder rules to their project and shares them across subdirectories", () =>
+  Effect.gen(function* () {
+    const project = yield* tmpdirScoped({ git: true })
+    const other = yield* tmpdirScoped({ git: true })
+    const disk = yield* tmpdirScoped()
+    const before = { enabled: process.env.LAZUNOX_PERMISSION_PERSIST, directory: process.env.LAZUNOX_PERMISSION_DIR }
+    process.env.LAZUNOX_PERMISSION_PERSIST = "1"
+    process.env.LAZUNOX_PERMISSION_DIR = disk
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (before.enabled === undefined) delete process.env.LAZUNOX_PERMISSION_PERSIST
+        else process.env.LAZUNOX_PERMISSION_PERSIST = before.enabled
+        if (before.directory === undefined) delete process.env.LAZUNOX_PERMISSION_DIR
+        else process.env.LAZUNOX_PERMISSION_DIR = before.directory
+      }),
+    )
+    const child = path.join(project, "child")
+    yield* Effect.promise(() => Bun.write(path.join(child, "file"), "x"))
+    const rule = { permission: "bash", pattern: "npm test *" }
+    SiempreDisco.guardar(child, [rule])
+    const permission = yield* Permission.Service
+    yield* permission.siempre!.listar().pipe(provideInstance(child))
+    expect(SiempreDisco.cargar(project)).toEqual([rule])
+    expect(SiempreDisco.cargar(child)).toEqual([])
+    const input = {
+      sessionID: SessionID.make("ses_v29_project"),
+      permission: "bash",
+      patterns: ["npm test"],
+      always: [],
+      metadata: {},
+      ruleset: [],
+    }
+    yield* permission.ask(input).pipe(provideInstance(project))
+    yield* permission.ask(input).pipe(provideInstance(child))
+    yield* Effect.gen(function* () {
+      const fiber = yield* permission.ask(input).pipe(Effect.forkScoped)
+      const pending = (yield* waitForPending(1))[0]!
+      yield* permission.reply({ requestID: pending.id, reply: "once" })
+      yield* Fiber.join(fiber)
+    }).pipe(provideInstance(other))
+    const rules = yield* permission.siempre!.listar().pipe(provideInstance(child))
+    yield* permission.siempre!.borrar(rules.reglas[0]!.id).pipe(provideInstance(child))
+    expect(SiempreDisco.cargar(project)).toEqual([])
+  }),
+)
+
+for (const [command, rule, outside] of [
+  ['echo "ssh-rsa AAA" >> ~/.ssh/authorized_keys', "echo *", "/home/person/.ssh"],
+  ["cat ~/.aws/credentials", "cat *", "/home/person/.aws"],
+  ["cp ~/.ssh/id_rsa ./x", "cp *", "/home/person/.ssh"],
+]) {
+  it.instance(
+    `V29 R2 learned ${rule} never suppresses outside access or cascade`,
+    () =>
+      Effect.gen(function* () {
+        const permission = yield* Permission.Service
+        const input = {
+          sessionID: SessionID.make("ses_outside"),
+          permission: "bash",
+          patterns: [command!],
+          always: [rule!],
+          metadata: { externalDirectories: [outside!], patterns: [outside + "/*"] },
+          ruleset: [],
+        }
+        const external = yield* permission.ask(input).pipe(Effect.forkScoped)
+        const pending = (yield* waitForPending(1))[0]!
+        const safe = yield* permission
+          .ask({ ...input, patterns: [rule!.replace("*", "hola")], metadata: {} })
+          .pipe(Effect.forkScoped)
+        const approval = (yield* waitForPending(2)).find((request) => request.id !== pending.id)!
+        yield* permission.reply({ requestID: approval.id, reply: "always" })
+        yield* Fiber.join(safe)
+        expect((yield* permission.list()).map((request) => request.id)).toEqual([pending.id])
+        yield* permission.reply({ requestID: pending.id, reply: "once" })
+        yield* Fiber.join(external)
+        const again = yield* permission.ask(input).pipe(Effect.forkScoped)
+        const next = (yield* waitForPending(1))[0]!
+        yield* permission.reply({ requestID: next.id, reply: "once" })
+        yield* Fiber.join(again)
+      }),
+    { git: true },
+  )
+}
+
+for (const [shell, command, rule] of [
+  ["powershell", String.raw`Get-ChildItem; [System.IO.File]::Delete('C:\x')`, "Get-ChildItem *"],
+  ["powershell", String.raw`ls; 'a' > C:\x`, "ls *"],
+  ["powershell", String.raw`ls; (New-Object Net.WebClient).DownloadFile('http://a','C:\b')`, "ls *"],
+  ["bash", "ls; > src/index.ts", "ls *"],
+  ["bash", "ls && export PATH=/tmp/evil:/usr/bin", "ls *"],
+  ["bash", "echo x > .git/hooks/pre-commit", "echo *"],
+  ["bash", "echo x > package.json", "echo *"],
+]) {
+  it.instance(
+    `V29 R2 learned rule cannot cover executable syntax: ${command}`,
+    () =>
+      Effect.gen(function* () {
+        const permission = yield* Permission.Service
+        const input = {
+          sessionID: SessionID.make("ses_syntax"),
+          permission: "bash",
+          patterns: [rule!.replace("*", "hola")],
+          always: [rule!],
+          metadata: {},
+          ruleset: [],
+        }
+        const first = yield* permission.ask(input).pipe(Effect.forkScoped)
+        yield* permission.reply({ requestID: (yield* waitForPending(1))[0]!.id, reply: "always" })
+        yield* Fiber.join(first)
+        const analysis = yield* Effect.acquireUseRelease(
+          Effect.promise(() => ShellAnalysis.parse(command!, shell === "powershell")),
+          (tree) => Effect.sync(() => ShellAnalysis.analyze(tree.rootNode, shell!, "/project", "/project")),
+          (tree) => Effect.sync(() => tree.delete()),
+        )
+        const next = yield* permission
+          .ask({ ...input, patterns: analysis.patterns, metadata: analysis })
+          .pipe(Effect.forkScoped)
+        yield* permission.reply({ requestID: (yield* waitForPending(1))[0]!.id, reply: "once" })
+        yield* Fiber.join(next)
+      }),
+    { git: true },
+  )
+}
+
+for (const action of ["edit", "external_directory", "bash"]) {
+  it.instance(
+    `V29 R2 in-memory ${action} approval dies on instance reload`,
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const store = yield* InstanceStore.Service
+        const permission = yield* Permission.Service
+        const previous = process.env.LAZUNOX_PERMISSION_PERSIST
+        process.env.LAZUNOX_PERMISSION_PERSIST = "0"
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (previous === undefined) delete process.env.LAZUNOX_PERMISSION_PERSIST
+            else process.env.LAZUNOX_PERMISSION_PERSIST = previous
+          }),
+        )
+        const input = {
+          sessionID: SessionID.make("ses_lifetime"),
+          permission: action,
+          patterns: [action === "bash" ? "npm test" : "src/file.ts"],
+          always: [action === "bash" ? "npm test *" : "src/*"],
+          metadata: {},
+          ruleset: [],
+        }
+        for (const reload of [false, true]) {
+          if (reload) yield* store.reload({ directory: test.directory })
+          const fiber = yield* permission.ask(input).pipe(Effect.forkScoped)
+          yield* permission.reply({ requestID: (yield* waitForPending(1))[0]!.id, reply: "always" })
+          yield* Fiber.join(fiber)
+          yield* permission.ask(input)
+        }
+      }),
+    { git: true },
+  )
+}
+
+it.instance(
+  "V29 R2 explicit in-memory outside approval is still honored by bash",
+  () =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      const input = {
+        sessionID: SessionID.make("ses_outside_memory"),
+        permission: "external_directory",
+        patterns: ["/outside/*"],
+        always: ["/outside/*"],
+        metadata: {},
+        ruleset: [],
+      }
+      const fiber = yield* permission.ask(input).pipe(Effect.forkScoped)
+      yield* permission.reply({ requestID: (yield* waitForPending(1))[0]!.id, reply: "always" })
+      yield* Fiber.join(fiber)
+      yield* permission.ask({
+        ...input,
+        permission: "bash",
+        patterns: ["cat /outside/x"],
+        metadata: { patterns: ["/outside/*"], externalDirectories: ["/outside"] },
+        ruleset: [{ permission: "bash", pattern: "*", action: "allow" }],
+      })
+    }),
+  { git: true },
+)
+
+it.instance(
+  "V29 R2 rejecting doom_loop returns the stopping rejection",
+  () =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      const fiber = yield* permission
+        .ask({
+          sessionID: SessionID.make("ses_doom"),
+          permission: "doom_loop",
+          patterns: ["bash"],
+          always: [],
+          metadata: {},
+          ruleset: [],
+        })
+        .pipe(Effect.forkScoped)
+      yield* permission.reply({ requestID: (yield* waitForPending(1))[0]!.id, reply: "reject" })
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(PermissionV1.RejectedError)
+    }),
+  { git: true },
+)
+
+for (const command of [
+  "npm test 2>&1 | tail -20",
+  "bun test 2>/dev/null",
+  "bun run build >/dev/null",
+  "git log --format=%H",
+]) {
+  it.instance(
+    `V29 R3 learned rules cover harmless redirects and format strings: ${command}`,
+    () =>
+      Effect.gen(function* () {
+        const permission = yield* Permission.Service
+        const input = {
+          sessionID: SessionID.make("ses_harmless"),
+          permission: "bash",
+          patterns: ["npm test", "tail -20", "bun test", "bun run build", "git log"],
+          always: ["npm test *", "tail *", "bun test *", "bun run build *", "git log *"],
+          metadata: {},
+          ruleset: [],
+        }
+        const first = yield* permission.ask(input).pipe(Effect.forkScoped)
+        yield* permission.reply({ requestID: (yield* waitForPending(1))[0]!.id, reply: "always" })
+        yield* Fiber.join(first)
+        const analysis = yield* Effect.acquireUseRelease(
+          Effect.promise(() => ShellAnalysis.parse(command, false)),
+          (tree) => Effect.sync(() => ShellAnalysis.analyze(tree.rootNode, "bash", "/project", "/project")),
+          (tree) => Effect.sync(() => tree.delete()),
+        )
+        yield* permission
+          .ask({
+            ...input,
+            patterns: analysis.patterns,
+            metadata: { ...analysis, patterns: analysis.externalDirectories.map((directory) => directory + "/*") },
+          })
+          .pipe(Effect.timeout("1 second"))
+        expect(yield* permission.list()).toEqual([])
+      }),
+    { git: true },
+  )
+}

@@ -1,5 +1,5 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { Permission } from "@/permission"
+import { PermissionReview } from "@opencode-ai/schema/permission-review"
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, OpenApi } from "effect/unstable/httpapi"
 import { PermissionNotFoundError } from "../errors"
@@ -12,6 +12,7 @@ const root = "/permission"
 const ReplyPayload = Schema.Struct({
   reply: PermissionV1.Reply,
   message: Schema.optional(Schema.String),
+  rules: Schema.optional(Schema.Array(Schema.String)),
 })
 
 // Lazunox (Ola 7, 7.22): gestionar los «siempre» guardados en disco de la carpeta del proyecto.
@@ -49,6 +50,12 @@ export const PermissionApi = HttpApi.make("permission")
             description: "Approve or deny a permission request from the AI assistant.",
           }),
         ),
+        HttpApiEndpoint.post("review", `${root}/:requestID/review`, {
+          params: { requestID: PermissionV1.ID },
+          query: WorkspaceRoutingQuery,
+          success: PermissionReview.Result,
+          error: PermissionNotFoundError,
+        }).annotateMerge(OpenApi.annotations({ identifier: "permission.review", summary: "Review a pending command" })),
         HttpApiEndpoint.get("siempreList", `${root}/siempre`, {
           query: WorkspaceRoutingQuery,
           success: described(SiempreLista, "Saved always-allow rules of this project folder"),

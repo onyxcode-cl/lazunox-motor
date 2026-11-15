@@ -1,10 +1,11 @@
 import { Location } from "@opencode-ai/core/location"
 import { PermissionV2 } from "@opencode-ai/core/permission"
+import { PermissionReviewSession } from "@opencode-ai/core/permission/review-session"
 import { PermissionSaved } from "@opencode-ai/core/permission/saved"
 import { Effect } from "effect"
 import { HttpApiBuilder, HttpApiSchema } from "effect/unstable/httpapi"
 import { Api } from "../api"
-import { PermissionNotFoundError, SessionNotFoundError } from "@opencode-ai/protocol/errors"
+import { PermissionNotFoundError, SessionNotFoundError, InvalidRequestError } from "@opencode-ai/protocol/errors"
 import { response } from "../location"
 
 function missingRequest(id: PermissionV2.ID) {
@@ -71,11 +72,20 @@ export const PermissionHandler = HttpApiBuilder.group(Api, "server.permission", 
           const request = yield* permission.get(ctx.params.requestID)
           if (!request || request.sessionID !== ctx.params.sessionID) return yield* missingRequest(ctx.params.requestID)
           yield* permission
-            .reply({ requestID: ctx.params.requestID, reply: ctx.payload.reply, message: ctx.payload.message })
-            .pipe(Effect.catchTag("PermissionV2.NotFoundError", () => missingRequest(ctx.params.requestID)))
+            .reply({ requestID: ctx.params.requestID, reply: ctx.payload.reply, message: ctx.payload.message, rules: ctx.payload.rules })
+            .pipe(
+              Effect.catchTag("PermissionV2.NotFoundError", () => missingRequest(ctx.params.requestID)),
+              Effect.catchTag("PermissionV2.InvalidRulesError", (error) => new InvalidRequestError({ message: error.message, field: "rules" })),
+            )
           return HttpApiSchema.NoContent.make()
         }),
       )
+      .handle("session.permission.review", Effect.fn(function* (ctx) {
+        const permission = yield* PermissionV2.Service
+        const request = yield* permission.get(ctx.params.requestID)
+        if (!request || request.sessionID !== ctx.params.sessionID) return yield* missingRequest(ctx.params.requestID)
+        return yield* PermissionReviewSession.review(request)
+      }))
       .handle(
         "permission.saved.list",
         Effect.fn(function* (ctx) {
