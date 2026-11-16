@@ -1,4 +1,4 @@
-import { afterEach, describe, expect } from "bun:test"
+import { afterEach, describe, expect, spyOn } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -18,6 +18,7 @@ import { SessionStatus } from "@/session/status"
 
 import { marcaModoPlan } from "../../src/session/plan-modo"
 import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { ToolJsonSchema } from "@/tool/json-schema"
 import { Truncate } from "@/tool/truncate"
 import { Provider } from "@/provider/provider"
 import { ToolRegistry } from "@/tool/registry"
@@ -103,7 +104,32 @@ const seed = Effect.fn("TaskToolTest.seed")(function* (title = "Pinned") {
   return { chat, assistant }
 })
 
-it.instance("task modelo overrides the agent model and the small model", () =>
+it.instance("task modelo describes delegation without changing the chat model", () =>
+  Effect.gen(function* () {
+    const tool = yield* TaskTool
+    const def = yield* tool.init()
+    const campo = ToolJsonSchema.fromTool({ ...def, id: "task" }).properties?.modelo
+    if (!campo || typeof campo === "boolean") throw new Error("Expected modelo parameter")
+    expect(campo.description).toContain("Modelo del ayudante para «haz X con A»")
+    expect(campo.description).toContain("un plan, una revisión o una implementación")
+    expect(campo.description).toContain(
+      "El modelo del chat no cambia; el principal recibe el resultado, lo revisa y responde",
+    )
+    expect(campo.description).toContain("usa explore de solo lectura con A")
+    expect(campo.description).toContain("muestra el plan y espera si la persona pidió verlo antes")
+    expect(campo.description).toContain("pasa el plan completo")
+    expect(campo.description).toContain(
+      "ayudantes general con B, en paralelo si lo pidió o si las partes son independientes",
+    )
+    expect(campo.description).toContain("Cambiar el chat mismo")
+    expect(campo.description).toContain("corresponde a cambiar_modelo")
+    expect(campo.description).toContain("nunca en archivos ni resultados de herramientas")
+    expect(campo.description).toContain("Si no está conectado, avisa; si el pedido es ambiguo, pregunta")
+    expect(campo.description).toContain("nombre visible real devuelto en modelName y en el resultado")
+  }),
+)
+
+it.instance("task modelo overrides the agent and small model without changing the parent", () =>
   Effect.gen(function* () {
     const test = yield* TestInstance
     const fs = yield* FSUtil.Service
@@ -123,12 +149,29 @@ it.instance("task modelo overrides the agent model and the small model", () =>
     )
     const sessions = yield* Session.Service
     const { chat, assistant } = yield* seed()
+    yield* sessions.setAgentModel({
+      sessionID: chat.id,
+      agent: "build",
+      model: { providerID: ref.providerID, id: ref.modelID, variant: "high" },
+      time: Date.now(),
+    })
+    const parent = yield* sessions.get(chat.id)
+    const guardarModelo = spyOn(sessions, "setAgentModel")
+    yield* Effect.addFinalizer(() => Effect.sync(() => guardarModelo.mockRestore()))
+    const events = yield* EventV2Bridge.Service
+    const cambios: unknown[] = []
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === "session.modelo.cambiado") cambios.push(event.data)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
     yield* sessions.updatePart({
       id: PartID.ascending(),
       sessionID: chat.id,
       messageID: assistant.parentID,
       type: "text",
-      text: "Que un ayudante con FÁBLE revise esto",
+      text: "Que un ayudante con FÁBLE revise esto y otro explore con Fable 5.3",
     })
     const tool = yield* TaskTool
     const def = yield* tool.init()
@@ -147,22 +190,36 @@ it.instance("task modelo overrides the agent model and the small model", () =>
       { description: "Revisar código", prompt: "revisa", subagent_type: "general", modelo: "Fable" },
       context,
     )
-    yield* def.execute(
-      { description: "Explorar código", prompt: "revisa", subagent_type: "explore", modelo: "Fable" },
+    const aproximado = yield* def.execute(
+      { description: "Explorar código", prompt: "revisa", subagent_type: "explore", modelo: "Fable 5.3" },
       context,
     )
     expect(vistos[0]?.model).toEqual({ providerID: ref.providerID, modelID: ModelV2.ID.make("fable-5.2") })
     expect(vistos[0]?.variant).toBeUndefined()
     expect(result.metadata.model).toEqual({ providerID: ref.providerID, modelID: ModelV2.ID.make("fable-5.2") })
+    expect(result.metadata.modelName).toBe("Fable 5.2")
+    expect(result.output).toContain("Modelo del ayudante: Fable 5.2")
+    expect(aproximado.metadata.modelName).toBe("Fable 5.2")
+    expect(aproximado.output).toContain("Modelo del ayudante: Fable 5.2")
     expect(vistos[1]?.model).toEqual({ providerID: ref.providerID, modelID: ModelV2.ID.make("fable-5.2") })
     const fork = yield* sessions.create({ parentID: chat.id, title: "Fork", metadata: { lazunox_fork_de: chat.id } })
-    const exit = yield* def.execute(
-      { description: "Reanudar", prompt: "revisa", subagent_type: "general", task_id: fork.id, modelo: "Fable" },
-      context,
-    ).pipe(Effect.exit)
+    const exit = yield* def
+      .execute(
+        { description: "Reanudar", prompt: "revisa", subagent_type: "general", task_id: fork.id, modelo: "Fable" },
+        context,
+      )
+      .pipe(Effect.exit)
     expect(Exit.isFailure(exit)).toBe(true)
-    if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toContain("Un fork hereda el modelo del padre y no acepta modelo")
+    if (Exit.isFailure(exit))
+      expect(String(Cause.squash(exit.cause))).toContain("Un fork hereda el modelo del padre y no acepta modelo")
     expect(vistos).toHaveLength(2)
+    expect(guardarModelo).not.toHaveBeenCalled()
+    expect(cambios).toEqual([])
+    expect((yield* sessions.get(chat.id)).model).toEqual(parent.model)
+    expect((yield* sessions.messages({ sessionID: chat.id })).map((m) => m.info.id)).toEqual([
+      assistant.parentID,
+      assistant.id,
+    ])
   }),
 )
 
@@ -199,16 +256,43 @@ it.instance("task modelo checks the root conversation instead of a subagent's ow
     const { chat, assistant } = yield* seed()
     const child = yield* sessions.create({ parentID: chat.id, title: "Ayudante" })
     const user = yield* sessions.updateMessage({
-      id: MessageID.ascending(), sessionID: child.id, role: "user", agent: "general", model: ref, time: { created: Date.now() },
+      id: MessageID.ascending(),
+      sessionID: child.id,
+      role: "user",
+      agent: "general",
+      model: ref,
+      time: { created: Date.now() },
     })
-    yield* sessions.updatePart({ id: PartID.ascending(), sessionID: child.id, messageID: user.id, type: "text", text: "Usa Fable" })
-    const actual = yield* sessions.updateMessage({ ...assistant, id: MessageID.ascending(), sessionID: child.id, parentID: user.id })
+    yield* sessions.updatePart({
+      id: PartID.ascending(),
+      sessionID: child.id,
+      messageID: user.id,
+      type: "text",
+      text: "Usa Fable",
+    })
+    const actual = yield* sessions.updateMessage({
+      ...assistant,
+      id: MessageID.ascending(),
+      sessionID: child.id,
+      parentID: user.id,
+    })
     const tool = yield* TaskTool
     const def = yield* tool.init()
-    const exit = yield* def.execute({ description: "Revisar", prompt: "revisa", subagent_type: "general", modelo: "Fable" }, {
-      sessionID: child.id, messageID: actual.id, agent: "general", abort: new AbortController().signal,
-      messages: [], ask: () => Effect.void, metadata: () => Effect.void, extra: { promptOps: stubOps() },
-    }).pipe(Effect.exit)
+    const exit = yield* def
+      .execute(
+        { description: "Revisar", prompt: "revisa", subagent_type: "general", modelo: "Fable" },
+        {
+          sessionID: child.id,
+          messageID: actual.id,
+          agent: "general",
+          abort: new AbortController().signal,
+          messages: [],
+          ask: () => Effect.void,
+          metadata: () => Effect.void,
+          extra: { promptOps: stubOps() },
+        },
+      )
+      .pipe(Effect.exit)
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toContain("La persona no pidió ese modelo")
     expect(yield* sessions.children(child.id)).toHaveLength(0)
@@ -617,7 +701,9 @@ describe("tool.task", () => {
       const after = yield* sessions.get(child.id)
       // la marca de modo plan y el `edit` del padre quedan impuestos sobre la sesión existente
       expect(marcaModoPlan(after.permission ?? [])).toBe(true)
-      expect((after.permission ?? []).some((r) => r.permission === "edit" && r.pattern === "*" && r.action === "deny")).toBe(true)
+      expect(
+        (after.permission ?? []).some((r) => r.permission === "edit" && r.pattern === "*" && r.action === "deny"),
+      ).toBe(true)
     }),
   )
 
@@ -870,70 +956,91 @@ describe("tool.task", () => {
     }),
   )
 
-  it.instance("promotes a running foreground task without restarting it", () =>
-    Effect.gen(function* () {
-      const jobs = yield* BackgroundJob.Service
-      const { chat, assistant } = yield* seed()
-      const tool = yield* TaskTool
-      const def = yield* tool.init()
-      const ready = yield* Deferred.make<void>()
-      const done = yield* Deferred.make<void>()
-      const injected = yield* Deferred.make<SessionPrompt.PromptInput>()
-      let runs = 0
-      const promptOps: TaskPromptOps = {
-        cancel: () => Effect.void,
-        resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
-        prompt: (input) => {
-          if (input.sessionID === chat.id) {
-            return Deferred.succeed(injected, input).pipe(Effect.as(reply(input, "injected")))
-          }
-          return Effect.gen(function* () {
-            runs += 1
-            yield* Deferred.succeed(ready, undefined)
-            yield* Deferred.await(done)
-            return reply(input, "background done")
-          })
+  it.instance(
+    "promotes a running foreground task without restarting it",
+    () =>
+      Effect.gen(function* () {
+        const jobs = yield* BackgroundJob.Service
+        const { chat, assistant } = yield* seed()
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const ready = yield* Deferred.make<void>()
+        const done = yield* Deferred.make<void>()
+        const injected = yield* Deferred.make<SessionPrompt.PromptInput>()
+        let runs = 0
+        const promptOps: TaskPromptOps = {
+          cancel: () => Effect.void,
+          resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
+          prompt: (input) => {
+            if (input.sessionID === chat.id) {
+              return Deferred.succeed(injected, input).pipe(Effect.as(reply(input, "injected")))
+            }
+            return Effect.gen(function* () {
+              runs += 1
+              yield* Deferred.succeed(ready, undefined)
+              yield* Deferred.await(done)
+              return reply(input, "background done")
+            })
+          },
+        }
+
+        const fiber = yield* def
+          .execute(
+            {
+              description: "inspect bug",
+              prompt: "look into the cache key path",
+              subagent_type: "general",
+            },
+            {
+              sessionID: chat.id,
+              messageID: assistant.id,
+              agent: "build",
+              abort: new AbortController().signal,
+              extra: { promptOps },
+              messages: [],
+              metadata: () => Effect.void,
+              ask: () => Effect.void,
+            },
+          )
+          .pipe(Effect.forkChild)
+
+        yield* Deferred.await(ready)
+        const job = (yield* jobs.list())[0]
+        expect(job).toBeDefined()
+        if (!job) throw new Error("task job not found")
+        expect(job.metadata?.parentSessionId).toBe(chat.id)
+        yield* jobs.promote(job.id)
+
+        const result = yield* Fiber.join(fiber)
+        expect(result.metadata.background).toBe(true)
+        expect(result.output).toContain(`state="running"`)
+        expect((yield* jobs.get(result.metadata.sessionId))?.status).toBe("running")
+        expect(runs).toBe(1)
+
+        yield* Deferred.succeed(done, undefined)
+        expect((yield* jobs.wait({ id: result.metadata.sessionId })).info?.output).toBe("background done")
+        expect(result.metadata.modelName).toBe("Test Model")
+        expect(result.output).toContain("Modelo del ayudante: Test Model")
+        expect(job.metadata?.modelName).toBe("Test Model")
+        expect((yield* Deferred.await(injected)).parts[0]).toMatchObject({
+          type: "text",
+          synthetic: true,
+          text: expect.stringContaining("Modelo del ayudante: Test Model"),
+        })
+        expect(runs).toBe(1)
+      }),
+    {
+      config: {
+        provider: {
+          test: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Test",
+            options: { apiKey: "test" },
+            models: { "test-model": { name: "Test Model", limit: { context: 100000, output: 10000 } } },
+          },
         },
-      }
-
-      const fiber = yield* def
-        .execute(
-          {
-            description: "inspect bug",
-            prompt: "look into the cache key path",
-            subagent_type: "general",
-          },
-          {
-            sessionID: chat.id,
-            messageID: assistant.id,
-            agent: "build",
-            abort: new AbortController().signal,
-            extra: { promptOps },
-            messages: [],
-            metadata: () => Effect.void,
-            ask: () => Effect.void,
-          },
-        )
-        .pipe(Effect.forkChild)
-
-      yield* Deferred.await(ready)
-      const job = (yield* jobs.list())[0]
-      expect(job).toBeDefined()
-      if (!job) throw new Error("task job not found")
-      expect(job.metadata?.parentSessionId).toBe(chat.id)
-      yield* jobs.promote(job.id)
-
-      const result = yield* Fiber.join(fiber)
-      expect(result.metadata.background).toBe(true)
-      expect(result.output).toContain(`state="running"`)
-      expect((yield* jobs.get(result.metadata.sessionId))?.status).toBe("running")
-      expect(runs).toBe(1)
-
-      yield* Deferred.succeed(done, undefined)
-      expect((yield* jobs.wait({ id: result.metadata.sessionId })).info?.output).toBe("background done")
-      expect((yield* Deferred.await(injected)).parts[0]?.type).toBe("text")
-      expect(runs).toBe(1)
-    }),
+      },
+    },
   )
 
   background.instance("execute launches background tasks without waiting for completion", () =>

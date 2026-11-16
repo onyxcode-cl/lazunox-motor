@@ -487,8 +487,10 @@ it.instance("cambiar_modelo continúa el turno, conserva el agente y publica el 
     expect(result.info.agent).toBe("build")
     expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["test-model", "fable-5.2"])
     expect(JSON.stringify((yield* llm.hits)[1].body)).toContain(
-      "Sigue con el pedido original de la persona. Si pidió otro modelo para una parte siguiente, cámbiate con cambiar_modelo cuando llegues a esa parte; espera su respuesta solo si pidió revisar antes.",
+      "Sigue con el pedido original de la persona. El modelo del chat no cambia al encargar trabajos a otros modelos.",
     )
+    expect(JSON.stringify((yield* llm.hits)[1].body)).toContain("usa task con modelo: A")
+    expect(JSON.stringify((yield* llm.hits)[1].body)).not.toContain("cámbiate con cambiar_modelo cuando llegues")
     expect(cambios).toEqual([
       {
         sessionID: chat.id,
