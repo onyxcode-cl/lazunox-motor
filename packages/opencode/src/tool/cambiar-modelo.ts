@@ -5,7 +5,7 @@ import { Session } from "@/session/session"
 import { Provider } from "@/provider/provider"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { ModeloEvent } from "@opencode-ai/schema/modelo-event"
-import { resolverModeloPedido, varianteAnterior } from "@/session/modelo-pedido"
+import { avisoModeloParecido, resolverModeloPedido, varianteAnterior } from "@/session/modelo-pedido"
 
 export const Parameters = Schema.Struct({ modelo: Schema.String })
 export const DESCRIPCION_MODELO =
@@ -33,6 +33,7 @@ export const CambiarModeloTool = Tool.define(
             Object.values(yield* provider.list()).flatMap((p) => Object.values(p.models)),
             anterior.providerID,
           )
+          const aviso = avisoModeloParecido(params.modelo, modelo)
           const nuevo = { providerID: modelo.providerID, modelID: modelo.id }
           const variant = varianteAnterior(modelo, mensajes)
           const motivo = `La persona pidió seguir con ${modelo.name}`
@@ -41,7 +42,9 @@ export const CambiarModeloTool = Tool.define(
             provider,
             ctx.sessionID,
             ctx.agent,
-            `${motivo}. Sigue con el pedido original de la persona. ${DESCRIPCION_MODELO}`,
+            [aviso, `${motivo}. Sigue con el pedido original de la persona. ${DESCRIPCION_MODELO}`]
+              .filter(Boolean)
+              .join("\n"),
             { ...nuevo, variant },
           )
           yield* session.setAgentModel({
@@ -58,7 +61,7 @@ export const CambiarModeloTool = Tool.define(
           })
           return {
             title: `Cambié a ${modelo.name}`,
-            output: `${motivo}. Continúa con ese modelo en el siguiente paso.`,
+            output: [aviso, `${motivo}. Continúa con ese modelo en el siguiente paso.`].filter(Boolean).join("\n"),
             metadata: { model: nuevo },
           }
         }).pipe(Effect.orDie),

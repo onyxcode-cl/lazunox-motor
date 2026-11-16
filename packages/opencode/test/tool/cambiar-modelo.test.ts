@@ -181,6 +181,74 @@ it.instance("un ayudante no puede cambiar el modelo incluso invocando la herrami
   }),
 )
 
+for (const pedido of ["DeepSeek V4.1 Pro", "DeepSeek V4 Pro", "Haiku", "GLM"]) {
+  it.instance(
+    `cambiar_modelo: avisa solo la sustitución de versión (${pedido})`,
+    () =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Aviso" })
+        const actual = yield* sessions.updateMessage({
+          id: MessageID.ascending(),
+          sessionID: chat.id,
+          role: "user",
+          agent: "build",
+          model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("inicial") },
+          time: { created: 1 },
+        })
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: actual.id,
+          sessionID: chat.id,
+          type: "text",
+          text: `Sigue tú con ${pedido}`,
+        })
+        const tool = yield* CambiarModeloTool
+        const def = yield* tool.init()
+        const resultado = yield* def.execute(
+          { modelo: pedido },
+          {
+            sessionID: chat.id,
+            messageID: actual.id,
+            agent: "build",
+            abort: new AbortController().signal,
+            messages: [],
+            ask: () => Effect.void,
+            metadata: () => Effect.void,
+          },
+        )
+        const ultimo = (yield* sessions.messages({ sessionID: chat.id })).at(-1)
+        const texto = ultimo?.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n") ?? ""
+        if (pedido === "DeepSeek V4.1 Pro") {
+          const aviso =
+            'Pediste "DeepSeek V4.1 Pro", que no existe tal cual; se usó "DeepSeek V4 Pro". Díselo a la persona.'
+          expect(resultado.output).toContain(aviso)
+          expect(texto).toContain(aviso)
+          return
+        }
+        expect(resultado.output).not.toContain("Díselo a la persona")
+        expect(texto).not.toContain("Díselo a la persona")
+      }),
+    {
+      config: {
+        enabled_providers: ["test"],
+        provider: {
+          test: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Test",
+            options: { apiKey: "test" },
+            models: {
+              "deepseek-v4-pro": { name: "DeepSeek V4 Pro", limit: { context: 100000, output: 10000 } },
+              "claude-haiku-5-5": { name: "Claude Haiku 5.5", limit: { context: 100000, output: 10000 } },
+              "glm-5.3": { name: "GLM-5.3", limit: { context: 100000, output: 10000 } },
+            },
+          },
+        },
+      },
+    },
+  )
+}
+
 it.instance(
   "una familia real autoriza la aproximación y una familia sintética no autoriza un cambio",
   () =>

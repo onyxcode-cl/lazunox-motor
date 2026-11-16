@@ -134,6 +134,18 @@ function compararVersion(a: number[], b: number[]) {
   )
 }
 
+/** Una familia sin versión no es una sustitución. Avisa si hubo que descartar la versión de un nombre no coincidente. */
+export function avisoModeloParecido(nombre: string, modelo: Modelo) {
+  if (
+    !/\d/.test(nombre) ||
+    [modelo.name, modelo.id, `${modelo.providerID}/${modelo.id}`, modelo.family ?? ""].some((alias) =>
+      contiene(alias, nombre),
+    )
+  )
+    return undefined
+  return `Pediste ${JSON.stringify(nombre)}, que no existe tal cual; se usó ${JSON.stringify(modelo.name)}. Díselo a la persona.`
+}
+
 export function varianteAnterior(modelo: Modelo, mensajes: readonly SessionV1.WithParts[]) {
   const anterior = mensajes.findLast(
     (m) =>

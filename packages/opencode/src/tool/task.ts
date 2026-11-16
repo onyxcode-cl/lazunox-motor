@@ -26,7 +26,7 @@ import * as Truncate from "./truncate"
 import { neutralizar } from "./neutralizar"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { resolverModeloPedido, varianteAnterior } from "@/session/modelo-pedido"
+import { avisoModeloParecido, resolverModeloPedido, varianteAnterior } from "@/session/modelo-pedido"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -184,6 +184,7 @@ export function renderOutput(input: {
   state: "running" | "completed" | "error"
   summary?: string
   modelName?: string
+  modelNotice?: string
   text: string
 }) {
   const tag = input.state === "error" ? "task_error" : "task_result"
@@ -191,6 +192,7 @@ export function renderOutput(input: {
     `<task id="${input.sessionID}" state="${input.state}">`,
     ...(input.summary ? [`<summary>${neutralizar(input.summary)}</summary>`] : []),
     ...(input.modelName ? [`Modelo del ayudante: ${neutralizar(input.modelName)}`] : []),
+    ...(input.modelNotice ? [neutralizar(input.modelNotice)] : []),
     ...(input.state === "completed" ? [CABECERA_AYUDANTE] : []),
     `<${tag}>`,
     neutralizar(input.text),
@@ -417,6 +419,7 @@ export const TaskTool = Tool.define(
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,
         model,
+        ...(elegido && params.modelo !== undefined ? { modelNotice: avisoModeloParecido(params.modelo, elegido) } : {}),
         modelName:
           elegido?.name ??
           (yield* providers
@@ -524,6 +527,7 @@ export const TaskTool = Tool.define(
                 text: renderOutput({
                   sessionID: nextSession.id,
                   modelName: metadata.modelName,
+                  modelNotice: metadata.modelNotice,
                   state,
                   summary:
                     state === "completed"
@@ -559,6 +563,7 @@ export const TaskTool = Tool.define(
           output: renderOutput({
             sessionID: nextSession.id,
             modelName: metadata.modelName,
+            modelNotice: metadata.modelNotice,
             state: "running",
             summary: "Background task updated",
             text: BACKGROUND_UPDATED,
@@ -592,6 +597,7 @@ export const TaskTool = Tool.define(
           output: renderOutput({
             sessionID: nextSession.id,
             modelName: metadata.modelName,
+            modelNotice: metadata.modelNotice,
             state: "running",
             summary: "Background task started",
             text: BACKGROUND_STARTED,
@@ -622,7 +628,10 @@ export const TaskTool = Tool.define(
               background.waitForPromotion(nextSession.id),
             )
             if (result?.metadata?.background === true) return backgroundResult()
-            if (result?.status === "error") return yield* Effect.fail(new Error(result.error ?? "Task failed"))
+            if (result?.status === "error")
+              return yield* Effect.fail(
+                new Error([metadata.modelNotice, result.error ?? "Task failed"].filter(Boolean).join("\n")),
+              )
             if (result?.status === "cancelled") return yield* Effect.fail(new Error("Task cancelled"))
             return {
               title: params.description,
@@ -630,6 +639,7 @@ export const TaskTool = Tool.define(
               output: renderOutput({
                 sessionID: nextSession.id,
                 modelName: metadata.modelName,
+                modelNotice: metadata.modelNotice,
                 state: "completed",
                 text: result?.output ?? "",
               }),

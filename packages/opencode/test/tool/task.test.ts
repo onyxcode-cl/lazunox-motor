@@ -8,6 +8,7 @@ import { Agent } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Config } from "@/config/config"
+import { Permission } from "@/permission"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Session } from "@/session/session"
@@ -222,6 +223,108 @@ it.instance("task modelo overrides the agent and small model without changing th
     ])
   }),
 )
+
+for (const [pedido, falla, fondo] of [
+  ["DeepSeek V4.1 Pro", false, false],
+  ["DeepSeek V4.1 Pro", true, false],
+  ["DeepSeek V4.1 Pro", false, true],
+  ["DeepSeek V4 Pro", false, false],
+  ["Haiku", false, false],
+  ["GLM", false, false],
+] as const) {
+  const prueba = fondo ? background : it
+  prueba.instance(
+    `plan con modelo ${pedido}: conserva el tope del padre y avisa la sustitución${falla ? " incluso con error" : ""}${fondo ? " en segundo plano" : ""}`,
+    () =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const sessions = yield* Session.Service
+        yield* sessions.setPermission({
+          sessionID: chat.id,
+          permission: Permission.fromConfig({ bash: "ask", webfetch: "ask", websearch: "ask", edit: "ask" }),
+        })
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          sessionID: chat.id,
+          messageID: assistant.parentID,
+          type: "text",
+          text: `Haz un plan con ${pedido}`,
+        })
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const exit = yield* def
+          .execute(
+            {
+              description: "Plan",
+              prompt: "Planifica el cambio",
+              subagent_type: "explore",
+              modelo: pedido,
+              background: fondo,
+            },
+            {
+              sessionID: chat.id,
+              messageID: assistant.id,
+              agent: "build",
+              abort: new AbortController().signal,
+              messages: [],
+              ask: () => Effect.void,
+              metadata: () => Effect.void,
+              extra: {
+                promptOps: stubOps({
+                  error: falla
+                    ? new SessionV1.APIError({ message: "Región no disponible", isRetryable: false }).toObject()
+                    : undefined,
+                }),
+              },
+            },
+          )
+          .pipe(Effect.exit)
+        const agentes = yield* Agent.Service
+        const explore = yield* agentes.get("explore")
+        const hija = (yield* sessions.children(chat.id))[0]!
+        for (const permiso of ["bash", "webfetch", "websearch"])
+          expect(Permission.evaluate(permiso, "*", explore.permission, hija.permission ?? []).action).toBe("ask")
+        for (const permiso of ["edit", "write", "task"])
+          expect(Permission.evaluate(permiso, "*", explore.permission, hija.permission ?? []).action).toBe("deny")
+        const aviso =
+          'Pediste "DeepSeek V4.1 Pro", que no existe tal cual; se usó "DeepSeek V4 Pro". Díselo a la persona.'
+        if (falla) {
+          expect(Exit.isFailure(exit)).toBe(true)
+          if (Exit.isFailure(exit)) {
+            expect(String(Cause.squash(exit.cause))).toContain(aviso)
+            expect(String(Cause.squash(exit.cause))).toContain("Región no disponible")
+          }
+          return
+        }
+        expect(Exit.isSuccess(exit)).toBe(true)
+        if (Exit.isFailure(exit)) return
+        if (pedido === "DeepSeek V4.1 Pro") {
+          expect(exit.value.output).toContain(aviso)
+          expect(exit.value.metadata.modelNotice).toBe(aviso)
+          return
+        }
+        expect(exit.value.output).not.toContain("Díselo a la persona")
+        expect(exit.value.metadata.modelNotice).toBeUndefined()
+      }),
+    {
+      config: {
+        enabled_providers: ["test"],
+        provider: {
+          test: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Test",
+            options: { apiKey: "test" },
+            models: {
+              "deepseek-v4-pro": { name: "DeepSeek V4 Pro", limit: { context: 100000, output: 10000 } },
+              "claude-haiku-5-5": { name: "Claude Haiku 5.5", limit: { context: 100000, output: 10000 } },
+              "glm-5.3": { name: "GLM-5.3", limit: { context: 100000, output: 10000 } },
+            },
+          },
+        },
+      },
+    },
+  )
+}
 
 it.instance("task modelo rejects a name supplied only in the tool prompt", () =>
   Effect.gen(function* () {

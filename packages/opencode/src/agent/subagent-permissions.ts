@@ -35,7 +35,7 @@ export function topeExternos(a: Agent.Info): PermissionV1.Ruleset {
  *    restricciones de lo que el padre tiene efectivo (permisos de su agente + de su sesión) y las negaciones propias del
  *    agente. La hija queda con la INTERSECCIÓN: nunca más que el padre. `parentAgentPermission` es el `permission` del agente
  *    que lanza la tarea; sin él solo cuenta la sesión del padre (el piso es el de `defaults + config` de agent.ts).
- *    Los agentes nativos (general, explore) siguen como antes.
+ *    `explore`, `revisor` y `verificador` usan también este tope; `general` conserva la herencia nativa.
  */
 export function deriveSubagentSessionPermission(input: {
   parentSessionPermission: PermissionV1.Ruleset

@@ -3,7 +3,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { MessageID, PartID, SessionID } from "@/session/schema"
-import { resolverModeloPedido, varianteAnterior } from "@/session/modelo-pedido"
+import { avisoModeloParecido, resolverModeloPedido, varianteAnterior } from "@/session/modelo-pedido"
 
 const proveedor = ProviderV2.ID.make("actual")
 const otro = ProviderV2.ID.make("otro")
@@ -43,6 +43,23 @@ const catalogo = [
   { ...modelo("Qwen4 Max", proveedor, "qwen"), id: ModelV2.ID.make("qwen4-max") },
   { ...modelo("Claude Haiku 5.5", proveedor, "claude-haiku"), id: ModelV2.ID.make("claude-haiku-5-5") },
 ]
+
+describe("aviso de modelo parecido", () => {
+  test.each(["DeepSeek V4.1 Pro", "Kimi K2 Pro", "Minimax M2 Flash"])("avisa al sustituir %s", (pedido) => {
+    const elegido = resolverModeloPedido(pedido, [mensaje(`usa ${pedido}`)], catalogo, proveedor)
+    expect(avisoModeloParecido(pedido, elegido)).toBe(
+      `Pediste ${JSON.stringify(pedido)}, que no existe tal cual; se usó ${JSON.stringify(elegido.name)}. Díselo a la persona.`,
+    )
+  })
+
+  test.each(["Haiku", "GLM", "DeepSeek V4 Pro", "Claude Haiku 5.5", "actual/claude-haiku-5-5", "Qwen 4 Max"])(
+    "no agrega ruido con %s",
+    (pedido) => {
+      const elegido = resolverModeloPedido(pedido, [mensaje(`usa ${pedido}`)], catalogo, proveedor)
+      expect(avisoModeloParecido(pedido, elegido)).toBeUndefined()
+    },
+  )
+})
 
 describe("modelos conectados: ronda 2", () => {
   test.each([
