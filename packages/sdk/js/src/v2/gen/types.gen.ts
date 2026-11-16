@@ -82,6 +82,7 @@ export type Event =
   | EventMcpElicitationRejected
   | EventSessionPlanListo
   | EventSessionPlanDecidido
+  | EventSessionModeloCambiado
   | EventCommandExecuted
   | EventProjectUpdated
   | EventSessionStatus
@@ -1563,6 +1564,22 @@ export type GlobalEvent = {
           callID?: string
           decision: "aprobado" | "seguir"
           ruta: string
+        }
+      }
+    | {
+        id: string
+        type: "session.modelo.cambiado"
+        properties: {
+          sessionID: string
+          anterior: {
+            providerID: string
+            modelID: string
+          }
+          nuevo: {
+            providerID: string
+            modelID: string
+          }
+          motivo: string
         }
       }
     | {
@@ -3360,6 +3377,7 @@ export type V2Event =
   | McpElicitationRejected
   | SessionPlanListo
   | SessionPlanDecidido
+  | SessionModeloCambiado
   | CommandExecuted
   | ProjectUpdated
   | SessionStatus2
@@ -6415,6 +6433,32 @@ export type SessionPlanDecidido = {
   }
 }
 
+export type SessionModeloCambiado = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "session.modelo.cambiado"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    anterior: {
+      providerID: string
+      modelID: string
+    }
+    nuevo: {
+      providerID: string
+      modelID: string
+    }
+    motivo: string
+  }
+}
+
 export type CommandExecuted = {
   id: string
   metadata?: {
@@ -7523,6 +7567,23 @@ export type EventSessionPlanDecidido = {
     callID?: string
     decision: "aprobado" | "seguir"
     ruta: string
+  }
+}
+
+export type EventSessionModeloCambiado = {
+  id: string
+  type: "session.modelo.cambiado"
+  properties: {
+    sessionID: string
+    anterior: {
+      providerID: string
+      modelID: string
+    }
+    nuevo: {
+      providerID: string
+      modelID: string
+    }
+    motivo: string
   }
 }
 

@@ -87,6 +87,12 @@ const layer = Layer.mergeAll(
                 return { title: "timing", metadata: {}, output: "done" }
               }),
           } satisfies Tool.Def,
+          {
+            id: "cambiar_modelo",
+            description: "cambia de modelo",
+            parameters: Schema.Struct({ modelo: Schema.String }),
+            execute: () => Effect.die("unused"),
+          } satisfies Tool.Def,
         ]),
     }),
   ),
@@ -135,7 +141,7 @@ it.effect("preserves running tool start time across metadata updates", () =>
       completeToolCall: () => Effect.void,
     } satisfies Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall">
 
-    const tools = yield* SessionTools.resolve({
+    const input = {
       agent,
       model,
       session: { id: sessionID, permission: [] } as unknown as Session.Info,
@@ -143,7 +149,11 @@ it.effect("preserves running tool start time across metadata updates", () =>
       bypassAgentCheck: false,
       messages: [],
       promptOps: {} as never,
-    })
+    }
+    const tools = yield* SessionTools.resolve(input)
+    expect(tools.cambiar_modelo).toBeDefined()
+    const child = yield* SessionTools.resolve({ ...input, session: { ...input.session, parentID: SessionID.create() } })
+    expect(child.cambiar_modelo).toBeUndefined()
     const execute = tools.timing.execute
     if (!execute) throw new Error("timing tool is missing execute")
 

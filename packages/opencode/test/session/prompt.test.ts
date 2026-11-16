@@ -460,6 +460,73 @@ const boot = Effect.fn("test.boot")(function* (input?: { title?: string }) {
 
 // Loop semantics
 
+it.instance("cambiar_modelo continúa el turno, conserva el agente y publica el evento", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => {
+      const config = providerCfg(url)
+      return {
+        ...config,
+        provider: {
+          test: {
+            ...config.provider.test,
+            models: {
+              ...config.provider.test.models,
+              "fable-5.2": { ...cfg.provider.test.models["test-model"], id: "fable-5.2", name: "Fable 5.2" },
+            },
+          },
+        },
+      }
+    })
+    const { prompt, sessions, chat } = yield* boot()
+    const events = yield* EventV2Bridge.Service
+    const cambios: unknown[] = []
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === "session.modelo.cambiado") cambios.push(event.data)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "Sigue con FÁBLE" }],
+    })
+    yield* llm.tool("cambiar_modelo", { modelo: "Fable" })
+    yield* llm.text("Sigo con el nuevo modelo")
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role !== "assistant") throw new Error("Expected assistant")
+    expect(result.info.modelID).toBe(ModelV2.ID.make("fable-5.2"))
+    expect(result.info.agent).toBe("build")
+    expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["test-model", "fable-5.2"])
+    expect(JSON.stringify((yield* llm.hits)[1].body)).toContain(
+      "Sigue con el pedido original de la persona. El modelo del chat no cambia al encargar trabajos a otros modelos.",
+    )
+    expect(JSON.stringify((yield* llm.hits)[1].body)).toContain("usa task con modelo: A")
+    expect(JSON.stringify((yield* llm.hits)[1].body)).not.toContain("cámbiate con cambiar_modelo cuando llegues")
+    expect(cambios).toEqual([
+      {
+        sessionID: chat.id,
+        anterior: ref,
+        nuevo: { providerID: ref.providerID, modelID: "fable-5.2" },
+        motivo: "La persona pidió seguir con Fable 5.2",
+      },
+    ])
+    expect((yield* sessions.get(chat.id)).model?.id).toBe(ModelV2.ID.make("fable-5.2"))
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    expect(
+      messages.some(
+        (m) =>
+          m.info.role === "user" &&
+          m.info.model.modelID === "fable-5.2" &&
+          m.parts.some((p) => p.type === "text" && p.synthetic),
+      ),
+    ).toBe(true)
+  }),
+)
+
 noLLMServer.instance(
   "loop exits immediately when last assistant has stop finish",
   () =>
