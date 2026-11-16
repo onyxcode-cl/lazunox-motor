@@ -1,5 +1,6 @@
 import fs from "fs/promises"
 import { realpathSync } from "node:fs"
+import os from "node:os"
 import path from "path"
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
@@ -101,6 +102,7 @@ const withTool = <A, E, R>(
   directory: string,
   body: (registry: ToolRegistry.Interface) => Effect.Effect<A, E, R>,
   processLayer: Layer.Layer<AppProcess.Service> = appProcess,
+  configLayer: Layer.Layer<Config.Service> = config,
 ) => {
   const activeLocation = Layer.succeed(
     Location.Service,
@@ -116,7 +118,7 @@ const withTool = <A, E, R>(
           [Location.node, activeLocation],
           [PermissionV2.node, permission],
           [AppProcess.node, processLayer],
-          [Config.node, config],
+          [Config.node, configLayer],
           [ToolOutputStore.node, ToolOutputStore.nodeWithoutConfig],
         ],
       ),
@@ -432,3 +434,38 @@ test("keeps locked deferred parity TODOs visible", async () => {
     expect(source).toContain(`TODO: ${todo}`)
   }
 })
+
+for (const [shell, command] of [
+  ["powershell", "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item index.html -Destination $d"],
+  ["bash", 'd=~/Desktop; cp index.html "$d"'],
+] as const) {
+  it.live(`V29 assigned desktop reaches V2 permission before execution in ${shell}`, () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        denyAction = "bash"
+        return withTool(
+          tmp.path,
+          (registry) => executeTool(registry, call({ command })),
+          appProcess,
+          Layer.mock(Config.Service, { entries: () => Effect.succeed([{ type: "document", info: { shell } }]) }),
+        ).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              expect(runs).toEqual([])
+              expect(assertions).toHaveLength(1)
+              expect(assertions[0]?.action).toBe("bash")
+              expect(assertions[0]?.metadata?.unparsed).toBe(true)
+              expect(assertions[0]?.metadata?.externalDirectories).toContain(
+                path.join(shell === "powershell" ? (process.env.USERPROFILE ?? os.homedir()) : os.homedir(), "Desktop"),
+              )
+              expect(assertions[0]?.save).toEqual([])
+            }),
+          ),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+}

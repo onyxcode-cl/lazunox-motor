@@ -106,6 +106,7 @@ export function parts(root: Node, shell: string) {
         command,
       )
       return {
+        start: 0,
         command,
         tokens: words(plain),
         certain:
@@ -135,6 +136,7 @@ export function parts(root: Node, shell: string) {
             ].includes(child.type),
         )
       return {
+        start: node.startIndex,
         command: (node.parent?.type === "redirected_statement" ? node.parent.text : node.text).trim(),
         tokens: children
           .filter((child) => !redirections.some((redirect) => child.startIndex - node.startIndex === redirect.start))
@@ -191,12 +193,79 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
   const directoryChange = (part: (typeof commands)[number]) =>
     /^(?:cd|chdir|pushd|set-location|push-location)$/i.test(unquote(part.tokens[0] ?? ""))
   const directories = new Set<string>()
+  const directoryPaths = new Set<string>()
   const paths = new Set<string>()
   const cwds = [cwd]
+  const assignments = root
+    .descendantsOfType(["variable_assignment", "assignment_expression"])
+    .filter((node): node is Node => !!node)
+    .map((node) => ({
+      node,
+      match: node.text.match(
+        windows ? /^\$([a-z_][a-z0-9_]*)\s*[-+*/%]?=\s*([\s\S]*)$/i : /^([a-z_][a-z0-9_]*)\+?=([\s\S]*)$/i,
+      ),
+      // Only straight-line assignments can establish a known value. A branch or
+      // loop may never run, and command-prefix assignments expand too late.
+      certain:
+        /^\$?[a-z_][a-z0-9_]*\s*=/i.test(node.text) &&
+        (node.parent?.type === "program" ||
+          (node.parent?.type === "pipeline" &&
+            node.parent.parent?.type === "statement_list" &&
+            node.parent.parent.parent?.type === "program")),
+    }))
   let unknownPath = false
-  const resolve = (raw: string, base: string) => {
+  const expand = (raw: string, base: string, position: number): string | undefined => {
+    if (/^'[^']*'$/.test(raw)) return /^~|\$/.test(unquote(raw)) ? undefined : unquote(raw)
+    if (!windows && raw.startsWith('"~')) return
+    const folder =
+      windows &&
+      raw.match(
+        /^\[(?:System\.)?Environment\]::GetFolderPath\(\s*['"](Desktop|DesktopDirectory|UserProfile|MyDocuments|Personal|ApplicationData|LocalApplicationData)['"]\s*\)$/i,
+      )
+    if (folder) {
+      const home = process.env.USERPROFILE ?? os.homedir()
+      const name = folder[1]!.toLowerCase()
+      const value =
+        name === "userprofile"
+          ? home
+          : name === "applicationdata"
+            ? process.env.APPDATA
+            : name === "localapplicationdata"
+              ? process.env.LOCALAPPDATA
+              : flavor.join(home, ["mydocuments", "personal"].includes(name) ? "Documents" : "Desktop")
+      if (value) directoryPaths.add(value)
+      return value
+    }
+    // Resolve only scalar syntax, never substitutions, expressions, or commands.
+    if (!/^"[^"`]*"$/.test(raw) && /[\s;|&()<>`"']/.test(raw)) return
+    return unquote(raw).replace(
+      /\$\{([a-z_][a-z0-9_]*)\}|\$([a-z_][a-z0-9_]*)/gi,
+      (original, braced: string | undefined, plain: string | undefined, offset: number, text: string) => {
+        if (text[offset + original.length] === ":") return original
+        const name = braced ?? plain!
+        const assignment = assignments.findLast(
+          (entry) =>
+            entry.node.endIndex <= position &&
+            entry.match &&
+            (windows ? entry.match[1]!.toLowerCase() === name.toLowerCase() : entry.match[1] === name),
+        )
+        if (!assignment && /^(?:HOME|USERPROFILE)$/i.test(name))
+          return process.env.USERPROFILE && windows ? process.env.USERPROFILE : os.homedir()
+        if (!assignment && /^PWD$/i.test(name)) return base
+        if (!assignment?.certain || !assignment.match) return original
+        // Earlier values only: reassignment and self-reference cannot recurse forever.
+        return expand(assignment.match[2]!, base, assignment.node.startIndex) ?? original
+      },
+    )
+  }
+  const resolve = (raw: string, base: string, position: number) => {
     if (nullDestination(raw, shell) || /^&\d+$/.test(raw)) return
-    const value = unquote(raw)
+    const expanded = expand(raw, base, position)
+    if (expanded === undefined) {
+      unknownPath = true
+      return
+    }
+    const value = expanded
       .replace(/^FileSystem::/i, "")
       .replace(
         /\$\{env:([^}]+)\}|\$env:([a-z_][a-z0-9_]*)|%([a-z_][a-z0-9_]*)%/gi,
@@ -204,14 +273,11 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
           const key = Object.keys(process.env).find(
             (key) => key.toLowerCase() === (braced ?? plain ?? cmd)?.toLowerCase(),
           )
-          return key ? (process.env[key] ?? original) : original
+          if (key) return process.env[key] ?? original
+          return /^(?:HOME|USERPROFILE)$/i.test(braced ?? plain ?? cmd ?? "") ? os.homedir() : original
         },
       )
-      .replace(/^~(?=$|[\\/])/, os.homedir())
-      .replace(/^\$\{?PWD\}?(?=$|[\\/])/i, base)
-      .replace(/^\$\{HOME\}(?=$|[\\/])/i, os.homedir())
-      .replace(/^\$(?:env:)?(?:HOME|USERPROFILE)(?=$|[\\/])/i, os.homedir())
-      .replace(/^%USERPROFILE%(?=$|[\\/])/i, os.homedir())
+      .replace(/^~(?=$|[\\/])/, windows ? (process.env.USERPROFILE ?? os.homedir()) : os.homedir())
     if (!value || /^(?:https?|ftp):/i.test(value)) return
     // Unknown expansion is not evidence of access to the filesystem root.
     if (
@@ -223,7 +289,10 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
     }
     if (windows && /^[a-z]:(?:[^\\/]|$)/i.test(value)) return value.slice(0, 2) + "\\"
     const api = windows && (/^[a-z]:/i.test(value) || value.startsWith("\\\\")) ? path.win32 : flavor
-    return api.resolve(base, windows ? value.replaceAll("\\", "/") : value)
+    const resolved = api.resolve(base, windows ? value.replaceAll("\\", "/") : value)
+    const home = windows ? (process.env.USERPROFILE ?? os.homedir()) : os.homedir()
+    if ([home, api.join(home, "Desktop"), api.join(home, "Documents")].includes(resolved)) directoryPaths.add(resolved)
+    return resolved
   }
   const add = (resolved: string, directory = false) => {
     paths.add(resolved)
@@ -231,14 +300,21 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
     const relative = api.relative(project, resolved)
     if (!relative || (!relative.startsWith(".." + api.sep) && relative !== ".." && !api.isAbsolute(relative))) return
     if (/^(?:[a-z]:)?[\\/]dev[\\/]null$/i.test(resolved)) return
-    directories.add(directory ? resolved : api.dirname(resolved))
+    directories.add(directory || directoryPaths.has(resolved) ? resolved : api.dirname(resolved))
   }
   for (const part of [
     ...commands,
-    ...(uncovered || !commands.length ? [{ command: root.text, tokens: words(root.text) }] : []),
+    ...(!commands.length || (uncovered && !assignments.length)
+      ? [{ command: root.text, tokens: words(root.text), start: 0 }]
+      : []),
   ]) {
     const tokens = part.tokens.map(unquote)
-    const name = tokens[0]?.replaceAll("\\", "/").split("/").pop()?.toLowerCase()
+    const name = tokens[0]
+      ?.replaceAll("\\", "/")
+      .split("/")
+      .pop()
+      ?.toLowerCase()
+      .replace(/\.(?:exe|cmd|bat|ps1|com)$/, "")
     const cd = ["cd", "chdir", "pushd", "set-location", "push-location"].includes(name ?? "")
     if (windows && /^[a-z]:$/i.test(tokens[0] ?? "")) {
       const drive = tokens[0] + "\\"
@@ -252,7 +328,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
       const attached =
         token.match(/^[^=]+=(.+)$/)?.[1] ?? token.match(/^-[a-z]+:(.+)$/i)?.[1] ?? token.match(/^-[a-z](\/.*)$/i)?.[1]
       const pathOption =
-        /^(?:-C|--git-dir|--work-tree|-Path|-LiteralPath|-Destination|-o|--output|-OutFile|--directory|of|if)$/i
+        /^(?:-C|--git-dir|--work-tree|-Path|-LiteralPath|-Destination|-o|--output|-OutFile|-FilePath|--directory|of|if)$/i
       if (attached) {
         const option = token.slice(0, token.indexOf(attached)).replace(/[=:]$/, "")
         if (pathOption.test(option) || /^[a-z]:|^[\\/]|^\.\.?[\\/]|^~[\\/]/i.test(unquote(attached))) return [attached]
@@ -267,6 +343,10 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
             "cp",
             "mv",
             "rm",
+            "tee",
+            "install",
+            "ln",
+            "rsync",
             "mkdir",
             "touch",
             "type",
@@ -281,6 +361,9 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
             "move-item",
             "remove-item",
             "new-item",
+            "out-file",
+            "rename-item",
+            "invoke-webrequest",
           ].includes(name ?? ""))
       )
         return [raw]
@@ -295,7 +378,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
     for (const match of part.command.matchAll(/<\s*("[^"]*"|'[^']*'|[^\s;&|]+)/g)) if (match[1]) args.push(match[1])
     for (const arg of args)
       for (const base of [...cwds]) {
-        const resolved = resolve(arg, base)
+        const resolved = resolve(arg, base, part.start)
         if (!resolved) continue
         add(resolved, cd)
         if (cd && !cwds.includes(resolved) && cwds.length < 8) cwds.push(resolved)
@@ -307,7 +390,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
       /(?:\d*>>?\|?|<)\s*("[^"]*"|'[^']*'|[^\s;&|]+)|["']((?:[a-z]:|\/|\\\\)[^"']+)["']/gi,
     )) {
       for (const base of cwds) {
-        const resolved = resolve(match[1] ?? match[2]!, base)
+        const resolved = resolve(match[1] ?? match[2]!, base, match.index)
         if (resolved) add(resolved)
       }
     }
@@ -323,6 +406,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
   if (!subcommands.length || uncovered) subcommands.push({ command: root.text, rule: null })
   return {
     paths: [...paths],
+    directoryPaths: [...directoryPaths],
     subcommands,
     patterns: [
       ...commands.filter((part) => !directoryChange(part)).map((part) => part.command),
@@ -354,7 +438,8 @@ export async function externalDirectories(analysis: ReturnType<typeof analyze>, 
         if (!relative || (!relative.startsWith(".." + path.sep) && relative !== ".." && !path.isAbsolute(relative)))
           return []
         if (resolved === "/dev/null") return []
-        const directory = (await stat(resolved).catch(() => undefined))?.isDirectory()
+        const directory =
+          (await stat(resolved).catch(() => undefined))?.isDirectory() ?? analysis.directoryPaths.includes(file)
         const original = path.relative(project, file)
         const outside = original === ".." || original.startsWith(".." + path.sep) || path.isAbsolute(original)
         return [

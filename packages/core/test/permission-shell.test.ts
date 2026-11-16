@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
 import { Effect } from "effect"
+import os from "node:os"
+import path from "node:path"
 import { ShellAnalysis } from "../src/permission/shell-analysis"
 import { ShellRules } from "../src/permission/shell-rules"
 import { PermissionReview } from "../src/permission/review"
@@ -191,6 +193,7 @@ for (const shell of ["bash", "cmd", "powershell"]) {
     "kill $pid",
     'echo "$var:"',
     "echo $FOO",
+    "echo $x",
     String.raw`sed -n 's/a$/b/p' src/x.ts`,
     "curl -s -o /dev/null -w '%{http_code}' http://localhost:3000",
   ]) {
@@ -307,6 +310,120 @@ for (const [shell, command] of [
       const result = ShellAnalysis.analyze(tree.rootNode, shell!, "/project", "/project")
       expect(result.unparsed).toBe(true)
       expect(result.always).toEqual([])
+    } finally {
+      tree.delete()
+    }
+  })
+}
+
+for (const command of [
+  "Copy-Item",
+  "Move-Item",
+  "New-Item",
+  "Set-Content",
+  "Out-File",
+  "Remove-Item",
+  "Rename-Item",
+  "Invoke-WebRequest",
+]) {
+  for (const option of ["", "-Destination ", "-Path ", "-LiteralPath ", "-OutFile ", "-Destination:"]) {
+    test(`powershell: unknown write path in ${command} ${option}`, async () => {
+      const tree = await ShellAnalysis.parse(`${command} ${option}$V29_UNKNOWN_DESTINATION`, true)
+      try {
+        const result = ShellAnalysis.analyze(tree.rootNode, "powershell", "C:\\project", "C:\\project")
+        expect(result.unparsed).toBe(true)
+        expect(result.always).toEqual([])
+        expect(result.externalDirectories).toEqual([])
+        expect(await ShellAnalysis.externalDirectories(result, "C:\\project")).toEqual([])
+      } finally {
+        tree.delete()
+      }
+    })
+  }
+}
+
+for (const command of ["cp", "mv", "rm", "tee", "install", "ln", "rsync", "echo x >", "echo x >>"]) {
+  test(`bash: unknown write path in ${command}`, async () => {
+    const tree = await ShellAnalysis.parse(`${command} "$V29_UNKNOWN_DESTINATION"`, false)
+    try {
+      const result = ShellAnalysis.analyze(tree.rootNode, "bash", "/project", "/project")
+      expect(result.unparsed).toBe(true)
+      expect(result.always).toEqual([])
+      expect(result.externalDirectories).toEqual([])
+      expect(await ShellAnalysis.externalDirectories(result, "/project")).toEqual([])
+    } finally {
+      tree.delete()
+    }
+  })
+}
+
+for (const [shell, command] of [
+  ["powershell", "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item index.html -Destination $d"],
+  ["powershell", '$d = "$HOME/Desktop"; Copy-Item index.html -Destination $d'],
+  ["powershell", '$d = "$env:USERPROFILE/Desktop"; Copy-Item index.html -Destination $d'],
+  ["powershell", '$d = "~/Desktop"; Copy-Item index.html -Destination $d'],
+  ["powershell", "$d = [System.Environment]::GetFolderPath('DesktopDirectory'); Out-File -FilePath $d"],
+  ["bash", 'd=~/Desktop; cp index.html "$d"'],
+  ["bash", 'd="$HOME/Desktop"; cp index.html "${d}"'],
+  ["bash", 'd=~/Desktop; next="$d"; cp index.html "$next"'],
+  ["bash", 'd=~/Desktop; echo x > "$d/index.html"'],
+] as const) {
+  test(`${shell}: assigned desktop is visible to permission review: ${command}`, async () => {
+    const tree = await ShellAnalysis.parse(command, shell === "powershell")
+    try {
+      const cwd = "/project"
+      const result = ShellAnalysis.analyze(tree.rootNode, shell, cwd, cwd)
+      const desktop = path.join(
+        shell === "powershell" ? (process.env.USERPROFILE ?? os.homedir()) : os.homedir(),
+        "Desktop",
+      )
+      expect(result.unparsed).toBe(true)
+      expect(result.always).toEqual([])
+      expect(result.externalDirectories).toContain(desktop)
+      expect(await ShellAnalysis.externalDirectories(result, cwd)).toContain(desktop)
+    } finally {
+      tree.delete()
+    }
+  })
+}
+
+for (const [shell, command, outside] of [
+  ["bash", 'd=/outside/file.html; cp index.html "$d"', "/outside"],
+  ["powershell", "$d = 'D:\\outside\\file.html'; Copy-Item index.html -Destination $d", "D:\\outside"],
+  ["powershell", "$d = 'D:\\outside\\file.html'; Rename-Item -Path $D new.html", "D:\\outside"],
+] as const) {
+  test(`${shell}: assigned literal path: ${command}`, async () => {
+    const tree = await ShellAnalysis.parse(command, shell === "powershell")
+    try {
+      const cwd = shell === "bash" ? "/project" : "C:\\project"
+      const result = ShellAnalysis.analyze(tree.rootNode, shell, cwd, cwd)
+      expect(result.externalDirectories).toContain(outside)
+      expect(await ShellAnalysis.externalDirectories(result, cwd)).toContain(outside)
+    } finally {
+      tree.delete()
+    }
+  })
+}
+
+for (const [shell, command] of [
+  ["bash", 'cp index.html "$d"; d=/outside/file.html'],
+  ["bash", 'd=/outside/file.html; d=$(pwd); cp index.html "$d"'],
+  ["bash", 'd=/outside/file.html; d+=$unknown; cp index.html "$d"'],
+  ["bash", "d='~/Desktop'; cp index.html \"$d\""],
+  ["bash", 'if false; then d=/outside/file.html; fi; cp index.html "$d"'],
+  ["bash", 'd=/outside/file.html cp index.html "$d"'],
+  ["powershell", "Copy-Item index.html -Destination $d; $d = [Environment]::GetFolderPath('Desktop')"],
+  ["powershell", "$d = 'D:\\outside\\file.html'; $d = Get-Location; Copy-Item index.html -Destination $d"],
+  ["powershell", "if ($false) { $d = 'D:\\outside\\file.html' }; Copy-Item index.html -Destination $d"],
+] as const) {
+  test(`${shell}: uncertain or later assignment never resolves an earlier path: ${command}`, async () => {
+    const tree = await ShellAnalysis.parse(command, shell === "powershell")
+    try {
+      const result = ShellAnalysis.analyze(tree.rootNode, shell, "/project", "/project")
+      expect(result.unparsed).toBe(true)
+      expect(result.paths).not.toContain("/outside/file.html")
+      expect(result.paths).not.toContain(path.join(os.homedir(), "Desktop"))
+      expect(result.externalDirectories).not.toContain("/")
     } finally {
       tree.delete()
     }

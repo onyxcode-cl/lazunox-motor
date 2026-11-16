@@ -1349,3 +1349,35 @@ it.live("V29 real replay emits exactly one bash request", () => Effect.gen(funct
     ])
   }))
 }))
+
+for (const [shell, command] of [
+  ["powershell", "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item index.html -Destination $d"],
+  ["bash", 'd=~/Desktop; cp index.html "$d"'],
+] as const) {
+  it.live(`V29 assigned desktop reaches the unified permission request in ${shell}`, () =>
+    Effect.gen(function* () {
+      // This test stops at permission. The fixture selects the parser even on
+      // hosts without PowerShell; launching it would fail instead of writing.
+      const fixture = yield* tmpdirScoped()
+      const executable = path.join(fixture, shell)
+      yield* Effect.promise(() => Bun.write(executable, "#!/bin/sh\nexit 99\n"))
+      yield* Effect.sync(() => fsSync.chmodSync(executable, 0o755))
+      const tmp = yield* tmpdirScoped({ config: { shell: executable } })
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          yield* fail({ command }, capture(requests, new Error("stop at permission")))
+          expect(requests).toHaveLength(1)
+          expect(requests[0]?.permission).toBe("bash")
+          expect(requests[0]?.metadata.command).toBe(command)
+          expect(requests[0]?.metadata.unparsed).toBe(true)
+          expect(requests[0]?.metadata.externalDirectories).toContain(
+            path.join(shell === "powershell" ? (process.env.USERPROFILE ?? os.homedir()) : os.homedir(), "Desktop"),
+          )
+          expect(requests[0]?.always).toEqual([])
+        }),
+      )
+    }),
+  )
+}
