@@ -437,9 +437,19 @@ test("keeps locked deferred parity TODOs visible", async () => {
 
 for (const [shell, command] of [
   ["powershell", "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item index.html -Destination $d"],
+  ["powershell", "Copy-Item -LiteralPath index.html -Destination ([Environment]::GetFolderPath('Desktop'))"],
+  [
+    "powershell",
+    "Copy-Item -LiteralPath index.html -Destination ([Environment]::GetFolderPath('Desktop')) -PassThru | Select-Object FullName, Length",
+  ],
+  [
+    "powershell",
+    "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item -LiteralPath index.html -Destination (Join-Path $d 'index-copia.html')",
+  ],
+  ["bash", 'cp index.html "$(echo ~)/Desktop/"'],
   ["bash", 'd=~/Desktop; cp index.html "$d"'],
 ] as const) {
-  it.live(`V29 assigned desktop reaches V2 permission before execution in ${shell}`, () =>
+  it.live(`V29 desktop reaches V2 permission before execution in ${shell}: ${command}`, () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
       (tmp) => {

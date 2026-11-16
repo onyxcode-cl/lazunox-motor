@@ -359,6 +359,16 @@ for (const command of ["cp", "mv", "rm", "tee", "install", "ln", "rsync", "echo 
 
 for (const [shell, command] of [
   ["powershell", "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item index.html -Destination $d"],
+  ["powershell", "Copy-Item -LiteralPath index.html -Destination ([Environment]::GetFolderPath('Desktop'))"],
+  [
+    "powershell",
+    "Copy-Item -LiteralPath index.html -Destination ([Environment]::GetFolderPath('Desktop')) -PassThru | Select-Object FullName, Length",
+  ],
+  [
+    "powershell",
+    "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item -LiteralPath index.html -Destination (Join-Path $d 'index-copia.html')",
+  ],
+  ["bash", 'cp index.html "$(echo ~)/Desktop/"'],
   ["powershell", '$d = "$HOME/Desktop"; Copy-Item index.html -Destination $d'],
   ["powershell", '$d = "$env:USERPROFILE/Desktop"; Copy-Item index.html -Destination $d'],
   ["powershell", '$d = "~/Desktop"; Copy-Item index.html -Destination $d'],
@@ -424,6 +434,100 @@ for (const [shell, command] of [
       expect(result.paths).not.toContain("/outside/file.html")
       expect(result.paths).not.toContain(path.join(os.homedir(), "Desktop"))
       expect(result.externalDirectories).not.toContain("/")
+    } finally {
+      tree.delete()
+    }
+  })
+}
+
+for (const command of [
+  'Copy-Item -LiteralPath index.html -Destination ("$HOME/Desktop")',
+  'Copy-Item index.html -Destination ("$env:USERPROFILE/Desktop")',
+  "Copy-Item index.html -Destination (~/Desktop)",
+  "Copy-Item index.html -Destination (Join-Path ($HOME) 'Desktop/index.html')",
+  "Copy-Item index.html -Destination ((Join-Path ([Environment]::GetFolderPath('Desktop')) 'index.html'))",
+  "$d = ([Environment]::GetFolderPath('Desktop')); Copy-Item index.html -Destination $d",
+  '$d = ("$HOME/Desktop"); Copy-Item index.html -Destination $d',
+  '$d = ("$env:USERPROFILE/Desktop"); Copy-Item index.html -Destination $d',
+  "$d = (~/Desktop); Copy-Item index.html -Destination $d",
+  "$d = (Join-Path $HOME 'Desktop'); Copy-Item index.html -Destination $d",
+  "$base = ($HOME); $d = (Join-Path $base 'Desktop'); Copy-Item index.html -Destination $d",
+  "Copy-Item index.html -Destination:([Environment]::GetFolderPath('Desktop'))",
+  "Move-Item index.html -Destination ([Environment]::GetFolderPath('Desktop'))",
+  "New-Item -Path (Join-Path $HOME 'Desktop/index.html')",
+  "Set-Content -LiteralPath (Join-Path $HOME 'Desktop/index.html') -Value hello",
+  "Add-Content -Path (Join-Path $HOME 'Desktop/index.html') -Value hello",
+  "Out-File (Join-Path $HOME 'Desktop/index.html')",
+  "Out-File -FilePath (Join-Path $HOME 'Desktop/index.html')",
+  "Remove-Item (Join-Path $HOME 'Desktop/index.html')",
+  "Rename-Item -LiteralPath (Join-Path $HOME 'Desktop/index.html') renamed.html",
+  "Invoke-WebRequest https://example.com -OutFile (Join-Path $HOME 'Desktop/index.html')",
+  "echo hello > (Join-Path $HOME 'Desktop/index.html')",
+  "echo hello >> ([Environment]::GetFolderPath('Desktop'))",
+]) {
+  test(`powershell: parenthesized desktop reaches permission review: ${command}`, async () => {
+    const tree = await ShellAnalysis.parse(command, true)
+    try {
+      const result = ShellAnalysis.analyze(tree.rootNode, "powershell", "/project", "/project")
+      const desktop = path.join(process.env.USERPROFILE ?? os.homedir(), "Desktop")
+      expect(result.unparsed).toBe(true)
+      expect(result.always).toEqual([])
+      expect(result.externalDirectories).toContain(desktop)
+      expect(await ShellAnalysis.externalDirectories(result, "/project")).toContain(desktop)
+    } finally {
+      tree.delete()
+    }
+  })
+}
+
+for (const [command, target, outside] of [
+  ["Copy-Item index.html -Destination ('D:\\outside\\index.html')", "D:\\outside\\index.html", "D:\\outside"],
+  ["$d = ('D:\\outside\\index.html'); Copy-Item index.html -Destination $d", "D:\\outside\\index.html", "D:\\outside"],
+  [
+    "Copy-Item index.html -Destination (Join-Path ('D:\\outside') 'index.html')",
+    "D:\\outside\\index.html",
+    "D:\\outside",
+  ],
+  ["Copy-Item index.html -Destination ('./index.html')", "C:\\project\\index.html", undefined],
+] as const) {
+  test(`powershell: parenthesized literal uses the actual location: ${command}`, async () => {
+    const tree = await ShellAnalysis.parse(command, true)
+    try {
+      const result = ShellAnalysis.analyze(tree.rootNode, "powershell", "C:\\project", "C:\\project")
+      expect(result.paths).toContain(target)
+      expect(result.externalDirectories).toEqual(outside ? [outside] : [])
+      expect(await ShellAnalysis.externalDirectories(result, "C:\\project")).toEqual(outside ? [outside] : [])
+      expect(result.unparsed).toBe(true)
+      expect(result.always).toEqual([])
+    } finally {
+      tree.delete()
+    }
+  })
+}
+
+for (const [shell, command] of [
+  ["powershell", "Copy-Item index.html -Destination (Get-Location)"],
+  ["powershell", "Copy-Item index.html -Destination (Join-Path $V29_UNKNOWN_BASE 'index.html')"],
+  ["powershell", "Copy-Item index.html -Destination (Join-Path $HOME $V29_UNKNOWN_CHILD)"],
+  ["powershell", "Copy-Item index.html -Destination ($HOME; Get-Location)"],
+  ["powershell", "Copy-Item index.html -Destination ([Environment]::GetFolderPath($folder))"],
+  ["powershell", "$d = (Get-Location); Copy-Item index.html -Destination $d"],
+  ["powershell", "$d = (Join-Path $V29_UNKNOWN_BASE 'index.html'); Copy-Item index.html -Destination $d"],
+  ["powershell", "echo hello > (Get-Location)"],
+  ["bash", 'cp index.html "$(echo $V29_UNKNOWN_BASE)/Desktop/"'],
+  ["bash", 'cp index.html "$(pwd)/Desktop/"'],
+] as const) {
+  test(`${shell}: unresolved expression stays unknown: ${command}`, async () => {
+    const tree = await ShellAnalysis.parse(command, shell === "powershell")
+    try {
+      const result = ShellAnalysis.analyze(tree.rootNode, shell, "/project", "/project")
+      expect(result.unparsed).toBe(true)
+      expect(result.always).toEqual([])
+      expect(result.externalDirectories).toEqual([])
+      expect(await ShellAnalysis.externalDirectories(result, "/project")).toEqual([])
+      expect(result.paths.filter((file) => file !== "/project")).toEqual(
+        command.startsWith("echo ") ? [] : ["/project/index.html"],
+      )
     } finally {
       tree.delete()
     }

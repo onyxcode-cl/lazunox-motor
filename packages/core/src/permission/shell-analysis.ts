@@ -178,12 +178,14 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
   const windows = shell === "cmd" || shell === "powershell" || shell === "pwsh"
   const flavor = windows && (/^[a-z]:/i.test(cwd) || cwd.startsWith("\\\\")) ? path.win32 : path
   const commands = parts(root, shell)
+  const expressions = windows ? root.descendantsOfType("parenthesized_expression") : []
   // Commands do not cover executable expressions, assignments, or redirects without a command.
   // In PowerShell, a pipeline expression can invoke arbitrary .NET methods.
   const uncovered =
     shell !== "cmd" &&
     (root.hasError ||
       !covered(root) ||
+      expressions.length > 0 ||
       root.descendantsOfType(["variable_assignment", "assignment_expression", "declaration_command"]).length > 0 ||
       root
         .descendantsOfType("pipeline_chain")
@@ -217,6 +219,31 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
   const expand = (raw: string, base: string, position: number): string | undefined => {
     if (/^'[^']*'$/.test(raw)) return /^~|\$/.test(unquote(raw)) ? undefined : unquote(raw)
     if (!windows && raw.startsWith('"~')) return
+    if (windows && raw.startsWith("(")) {
+      // Require one complete parsed expression; never strip parentheses around
+      // multiple arguments or evaluate arbitrary PowerShell to discover a path.
+      if (!expressions.some((node) => node?.text === raw && !node.hasError)) return
+      const inner = raw.slice(1, -1).trim()
+      const join = commands.find((part) => part.command === inner && /^join-path$/i.test(part.tokens[0] ?? ""))
+      if (!join) {
+        // A bare command name such as (Get-Location) is not a relative filename.
+        if (
+          commands.some((part) => part.command === inner) &&
+          !/^(?:~(?=$|[\\/])|[a-z]:[\\/]|\.{1,2}[\\/]|[\\/])/i.test(inner)
+        )
+          return
+        return expand(inner, base, position)
+      }
+      if (join.tokens.length !== 3) return
+      const parent = resolve(join.tokens[1]!, base, position)
+      if (!parent) return
+      directoryPaths.add(parent)
+      return resolve(join.tokens[2]!, parent, position, true)
+    }
+    // This exact substitution has a statically known result. All other command
+    // substitutions remain unknown; the analyzer never launches a shell.
+    if (!windows && /^\$\(echo[ \t]+~\)(?:\/[^$`"'\\;|&<>]*)?$/.test(unquote(raw)))
+      return unquote(raw).replace(/^\$\(echo[ \t]+~\)/, os.homedir())
     const folder =
       windows &&
       raw.match(
@@ -258,7 +285,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
       },
     )
   }
-  const resolve = (raw: string, base: string, position: number) => {
+  const resolve = (raw: string, base: string, position: number, join = false) => {
     if (nullDestination(raw, shell) || /^&\d+$/.test(raw)) return
     const expanded = expand(raw, base, position)
     if (expanded === undefined) {
@@ -289,7 +316,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
     }
     if (windows && /^[a-z]:(?:[^\\/]|$)/i.test(value)) return value.slice(0, 2) + "\\"
     const api = windows && (/^[a-z]:/i.test(value) || value.startsWith("\\\\")) ? path.win32 : flavor
-    const resolved = api.resolve(base, windows ? value.replaceAll("\\", "/") : value)
+    const resolved = api[join ? "join" : "resolve"](base, windows ? value.replaceAll("\\", "/") : value)
     const home = windows ? (process.env.USERPROFILE ?? os.homedir()) : os.homedir()
     if ([home, api.join(home, "Desktop"), api.join(home, "Documents")].includes(resolved)) directoryPaths.add(resolved)
     return resolved
@@ -304,7 +331,8 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
   }
   for (const part of [
     ...commands,
-    ...(!commands.length || (uncovered && !assignments.length)
+    // The lexical fallback cannot preserve grouped PowerShell arguments.
+    ...(!commands.length || (uncovered && !assignments.length && !expressions.length)
       ? [{ command: root.text, tokens: words(root.text), start: 0 }]
       : []),
   ]) {
@@ -385,6 +413,15 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
       }
   }
   // Include paths in executable expressions and standalone redirects as well.
+  if (windows) {
+    for (const node of root.descendantsOfType("redirected_file_name")) {
+      if (!node) continue
+      for (const base of cwds) {
+        const resolved = resolve(node.text.trim(), base, node.startIndex)
+        if (resolved) add(resolved)
+      }
+    }
+  }
   if (uncovered || !commands.length) {
     for (const match of root.text.matchAll(
       /(?:\d*>>?\|?|<)\s*("[^"]*"|'[^']*'|[^\s;&|]+)|["']((?:[a-z]:|\/|\\\\)[^"']+)["']/gi,

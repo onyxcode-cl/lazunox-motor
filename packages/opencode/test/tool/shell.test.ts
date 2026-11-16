@@ -1352,9 +1352,19 @@ it.live("V29 real replay emits exactly one bash request", () => Effect.gen(funct
 
 for (const [shell, command] of [
   ["powershell", "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item index.html -Destination $d"],
+  ["powershell", "Copy-Item -LiteralPath index.html -Destination ([Environment]::GetFolderPath('Desktop'))"],
+  [
+    "powershell",
+    "Copy-Item -LiteralPath index.html -Destination ([Environment]::GetFolderPath('Desktop')) -PassThru | Select-Object FullName, Length",
+  ],
+  [
+    "powershell",
+    "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item -LiteralPath index.html -Destination (Join-Path $d 'index-copia.html')",
+  ],
+  ["bash", 'cp index.html "$(echo ~)/Desktop/"'],
   ["bash", 'd=~/Desktop; cp index.html "$d"'],
 ] as const) {
-  it.live(`V29 assigned desktop reaches the unified permission request in ${shell}`, () =>
+  it.live(`V29 desktop reaches the unified permission request in ${shell}: ${command}`, () =>
     Effect.gen(function* () {
       // This test stops at permission. The fixture selects the parser even on
       // hosts without PowerShell; launching it would fail instead of writing.
