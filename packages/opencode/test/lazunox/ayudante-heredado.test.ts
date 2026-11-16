@@ -3,7 +3,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { Effect, Scope } from "effect"
+import { Cause, Effect, Exit, Scope } from "effect"
 import { Agent } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -230,6 +230,18 @@ describe("6.9: esquema", () => {
 })
 
 describe("6.9: task con heredar", () => {
+  sinFlag.instance("un fork rechaza modelo antes de crear una hija", () =>
+    Effect.gen(function* () {
+      process.env.LAZUNOX_AYUDANTE_HEREDADO = "1"
+      const { chat, actual } = yield* seed()
+      const sessions = yield* Session.Service
+      const exit = yield* lanzar(chat, actual, ops([]), { heredar: "conversacion", modelo: "Fable" }).pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit))
+        expect(String(Cause.squash(exit.cause))).toContain("Un fork hereda el modelo del padre y no acepta modelo")
+      expect(yield* sessions.children(chat.id)).toHaveLength(0)
+    }),
+  )
   const permisoPadre = [
     { permission: "bash", pattern: "*", action: "allow" },
     { permission: "edit", pattern: "*", action: "deny" },

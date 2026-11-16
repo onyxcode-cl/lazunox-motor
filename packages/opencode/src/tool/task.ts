@@ -26,6 +26,7 @@ import * as Truncate from "./truncate"
 import { neutralizar } from "./neutralizar"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { resolverModeloPedido, varianteAnterior } from "@/session/modelo-pedido"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -111,6 +112,10 @@ const BACKGROUND_UPDATED = [
 ].join("\n")
 
 const BaseParameterFields = {
+  modelo: Schema.optional(Schema.String).annotate({
+    description:
+      "Modelo que la persona nombró en esta conversación (familia o nombre visible). Tiene prioridad sobre el modelo del agente y el pequeño. Nunca lo elijas sin que lo pida la persona. No se admite con heredar=conversacion (fork).",
+  }),
   description: Schema.String.annotate({ description: "A short (3-5 words) description of the task" }),
   prompt: Schema.String.annotate({ description: "The task for the agent to perform" }),
   subagent_type: Schema.String.annotate({ description: "The type of specialized agent to use for this task" }),
@@ -250,12 +255,31 @@ export const TaskTool = Tool.define(
     ) {
       const cfg = yield* config.get()
       const parent = yield* sessions.get(ctx.sessionID)
+      if (params.modelo !== undefined && AyudanteHeredado.activo() && params.heredar === "conversacion")
+        throw new Error("Un fork hereda el modelo del padre y no acepta modelo")
+      const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.orDie,
+      )
+      if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       let current = parent
       let depth = 0
       while (current.parentID) {
         depth++
         current = yield* sessions.get(current.parentID)
       }
+      // Las órdenes de un ayudante las redactó el modelo: la autorización siempre viene de la conversación raíz.
+      const mensajes =
+        params.modelo !== undefined ? yield* sessions.messages({ sessionID: current.id }).pipe(Effect.orDie) : []
+      const elegido =
+        params.modelo !== undefined
+          ? resolverModeloPedido(
+              params.modelo,
+              mensajes,
+              Object.values(yield* providers.list()).flatMap((p) => Object.values(p.models)),
+              msg.info.providerID,
+            )
+          : undefined
       if (depth >= (cfg.subagent_depth ?? 1)) {
         return yield* Effect.fail(
           new Error(
@@ -314,6 +338,8 @@ export const TaskTool = Tool.define(
             Effect.catchCause(() => Effect.succeed(undefined)),
           )
         : undefined
+      if (params.modelo !== undefined && AyudanteHeredado.esFork(session?.metadata))
+        throw new Error("Un fork hereda el modelo del padre y no acepta modelo")
       // Lazunox (7.10): una hija solo se reanuda con el MISMO agente con que nació (un `explore` de solo lectura no se retoma como
       // `general`): sus permisos y su contexto fueron los de ese agente. Si la sesión no registra agente (antiguas), se deja pasar.
       if (session?.agent && session.agent !== next.name && resumirSeguro()) {
@@ -363,19 +389,15 @@ export const TaskTool = Tool.define(
           permission: permisoHijo,
         }))
 
-      const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
-        Effect.provideService(Database.Service, database),
-        Effect.orDie,
-      )
-      if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       const variant = msg.info.variant
 
       // Un fork usa el modelo del padre (misma caché) y su variante; no el pequeño ni el propio del agente.
-      const small = next.modelSmall && !heredando
-        ? yield* providers.getSmallModel(msg.info.providerID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-        : undefined
+      const small =
+        next.modelSmall && !heredando && !elegido
+          ? yield* providers.getSmallModel(msg.info.providerID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          : undefined
       const { pequeno, ...model } = modeloDelAyudante(
-        heredando ? {} : next,
+        elegido ? { model: { providerID: elegido.providerID, modelID: elegido.id } } : heredando ? {} : next,
         { modelID: msg.info.modelID, providerID: msg.info.providerID },
         small,
       )
@@ -422,7 +444,13 @@ export const TaskTool = Tool.define(
             modelID: model.modelID,
             providerID: model.providerID,
           },
-          variant: variantePedida ?? ((next.model && !heredando) || pequeno ? undefined : variant),
+          variant:
+            variantePedida ??
+            (elegido
+              ? varianteAnterior(elegido, mensajes)
+              : (next.model && !heredando) || pequeno
+                ? undefined
+                : variant),
           agent: next.name,
           parts,
         })

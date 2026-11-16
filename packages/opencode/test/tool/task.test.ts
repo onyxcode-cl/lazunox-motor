@@ -26,6 +26,9 @@ import { disposeAllInstances } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import { TestInstance } from "../fixture/fixture"
+import path from "path"
+import { FSUtil } from "@opencode-ai/core/fs-util"
 
 afterEach(async () => {
   await disposeAllInstances()
@@ -53,6 +56,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
       ToolRegistry.node,
       Database.node,
       RuntimeFlags.node,
+      FSUtil.node,
       Ripgrep.node,
     ]),
     [[RuntimeFlags.node, RuntimeFlags.layer(flags)]],
@@ -98,6 +102,118 @@ const seed = Effect.fn("TaskToolTest.seed")(function* (title = "Pinned") {
   yield* session.updateMessage(assistant)
   return { chat, assistant }
 })
+
+it.instance("task modelo overrides the agent model and the small model", () =>
+  Effect.gen(function* () {
+    const test = yield* TestInstance
+    const fs = yield* FSUtil.Service
+    yield* fs.writeWithDirs(
+      path.join(test.directory, "opencode.json"),
+      JSON.stringify({
+        provider: {
+          test: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Test",
+            options: { apiKey: "test" },
+            models: { "fable-5.2": { name: "Fable 5.2", limit: { context: 100000, output: 10000 } } },
+          },
+        },
+        agent: { general: { model: "test/pinned" }, explore: { model: "small" } },
+      }),
+    )
+    const sessions = yield* Session.Service
+    const { chat, assistant } = yield* seed()
+    yield* sessions.updatePart({
+      id: PartID.ascending(),
+      sessionID: chat.id,
+      messageID: assistant.parentID,
+      type: "text",
+      text: "Que un ayudante con FÁBLE revise esto",
+    })
+    const tool = yield* TaskTool
+    const def = yield* tool.init()
+    const vistos: SessionPrompt.PromptInput[] = []
+    const context = {
+      sessionID: chat.id,
+      messageID: assistant.id,
+      agent: "build",
+      abort: new AbortController().signal,
+      messages: [],
+      ask: () => Effect.void,
+      metadata: () => Effect.void,
+      extra: { promptOps: stubOps({ onPrompt: (input) => vistos.push(input) }) },
+    }
+    const result = yield* def.execute(
+      { description: "Revisar código", prompt: "revisa", subagent_type: "general", modelo: "Fable" },
+      context,
+    )
+    yield* def.execute(
+      { description: "Explorar código", prompt: "revisa", subagent_type: "explore", modelo: "Fable" },
+      context,
+    )
+    expect(vistos[0]?.model).toEqual({ providerID: ref.providerID, modelID: ModelV2.ID.make("fable-5.2") })
+    expect(vistos[0]?.variant).toBeUndefined()
+    expect(result.metadata.model).toEqual({ providerID: ref.providerID, modelID: ModelV2.ID.make("fable-5.2") })
+    expect(vistos[1]?.model).toEqual({ providerID: ref.providerID, modelID: ModelV2.ID.make("fable-5.2") })
+    const fork = yield* sessions.create({ parentID: chat.id, title: "Fork", metadata: { lazunox_fork_de: chat.id } })
+    const exit = yield* def.execute(
+      { description: "Reanudar", prompt: "revisa", subagent_type: "general", task_id: fork.id, modelo: "Fable" },
+      context,
+    ).pipe(Effect.exit)
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toContain("Un fork hereda el modelo del padre y no acepta modelo")
+    expect(vistos).toHaveLength(2)
+  }),
+)
+
+it.instance("task modelo rejects a name supplied only in the tool prompt", () =>
+  Effect.gen(function* () {
+    const { chat, assistant } = yield* seed()
+    const sessions = yield* Session.Service
+    const tool = yield* TaskTool
+    const def = yield* tool.init()
+    const exit = yield* def
+      .execute(
+        { description: "Revisar", prompt: "usa Fable", subagent_type: "general", modelo: "Fable" },
+        {
+          sessionID: chat.id,
+          messageID: assistant.id,
+          agent: "build",
+          abort: new AbortController().signal,
+          messages: [],
+          ask: () => Effect.void,
+          metadata: () => Effect.void,
+          extra: { promptOps: stubOps() },
+        },
+      )
+      .pipe(Effect.exit)
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toContain("La persona no pidió ese modelo")
+    expect(yield* sessions.children(chat.id)).toHaveLength(0)
+  }),
+)
+
+it.instance("task modelo checks the root conversation instead of a subagent's own prompt", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const { chat, assistant } = yield* seed()
+    const child = yield* sessions.create({ parentID: chat.id, title: "Ayudante" })
+    const user = yield* sessions.updateMessage({
+      id: MessageID.ascending(), sessionID: child.id, role: "user", agent: "general", model: ref, time: { created: Date.now() },
+    })
+    yield* sessions.updatePart({ id: PartID.ascending(), sessionID: child.id, messageID: user.id, type: "text", text: "Usa Fable" })
+    const actual = yield* sessions.updateMessage({ ...assistant, id: MessageID.ascending(), sessionID: child.id, parentID: user.id })
+    const tool = yield* TaskTool
+    const def = yield* tool.init()
+    const exit = yield* def.execute({ description: "Revisar", prompt: "revisa", subagent_type: "general", modelo: "Fable" }, {
+      sessionID: child.id, messageID: actual.id, agent: "general", abort: new AbortController().signal,
+      messages: [], ask: () => Effect.void, metadata: () => Effect.void, extra: { promptOps: stubOps() },
+    }).pipe(Effect.exit)
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toContain("La persona no pidió ese modelo")
+    expect(yield* sessions.children(child.id)).toHaveLength(0)
+  }),
+)
 
 function stubOps(opts?: {
   onPrompt?: (input: SessionPrompt.PromptInput) => void

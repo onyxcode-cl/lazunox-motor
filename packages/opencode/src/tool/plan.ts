@@ -17,17 +17,19 @@ import ENTER_DESCRIPTION from "./plan-enter.txt"
 
 export const Parameters = Schema.Struct({})
 
-const cambiarDeAgente = Effect.fn("Plan.cambiarDeAgente")(function* (
+export const cambiarDeAgente = Effect.fn("Plan.cambiarDeAgente")(function* (
   session: Session.Interface,
   provider: Provider.Interface,
   sessionID: SessionID,
-  agent: "build" | "plan",
+  agent: string,
   text: string,
+  elegido?: SessionV1.User["model"],
 ) {
   const messages = yield* session.messages({ sessionID }).pipe(Effect.orDie)
   const lastUser = messages.findLast((item) => item.info.role === "user" && item.info.model)
   const model =
-    lastUser?.info.role === "user" && lastUser.info.model ? lastUser.info.model : yield* provider.defaultModel()
+    elegido ??
+    (lastUser?.info.role === "user" && lastUser.info.model ? lastUser.info.model : yield* provider.defaultModel())
 
   const msg: SessionV1.User = {
     id: MessageID.ascending(),
