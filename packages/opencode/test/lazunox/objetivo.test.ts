@@ -1,5 +1,6 @@
 // Lazunox 3A (P10): modo objetivo. Núcleo puro + bucle real de la sesión con el servidor LLM falso.
 // Juez = petición cuyo cuerpo trae la marca JUEZ_DEL_OBJETIVO; trabajador = cualquier otra (el título lo contesta el servidor solo).
+import { LLMEvent } from "@opencode-ai/llm"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
@@ -11,7 +12,7 @@ import { describe, expect, test } from "bun:test"
 import { Objetivo } from "../../src/session/objetivo"
 import * as Presupuesto from "../../src/session/presupuesto"
 import fs from "fs"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import path from "path"
 import { fileURLToPath, pathToFileURL } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -491,6 +492,8 @@ unix("objetivo: un permiso rechazado por la persona PAUSA el objetivo (nunca apr
       "nunca se pidió el permiso",
       "10 seconds",
     )
+    expect(pendiente.permission).toBe("bash")
+    expect(yield* permission.list()).toHaveLength(1)
     yield* permission.reply({ requestID: pendiente.id, reply: "reject" })
     yield* Fiber.join(fiber)
     expect(Objetivo.obtener(chat.id)!.estado).toBe("pausado")
@@ -498,6 +501,96 @@ unix("objetivo: un permiso rechazado por la persona PAUSA el objetivo (nunca apr
     expect((yield* peticiones(llm)).juez).toHaveLength(0)
   }),
 )
+
+// Same prompt/processor/tool/permission path with an in-process scripted provider, so rejection is testable without sockets.
+const rechazoLLM = Layer.mock(LLM.Service, {
+  stream: (input) => {
+    const bash = input.tools.bash
+    if (!bash?.execute)
+      return Stream.make(
+        LLMEvent.textStart({ id: "title" }),
+        LLMEvent.textDelta({ id: "title", text: "Objetivo" }),
+        LLMEvent.textEnd({ id: "title" }),
+        LLMEvent.finish({ reason: "stop" }),
+      )
+    const args = { command: "touch pedido.txt" }
+    return Stream.concat(
+      Stream.make(
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.toolInputStart({ id: "call_r7_reject", name: "bash" }),
+        LLMEvent.toolCall({ id: "call_r7_reject", name: "bash", input: args }),
+      ),
+      Stream.fromEffect(
+        Effect.tryPromise({
+          try: () => Promise.resolve(bash.execute!(args, { toolCallId: "call_r7_reject", messages: [] })),
+          catch: (error) => error,
+        }).pipe(
+          Effect.match({
+            onFailure: (error) =>
+              LLMEvent.toolError({ id: "call_r7_reject", name: "bash", message: "rejected", error }),
+            onSuccess: () =>
+              LLMEvent.toolResult({ id: "call_r7_reject", name: "bash", result: { type: "text", value: "executed" } }),
+          }),
+        ),
+      ),
+    ).pipe(
+      Stream.concat(
+        Stream.make(LLMEvent.stepFinish({ index: 0, reason: "tool-calls" }), LLMEvent.finish({ reason: "tool-calls" })),
+      ),
+    )
+  },
+})
+const sinHttp = testEffect(
+  LayerNode.compile(promptRoot, [
+    [SessionSummary.node, summary],
+    [LSP.node, lsp],
+    [MCP.node, makeMcp()],
+    [RuntimeFlags.node, runtimeFlags],
+    [LLM.node, rechazoLLM],
+  ]),
+)
+for (const feedback of [undefined, "No ejecutes este comando; revisa primero el archivo."]) {
+  sinHttp.instance(`objetivo R7 sin HTTP: rechazo ${feedback ? "con" : "sin"} feedback pausa sin ejecutar`, () =>
+    Effect.gen(function* () {
+      Objetivo.reiniciarParaPruebas()
+      const tmp = yield* TestInstance
+      yield* writeConfig(tmp.directory, { ...cfg, experimental: { continue_loop_on_deny: true } })
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "R7",
+        permission: [
+          { permission: "*", pattern: "*", action: "allow" },
+          { permission: "bash", pattern: "*", action: "ask" },
+        ],
+      })
+      Objetivo.crear(chat.id, { condicion: "crear pedido.txt" }, MessageID.ascending())
+      const permission = yield* Permission.Service
+      const fiber = yield* correr(chat.id).pipe(Effect.forkChild)
+      const pending = yield* pollWithTimeout(
+        permission.list().pipe(Effect.map((list) => list.find((request) => request.sessionID === chat.id))),
+        "no se pidió permiso bash",
+      )
+      expect(pending.permission).toBe("bash")
+      expect(yield* permission.list()).toHaveLength(1)
+      yield* permission.reply({ requestID: pending.id, reply: "reject", message: feedback })
+      yield* Fiber.join(fiber).pipe(Effect.timeout("5 seconds"))
+      expect(Objetivo.obtener(chat.id)!.estado).toBe("pausado")
+      expect(fs.existsSync(path.join(tmp.directory, "pedido.txt"))).toBe(false)
+      const messages = yield* MessageV2.filterCompactedEffect(chat.id)
+      expect(messages.filter((message) => message.info.role === "assistant")).toHaveLength(1)
+      const parts = messages.flatMap((message) => message.parts)
+      expect(parts.some((part) => part.type === "text" && part.metadata?.lazunox_objetivo === "pausado")).toBe(true)
+      expect(
+        parts.some(
+          (part) =>
+            part.type === "tool" &&
+            part.state.status === "error" &&
+            part.state.metadata?.lazunoxPermisoRechazado === true,
+        ),
+      ).toBe(true)
+    }),
+  )
+}
 
 it.instance("objetivo: sin crearlo no cambia nada (una sola petición y estado vacío)", () =>
   Effect.gen(function* () {

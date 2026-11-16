@@ -4,8 +4,11 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Permission } from "../../src/permission"
+import type { Tool } from "../../src/tool/tool"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { Cause, Deferred, Effect, Exit, Layer } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import fs from "fs"
 import path from "path"
 import { Agent } from "../../src/agent/agent"
@@ -29,8 +32,8 @@ import {
   resumenLista,
 } from "../../src/tool/todo"
 import { Truncate } from "@/tool/truncate"
-import { disposeAllInstances, TestInstance, testInstanceStoreLayer } from "../fixture/fixture"
-import { awaitWithTimeout, testEffect } from "../lib/effect"
+import { disposeAllInstances, TestInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const t = (content: string, status = "pending", extra: Partial<Todo.Info> = {}): Todo.Info => ({
   content,
@@ -203,6 +206,7 @@ const it = testEffect(
     LayerNode.compile(
       LayerNode.group([
         Todo.node,
+        Permission.node,
         EventV2Bridge.node,
         Session.node,
         SessionProjector.node,
@@ -226,7 +230,10 @@ afterEach(async () => {
 
 const contexto = (
   sessionID: Session.Info["id"],
-  opts: { ask?: (permission: string) => Effect.Effect<void>; extra?: Record<string, unknown> } = {},
+  opts: {
+    ask?: (permission: string, req: Parameters<Tool.Context["ask"]>[0]) => Effect.Effect<void>
+    extra?: Record<string, unknown>
+  } = {},
 ) => ({
   sessionID,
   messageID: MessageID.make("msg_plan_ejecutable"),
@@ -236,7 +243,7 @@ const contexto = (
   messages: [],
   extra: opts.extra,
   metadata: () => Effect.void,
-  ask: (req: { permission: string }) => (opts.ask ? opts.ask(req.permission) : Effect.void),
+  ask: (req: Parameters<Tool.Context["ask"]>[0]) => (opts.ask ? opts.ask(req.permission, req) : Effect.void),
 })
 
 const herramienta = Effect.gen(function* () {
@@ -476,25 +483,71 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
     }),
   )
 
-  it.instance(
-    "S2: un verificar que sale del proyecto pregunta external_directory y, negado, no corre",
-    Effect.gen(function* () {
-      const sessionID = (yield* (yield* Session.Service).create({})).id
-      const tool = yield* herramienta
-      const fuera = path.join(path.dirname(path.resolve("/tmp")), "tmp", `lzx-2d-fuera-${Date.now()}.txt`)
-      const preguntas: string[] = []
-      const ctx = contexto(sessionID, {
-        ask: (permission) => {
-          preguntas.push(permission)
-          return permission === "external_directory" ? Effect.die(new Error("RejectedError")) : Effect.void
-        },
-      })
-      yield* fallo(tool.execute({ todos: [t("fuera", "completed", { verificar: `$ touch ${fuera}` })] }, ctx))
-      expect(preguntas[0]).toBe("todowrite")
-      expect(preguntas).toContain("external_directory")
-      expect(fs.existsSync(fuera)).toBe(false)
-    }),
-  )
+  for (const decision of ["deny", "reject", "once", "allow"] as const) {
+    it.instance(
+      `S2: verificar exterior con tarjeta bash única y decisión ${decision}`,
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const permission = yield* Permission.Service
+        const sessionID = (yield* sessions.create({})).id
+        const tool = yield* herramienta
+        const fuera = path.join(yield* tmpdirScoped(), "marca.txt")
+        const preguntas: Parameters<Tool.Context["ask"]>[0][] = []
+        const ctx = contexto(sessionID, {
+          ask: (_, req) => {
+            preguntas.push(req)
+            return permission
+              .ask({
+                ...req,
+                sessionID,
+                ruleset: [
+                  { permission: "*", pattern: "*", action: "allow" },
+                  {
+                    permission: "external_directory",
+                    pattern: "*",
+                    action: decision === "deny" || decision === "allow" ? decision : "ask",
+                  },
+                ],
+              })
+              .pipe(Effect.orDie)
+          },
+        })
+        const fiber = yield* tool
+          .execute({ todos: [t("fuera", "completed", { verificar: `$ touch ${fuera}` })] }, ctx)
+          .pipe(Effect.exit, Effect.forkChild)
+        if (decision === "reject" || decision === "once") {
+          const pending = yield* pollWithTimeout(
+            permission.list().pipe(Effect.map((requests) => (requests.length ? requests : undefined))),
+            "no llegó la tarjeta de verificar",
+          )
+          expect(pending).toHaveLength(1)
+          expect(pending[0]!.permission).toBe("bash")
+          expect(pending[0]!.metadata.externalDirectories).toContain(path.dirname(fuera))
+          expect(fs.existsSync(fuera)).toBe(false)
+          expect(yield* estados(sessionID)).toEqual(["in_progress"])
+          yield* permission.reply({ requestID: pending[0]!.id, reply: decision })
+        }
+        const exit = yield* Fiber.join(fiber)
+        expect(preguntas.map((req) => req.permission)).toEqual(["todowrite", "bash"])
+        expect(preguntas[1]!.metadata.externalDirectories).toContain(path.dirname(fuera))
+        expect(preguntas[1]!.metadata.patterns).toContain(path.dirname(fuera) + "/*")
+        expect(yield* permission.list()).toEqual([])
+        if (decision === "deny" || decision === "reject") {
+          expect(Exit.isFailure(exit)).toBe(true)
+          if (Exit.isFailure(exit))
+            expect(Cause.squash(exit.cause)).toBeInstanceOf(
+              decision === "deny" ? PermissionV1.DeniedError : PermissionV1.CorrectedError,
+            )
+          expect(fs.existsSync(fuera)).toBe(false)
+          expect(yield* estados(sessionID)).toEqual(["in_progress"])
+          return
+        }
+        expect(Exit.isSuccess(exit)).toBe(true)
+        expect(fs.existsSync(fuera)).toBe(true)
+        expect(yield* estados(sessionID)).toEqual(["completed"])
+      }),
+    )
+  }
 
   it.instance(
     "un verificar sin «$ » es texto: no ejecuta nada y la tarea queda completed",

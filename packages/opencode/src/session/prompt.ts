@@ -1156,7 +1156,7 @@ const layer = Layer.effect(
         m.parts.some((p) => {
           if (p.type !== "tool" || p.state.status !== "error") return false
           const error = p.state.error
-          return RECHAZOS.some((r) => error.startsWith(r))
+          return p.state.metadata?.lazunoxPermisoRechazado === true || RECHAZOS.some((r) => error.startsWith(r))
         }),
       )
 

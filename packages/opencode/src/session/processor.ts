@@ -32,6 +32,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 
 import { Bucles } from "./bucles"
+import { Objetivo } from "./objetivo"
 
 const DOOM_LOOP_THRESHOLD = 3
 export type Result = "compact" | "stop" | "continue"
@@ -232,7 +233,10 @@ const layer = Layer.effect(
               input: match.part.state.input,
               error: textoParaElModelo(match.part.tool, errorMessage(error)),
               // Keep metadata streamed while running so failures retain progress detail (e.g. execute's child calls).
-              metadata: match.part.state.metadata,
+              metadata: {
+                ...match.part.state.metadata,
+                ...(error instanceof PermissionV1.CorrectedError ? { lazunoxPermisoRechazado: true } : {}),
+              },
               time: { start: match.part.state.time.start, end: Date.now() },
             },
           }),
@@ -241,6 +245,8 @@ const layer = Layer.effect(
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
         }
+        // Permission feedback may continue ordinary chats, but an active goal must return to its pause boundary.
+        if (error instanceof PermissionV1.CorrectedError && Objetivo.activo(ctx.sessionID)) ctx.blocked = true
         yield* settleToolCall(toolCallID)
         return true
       })
