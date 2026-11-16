@@ -98,6 +98,38 @@ export function cmdCommands(command: string) {
   return result
 }
 
+// Heredoc payloads belong to stdin, not to the shell grammar. Keep the full
+// command for review, but never mine paths or redirections from its payload.
+// A heredoc fed to another shell IS shell code: keep it visible so its paths and deletions still count.
+const SHELLS = /^(?:.*[\\/])?(?:bash|sh|zsh|dash|ksh|mksh|fish|pwsh|powershell|cmd|busybox|env)(?:\.exe)?$/i
+function feedsShell(item: Node) {
+  const owner = item.parent?.type === "redirected_statement" ? item.parent : item.parent?.parent
+  const command = owner?.descendantsOfType("command").find((c): c is Node => !!c)
+  const name = command?.namedChildren.find((c) => c?.type === "command_name")?.text ?? ""
+  return SHELLS.test(name.replace(/^["']|["']$/g, ""))
+}
+function shellText(node: Node) {
+  const ranges = node
+    .descendantsOfType("heredoc_redirect")
+    .filter((item): item is Node => !!item && !feedsShell(item))
+    .flatMap((item) =>
+      item.namedChildren.flatMap((child) => {
+        if (!child) return []
+        if (child.type === "heredoc_start") return [{ start: item.startIndex, end: child.endIndex }]
+        if (child.type === "heredoc_body" || child.type === "heredoc_end")
+          return [{ start: child.startIndex, end: child.endIndex }]
+        return []
+      }),
+    )
+  return ranges
+    .sort((a, b) => b.start - a.start)
+    .reduce((text, item) => {
+      const start = item.start - node.startIndex
+      const end = item.end - node.startIndex
+      return text.slice(0, start) + text.slice(start, end).replace(/[^\r\n]/g, " ") + text.slice(end)
+    }, node.text)
+}
+
 export function parts(root: Node, shell: string) {
   if (shell === "cmd")
     return cmdCommands(root.text).map((command) => {
@@ -107,6 +139,7 @@ export function parts(root: Node, shell: string) {
       )
       return {
         start: 0,
+        syntax: command,
         command,
         tokens: words(plain),
         certain:
@@ -119,6 +152,7 @@ export function parts(root: Node, shell: string) {
     .descendantsOfType("command")
     .filter((node): node is Node => !!node)
     .map((node) => {
+      const syntax = shellText(node.parent?.type === "redirected_statement" ? node.parent : node)
       const redirections = redirects(node.text, shell)
       const children = node.namedChildren
         .flatMap((child) => (child?.type === "command_elements" ? child.namedChildren : [child]))
@@ -137,12 +171,14 @@ export function parts(root: Node, shell: string) {
         )
       return {
         start: node.startIndex,
+        syntax,
         command: (node.parent?.type === "redirected_statement" ? node.parent.text : node.text).trim(),
         tokens: children
           .filter((child) => !redirections.some((redirect) => child.startIndex - node.startIndex === redirect.start))
           .map((child) => child.text),
         certain:
           !root.hasError &&
+          !node.parent?.descendantsOfType("heredoc_redirect").length &&
           !/[\$`]/.test(
             redirections.reduceRight(
               (text, redirect) => (redirect.harmless ? text.slice(0, redirect.start) + text.slice(redirect.end) : text),
@@ -177,6 +213,7 @@ function covered(node: Node): boolean {
 export function analyze(root: Node, shell: string, cwd: string, project: string) {
   const windows = shell === "cmd" || shell === "powershell" || shell === "pwsh"
   const flavor = windows && (/^[a-z]:/i.test(cwd) || cwd.startsWith("\\\\")) ? path.win32 : path
+  const syntax = shellText(root)
   const commands = parts(root, shell)
   const expressions = windows ? root.descendantsOfType("parenthesized_expression") : []
   // Commands do not cover executable expressions, assignments, or redirects without a command.
@@ -191,7 +228,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
         .descendantsOfType("pipeline_chain")
         .some((node) => node?.namedChildren.some((child) => child?.type !== "command")) ||
       root.descendantsOfType("redirected_statement").some((node) => !node?.descendantsOfType("command").length))
-  const writes = redirects(root.text, shell).some((redirect) => !redirect.harmless)
+  const writes = redirects(syntax, shell).some((redirect) => !redirect.harmless)
   const directoryChange = (part: (typeof commands)[number]) =>
     /^(?:cd|chdir|pushd|set-location|push-location)$/i.test(unquote(part.tokens[0] ?? ""))
   const directories = new Set<string>()
@@ -333,7 +370,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
     ...commands,
     // The lexical fallback cannot preserve grouped PowerShell arguments.
     ...(!commands.length || (uncovered && !assignments.length && !expressions.length)
-      ? [{ command: root.text, tokens: words(root.text), start: 0 }]
+      ? [{ command: root.text, syntax, tokens: words(syntax), start: 0 }]
       : []),
   ]) {
     const tokens = part.tokens.map(unquote)
@@ -399,11 +436,12 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
       return []
     })
     args.push(
-      ...redirects(part.command, shell)
+      ...redirects(part.syntax, shell)
         .filter((redirect) => !redirect.harmless)
         .map((redirect) => redirect.destination),
     )
-    for (const match of part.command.matchAll(/<\s*("[^"]*"|'[^']*'|[^\s;&|]+)/g)) if (match[1]) args.push(match[1])
+    for (const match of part.syntax.matchAll(/(?<!<)<(?![<(])\s*("[^"]*"|'[^']*'|[^\s;&|]+)/g))
+      if (match[1]) args.push(match[1])
     for (const arg of args)
       for (const base of [...cwds]) {
         const resolved = resolve(arg, base, part.start)
@@ -423,7 +461,7 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
     }
   }
   if (uncovered || !commands.length) {
-    for (const match of root.text.matchAll(
+    for (const match of syntax.matchAll(
       /(?:\d*>>?\|?|<)\s*("[^"]*"|'[^']*'|[^\s;&|]+)|["']((?:[a-z]:|\/|\\\\)[^"']+)["']/gi,
     )) {
       for (const base of cwds) {

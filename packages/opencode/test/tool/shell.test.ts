@@ -1391,3 +1391,50 @@ for (const [shell, command] of [
     }),
   )
 }
+
+// V31 R2: inspect shell permission metadata without executing either payload.
+const patch = `apply_patch <<'PATCH'
+*** Begin Patch
+*** Add File: index.html
++<!DOCTYPE html>
++<html lang="es"><head><title>Librería El Faro de Papel</title></head>
++<body><main>Libros</main></body></html>
+*** End Patch
+PATCH`
+const python = `python3 - <<'PY'
+from html.parser import HTMLParser
+from pathlib import Path
+class Check(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+    def handle_endtag(self, tag):
+        if tag in self.stack:
+            i = len(self.stack) - 1 - self.stack[::-1].index(tag)
+            del self.stack[i:]
+        if tag == '/':
+            print('</' + tag + '>')
+parser = Check()
+parser.feed(Path('index.html').read_text())
+PY`
+
+for (const command of [patch, python]) {
+  it.live(`V31 heredoc permission: ${command.split("\n")[0]}`, () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped({ config: { shell: "/bin/bash" } })
+      yield* runIn(
+        directory,
+        Effect.gen(function* () {
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          yield* fail({ command }, capture(requests, new Error("stop before execution")))
+          expect(requests).toHaveLength(1)
+          expect(requests[0]?.permission).toBe("bash")
+          expect(requests[0]?.metadata.command).toBe(command)
+          expect(requests[0]?.metadata.externalDirectories).toEqual([])
+          expect(requests[0]?.metadata.directories).toEqual([])
+          expect(requests[0]?.always).toEqual([])
+        }),
+      )
+    }),
+  )
+}

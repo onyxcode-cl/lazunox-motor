@@ -61,6 +61,13 @@ export function deriveSubagentSessionPermission(input: {
           input.subagent.estricto,
         )
       : []),
+    // Lazunox (V31): explore declara `bash: ask` para no superar a ningún padre; en su sesión toma las reglas de
+    // shell del padre (agente + sesión), así pregunta solo cuando el padre preguntaría. Nunca más que el padre; el tope de plan va después.
+    ...(input.subagent.name === "explore" && input.subagent.native
+      ? [...(input.parentAgentPermission ?? []), ...(capas ? PermisoCapas.sinPadre(input.parentSessionPermission) : input.parentSessionPermission)]
+          .filter((rule) => rule.permission === "bash" || rule.permission === "*")
+          .map((rule) => ({ ...rule, permission: "bash" }))
+      : []),
     // Lazunox (2C): un ayudante lanzado desde el modo plan hereda su tope (sin edición fuera del plan y shell de solo lectura).
     ...(topeDeModoPlan(input.parentAgentPermission, input.parentSessionPermission) as PermissionV1.Ruleset),
     ...(canTodo ? [] : [{ permission: "todowrite" as const, pattern: "*" as const, action: "deny" as const }]),

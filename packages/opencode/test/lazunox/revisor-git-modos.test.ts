@@ -411,10 +411,14 @@ describe("explore para planes: lo declarado y lo efectivo nunca superan al padre
           parentAgentPermission: build.permission,
           subagent: explore,
         })
-        for (const permiso of ["bash", "webfetch", "websearch"]) {
+        for (const permiso of ["bash", "webfetch", "websearch"])
           expect(Permission.evaluate(permiso, "*", explore.permission).action).toBe("ask")
+        // V31: en su sesión, el shell de explore es el del padre (ni más ni menos); la web sigue preguntando.
+        expect(Permission.evaluate("bash", "ls", explore.permission, hija).action).toBe(
+          Permission.evaluate("bash", "ls", build.permission, sesion).action,
+        )
+        for (const permiso of ["webfetch", "websearch"])
           expect(Permission.evaluate(permiso, "*", explore.permission, hija).action).toBe("ask")
-        }
         for (const permiso of ["edit", "write", "task"])
           expect(Permission.evaluate(permiso, "*", explore.permission, hija).action).toBe("deny")
         expect(Permission.evaluate("read", "mcp:secreto", explore.permission, hija).action).toBe("ask")
