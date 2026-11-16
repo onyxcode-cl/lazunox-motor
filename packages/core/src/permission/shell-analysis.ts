@@ -108,6 +108,31 @@ function feedsShell(item: Node) {
   const name = command?.namedChildren.find((c) => c?.type === "command_name")?.text ?? ""
   return SHELLS.test(name.replace(/^["']|["']$/g, ""))
 }
+
+// Comparison operands are data, including regexes beginning with \\ or C:\\.
+// Stop at a command boundary: (Get-Content C:\\real) -match 'pattern' still reads a file.
+function comparisonText(node: Node) {
+  const ranges = node.descendantsOfType("string_literal").filter((item): item is Node => {
+    if (!item) return false
+    if (item.descendantsOfType(["command", "invokation_expression"]).length) return false
+    for (let parent = item.parent; parent; parent = parent.parent) {
+      if (["command", "argument_list"].includes(parent.type)) return false
+      if (
+        parent.type === "comparison_expression" &&
+        parent.namedChildren.some((child) => child?.type === "comparison_operator")
+      )
+        return true
+    }
+    return false
+  })
+  return ranges
+    .sort((a, b) => b.startIndex - a.startIndex)
+    .reduce((text, item) => {
+      const start = item.startIndex - node.startIndex
+      const end = item.endIndex - node.startIndex
+      return text.slice(0, start) + text.slice(start, end).replace(/[^\r\n]/g, " ") + text.slice(end)
+    }, node.text)
+}
 function shellText(node: Node) {
   const ranges = node
     .descendantsOfType("heredoc_redirect")
@@ -127,7 +152,7 @@ function shellText(node: Node) {
       const start = item.start - node.startIndex
       const end = item.end - node.startIndex
       return text.slice(0, start) + text.slice(start, end).replace(/[^\r\n]/g, " ") + text.slice(end)
-    }, node.text)
+    }, comparisonText(node))
 }
 
 export function parts(root: Node, shell: string) {
@@ -175,7 +200,7 @@ export function parts(root: Node, shell: string) {
         command: (node.parent?.type === "redirected_statement" ? node.parent.text : node.text).trim(),
         tokens: children
           .filter((child) => !redirections.some((redirect) => child.startIndex - node.startIndex === redirect.start))
-          .map((child) => child.text),
+          .map((child) => comparisonText(child)),
         certain:
           !root.hasError &&
           !node.parent?.descendantsOfType("heredoc_redirect").length &&
@@ -389,6 +414,14 @@ export function analyze(root: Node, shell: string, cwd: string, project: string)
     // Explicit paths in any command, git options, file cmdlets, and redirection destinations.
     const args = tokens.slice(1).flatMap((token, index) => {
       const raw = part.tokens[index + 1]!
+      // The simplified Where-Object syntax is parsed as command arguments.
+      if (
+        windows &&
+        /^-(?:[ci]?(?:notmatch|match|notlike|like|replace|split|eq|ne|gt|ge|lt|le|contains|notcontains|in|notin)|is|isnot)$/i.test(
+          tokens[index] ?? "",
+        )
+      )
+        return []
       if (shell === "cmd" && /^\/(?:[abdsqfvyipw]|[adt]:[^\\/]+)$/i.test(token)) return []
       const attached =
         token.match(/^[^=]+=(.+)$/)?.[1] ?? token.match(/^-[a-z]+:(.+)$/i)?.[1] ?? token.match(/^-[a-z](\/.*)$/i)?.[1]
