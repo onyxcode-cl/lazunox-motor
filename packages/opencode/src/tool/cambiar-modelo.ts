@@ -36,7 +36,14 @@ export const CambiarModeloTool = Tool.define(
           const nuevo = { providerID: modelo.providerID, modelID: modelo.id }
           const variant = varianteAnterior(modelo, mensajes)
           const motivo = `La persona pidió seguir con ${modelo.name}`
-          yield* cambiarDeAgente(session, provider, ctx.sessionID, ctx.agent, motivo, { ...nuevo, variant })
+          yield* cambiarDeAgente(
+            session,
+            provider,
+            ctx.sessionID,
+            ctx.agent,
+            `${motivo}. Sigue con el pedido original de la persona. Si pidió otro modelo para una parte siguiente, cámbiate con cambiar_modelo cuando llegues a esa parte; espera su respuesta solo si pidió revisar antes.`,
+            { ...nuevo, variant },
+          )
           yield* session.setAgentModel({
             sessionID: ctx.sessionID,
             agent: ctx.agent,

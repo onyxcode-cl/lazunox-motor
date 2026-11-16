@@ -486,6 +486,9 @@ it.instance("cambiar_modelo continúa el turno, conserva el agente y publica el 
     expect(result.info.modelID).toBe(ModelV2.ID.make("fable-5.2"))
     expect(result.info.agent).toBe("build")
     expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["test-model", "fable-5.2"])
+    expect(JSON.stringify((yield* llm.hits)[1].body)).toContain(
+      "Sigue con el pedido original de la persona. Si pidió otro modelo para una parte siguiente, cámbiate con cambiar_modelo cuando llegues a esa parte; espera su respuesta solo si pidió revisar antes.",
+    )
     expect(cambios).toEqual([
       {
         sessionID: chat.id,

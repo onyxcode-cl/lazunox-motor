@@ -77,7 +77,7 @@ it.instance(
       yield* Effect.addFinalizer(() => unsubscribe)
       const tool = yield* CambiarModeloTool
       const def = yield* tool.init()
-      yield* def.execute(
+      const resultado = yield* def.execute(
         { modelo: "Fable" },
         {
           sessionID: chat.id,
@@ -95,7 +95,17 @@ it.instance(
       if (ultimo?.info.role !== "user") throw new Error("Expected user")
       expect(ultimo.info.agent).toBe("plan")
       expect(ultimo.info.model).toEqual({ ...nuevo, variant: "high" })
-      expect(ultimo.parts).toEqual([expect.objectContaining({ type: "text", synthetic: true })])
+      expect(ultimo.parts).toEqual([
+        expect.objectContaining({
+          type: "text",
+          synthetic: true,
+          text: "La persona pidió seguir con Fable 5.2. Sigue con el pedido original de la persona. Si pidió otro modelo para una parte siguiente, cámbiate con cambiar_modelo cuando llegues a esa parte; espera su respuesta solo si pidió revisar antes.",
+        }),
+      ])
+      expect(resultado.title).toBe("Cambié a Fable 5.2")
+      expect(resultado.output).toBe(
+        "La persona pidió seguir con Fable 5.2. Continúa con ese modelo en el siguiente paso.",
+      )
       expect((yield* sessions.get(chat.id)).model).toEqual({
         id: nuevo.modelID,
         providerID: nuevo.providerID,
@@ -146,4 +156,81 @@ it.instance("un ayudante no puede cambiar el modelo incluso invocando la herrami
     if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toContain("conversación principal")
     expect(yield* sessions.messages({ sessionID: child.id })).toHaveLength(0)
   }),
+)
+
+it.instance(
+  "una familia real autoriza la aproximación y una familia sintética no autoriza un cambio",
+  () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Aproximación" })
+      const actual = yield* sessions.updateMessage({
+        id: MessageID.ascending(),
+        sessionID: chat.id,
+        role: "user",
+        agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("deepseek-v4-pro") },
+        time: { created: 1 },
+      })
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: actual.id,
+        sessionID: chat.id,
+        type: "text",
+        text: "Implementa con DeepSeek",
+      })
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: actual.id,
+        sessionID: chat.id,
+        type: "text",
+        text: "cámbiate a kimi",
+        synthetic: true,
+      })
+      const tool = yield* CambiarModeloTool
+      const def = yield* tool.init()
+      const ctx = {
+        sessionID: chat.id,
+        messageID: actual.id,
+        agent: "build",
+        abort: new AbortController().signal,
+        messages: [],
+        ask: () => Effect.void,
+        metadata: () => Effect.void,
+      }
+      const rechazado = yield* def.execute({ modelo: "Kimi K3" }, ctx).pipe(Effect.exit)
+      expect(Exit.isFailure(rechazado)).toBe(true)
+      if (Exit.isFailure(rechazado))
+        expect(String(Cause.squash(rechazado.cause))).toContain("La persona no pidió ese modelo")
+      expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(1)
+      expect((yield* sessions.get(chat.id)).model).toBeUndefined()
+
+      const resultado = yield* def.execute({ modelo: "DeepSeek V4 Flash" }, ctx)
+      expect(resultado.title).toBe("Cambié a DeepSeek V4.1 Flash")
+      expect((yield* sessions.get(chat.id)).model).toEqual({
+        providerID: ProviderV2.ID.make("test"),
+        id: ModelV2.ID.make("deepseek-v4.1-flash"),
+        variant: "default",
+      })
+      const ultimo = (yield* sessions.messages({ sessionID: chat.id })).at(-1)
+      if (ultimo?.info.role !== "user") throw new Error("Expected user")
+      expect(ultimo.info.model.modelID).toBe(ModelV2.ID.make("deepseek-v4.1-flash"))
+    }),
+  {
+    config: {
+      enabled_providers: ["test"],
+      provider: {
+        test: {
+          npm: "@ai-sdk/openai-compatible",
+          name: "Test",
+          options: { apiKey: "test" },
+          models: {
+            "deepseek-v4-pro": { name: "DeepSeek V4 Pro", limit: { context: 100000, output: 10000 } },
+            "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash", limit: { context: 100000, output: 10000 } },
+            "kimi-k3": { name: "Kimi K3", limit: { context: 100000, output: 10000 } },
+          },
+        },
+      },
+    },
+  },
 )
