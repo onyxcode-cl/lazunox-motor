@@ -16,7 +16,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Provider } from "@/provider/provider"
 import { Session } from "@/session/session"
-import { Effect, Fiber, Layer, Stream } from "effect"
+import { Effect, Layer, Stream } from "effect"
 import path from "path"
 import type { Agent } from "../../src/agent/agent"
 import { LLM } from "../../src/session/llm"
@@ -404,18 +404,18 @@ describe("respaldo (procesador)", () => {
     )
   })
 
-  it.live("sin respaldo configurado nada cambia: la cuota se queda con su error de siempre (una sola llamada, sin aviso)", () => {
+  it.live("sin respaldo configurado la cuota termina enseguida con su mensaje y acción (una llamada, sin aviso)", () => {
     reiniciar()
     porModelo = { "test-model": falla(cuotaAgotada), "free-b": bien("no debe usarse") }
     return provideTmpdirInstance(
       (dir) =>
         Effect.gen(function* () {
           const { paso } = yield* preparar(dir, {})
-          // Sin respaldo la cuota espera (retry-after de horas); se corta el paso a los 300 ms y se comprueba que solo hubo una llamada.
-          const fibra = yield* Effect.forkChild(paso())
-          yield* Effect.sleep("300 millis")
+          const r = yield* paso().pipe(Effect.timeout("2 seconds"))
+          expect(r.resultado).toBe("stop")
+          expect(r.msg.error).toMatchObject({ name: "APIError", data: { message: SessionRetry.GO_UPSELL_MESSAGE, action: { reason: "free_tier_limit" }, isRetryable: false } })
+          expect(avisos(r.parts)).toHaveLength(0)
           expect(llamadas).toEqual(["test/test-model"])
-          yield* Fiber.interrupt(fibra)
         }),
       { config: cfgProveedores },
     )
@@ -428,10 +428,10 @@ describe("respaldo (procesador)", () => {
       (dir) =>
         Effect.gen(function* () {
           const { paso } = yield* preparar(dir, global({ modelos: ["test/pago", "otro/otro-free", "otro/otro-pago"] }))
-          const fibra = yield* Effect.forkChild(paso())
-          yield* Effect.sleep("300 millis")
+          const r = yield* paso().pipe(Effect.timeout("2 seconds"))
+          expect(r.resultado).toBe("stop")
+          expect(r.msg.error?.name).toBe("APIError")
           expect(llamadas).toEqual(["test/test-model"]) // ningún candidato válido: se comporta como sin respaldo
-          yield* Fiber.interrupt(fibra)
         }),
       { config: cfgProveedores },
     )
@@ -461,10 +461,10 @@ describe("respaldo (procesador)", () => {
       (dir) =>
         Effect.gen(function* () {
           const { paso } = yield* preparar(dir, {}, global({ modelos: ["test/free-b"], otro_proveedor: true }))
-          const fibra = yield* Effect.forkChild(paso())
-          yield* Effect.sleep("300 millis")
+          const r = yield* paso().pipe(Effect.timeout("2 seconds"))
+          expect(r.resultado).toBe("stop")
+          expect(r.msg.error).toMatchObject({ name: "APIError", data: { isRetryable: false } })
           expect(llamadas).toEqual(["test/test-model"])
-          yield* Fiber.interrupt(fibra)
         }),
       { config: cfgProveedores },
     )
@@ -480,7 +480,10 @@ describe("respaldo (procesador)", () => {
           const r = yield* paso()
           expect(r.resultado).toBe("stop")
           expect(llamadas).toEqual(["test/test-model", "test/free-b"])
-          expect(r.msg.error).toBeDefined()
+          expect(r.msg.error).toMatchObject({
+            name: "APIError",
+            data: { message: SessionRetry.GO_UPSELL_MESSAGE, action: { reason: "free_tier_limit" }, isRetryable: false },
+          })
           expect(avisos(r.parts)).toEqual([]) // no se afirma «se hizo con Y» si Y tampoco respondió
         }),
       { config: cfgProveedores },

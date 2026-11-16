@@ -1,7 +1,6 @@
 import type { NamedError } from "@opencode-ai/core/util/error"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Cause, Clock, Duration, Effect, Schedule } from "effect"
-import { MessageV2 } from "./message-v2"
 import { iife } from "@/util/iife"
 import { isRecord } from "@/util/record"
 
@@ -29,6 +28,7 @@ export const RETRY_JITTER_FACTOR = 0.25
 export const RETRY_MAX_DELAY_NO_HEADERS = 30_000 // 30 seconds
 export const RETRY_MAX_DELAY = 2_147_483_647 // max 32-bit signed integer for setTimeout
 export const RETRY_MAX_RETRIES = 5
+export const RETRY_MAX_WAIT = 60_000
 
 const RETRYABLE_MESSAGE_PATTERNS = [
   /429|500|502|503|504|524/i,
@@ -40,45 +40,43 @@ const RETRYABLE_MESSAGE_PATTERNS = [
   /\btry again (?:later|in\b)|\b(?:currently|temporarily) at capacity\b/i,
 ]
 
-/** Lazunox (7.2): tope del `retry-after` (15 min, como OpenCode 2.x). Apagar: LAZUNOX_RETRY_TOPE=0. */
-export const RETRY_AFTER_TOPE = 15 * 60_000
-const topeRetryActivo = (env: Record<string, string | undefined> = process.env) => env.LAZUNOX_RETRY_TOPE !== "0"
-
-function cap(ms: number) {
-  return Math.min(ms, topeRetryActivo() ? RETRY_AFTER_TOPE : RETRY_MAX_DELAY)
+export function delay(attempt: number, error?: SessionV1.APIError, random = Math.random()) {
+  const hint = error && retryAfter(error)
+  if (hint !== undefined) return Math.min(hint, RETRY_MAX_DELAY)
+  return Math.min(
+    exponential(attempt, random),
+    error?.data.responseHeaders ? RETRY_MAX_DELAY : RETRY_MAX_DELAY_NO_HEADERS,
+  )
 }
 
-export function delay(attempt: number, error?: SessionV1.APIError, random = Math.random()) {
-  if (error) {
-    const headers = error.data.responseHeaders
-    if (headers) {
-      const retryAfterMs = headers["retry-after-ms"]
-      if (retryAfterMs) {
-        const parsedMs = Number.parseFloat(retryAfterMs)
-        if (!Number.isNaN(parsedMs)) {
-          return cap(parsedMs)
-        }
-      }
+function retryAfter(error: SessionV1.APIError, now = Date.now()) {
+  const headers = error.data.responseHeaders
+  if (!headers) return
+  const ms = Number.parseFloat(headers["retry-after-ms"] ?? "")
+  if (Number.isFinite(ms) && ms >= 0) return ms
+  const seconds = Number.parseFloat(headers["retry-after"] ?? "")
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000)
+  const date = Date.parse(headers["retry-after"] ?? "") - now
+  if (Number.isFinite(date) && date > 0) return Math.ceil(date)
+}
 
-      const retryAfter = headers["retry-after"]
-      if (retryAfter) {
-        const parsedSeconds = Number.parseFloat(retryAfter)
-        if (!Number.isNaN(parsedSeconds)) {
-          // convert seconds to milliseconds
-          return cap(Math.ceil(parsedSeconds * 1000))
-        }
-        // Try parsing as HTTP date format
-        const parsed = Date.parse(retryAfter) - Date.now()
-        if (!Number.isNaN(parsed) && parsed > 0) {
-          return cap(Math.ceil(parsed))
-        }
-      }
-
-      return cap(exponential(attempt, random))
-    }
-  }
-
-  return cap(Math.min(exponential(attempt, random), RETRY_MAX_DELAY_NO_HEADERS))
+/** Quota exhaustion is terminal even when an SDK marks every HTTP 429 as retryable. */
+export function isQuota(error: Err) {
+  if (SessionV1.ContextOverflowError.isInstance(error)) return false
+  if (SessionV1.APIError.isInstance(error) && error.data.statusCode === 402) return true
+  const text = isRecord(error.data)
+    ? [error.name, error.data.message, error.data.responseBody].filter((value) => typeof value === "string").join("\n")
+    : error.name
+  if (
+    /insufficient[_\s-]quota|exceeded your current quota|billing|credit balance|out of credits|insufficient credits|GoUsageLimitError|FreeUsageLimitError|free usage exceeded|subscription quota exceeded/i.test(
+      text,
+    )
+  )
+    return true
+  return (
+    /resource[_\s-]exhausted/i.test(text) &&
+    /daily|monthly|per[ _-]?(?:day|month)|requestsperday|tokensperday|requestspermonth|tokenspermonth/i.test(text)
+  )
 }
 
 function exponential(attempt: number, random: number) {
@@ -91,10 +89,11 @@ export function retryable(error: Err, provider: string) {
   if (SessionV1.ContextOverflowError.isInstance(error)) return undefined
   if (SessionV1.APIError.isInstance(error)) {
     const status = error.data.statusCode
-    // 5xx errors are transient server failures and should always be retried,
-    // even when the provider SDK doesn't explicitly mark them as retryable.
+    // Some SDKs omit the retry flag for 429/5xx. Policy still checks quota and wait length.
     if (
       !error.data.isRetryable &&
+      !isQuota(error) &&
+      status !== 429 &&
       !(status !== undefined && status >= 500) &&
       !matchesRetryableMessage(error.data.message) &&
       !matchesRetryableMessage(error.data.responseBody)
@@ -152,6 +151,7 @@ export function retryable(error: Err, provider: string) {
   const message = isRecord(error.data) ? error.data.message : undefined
   if (typeof message !== "string") return undefined
   const lower = message.toLowerCase()
+  if (isQuota(error)) return { message }
   if (lower.includes("too_many_requests")) return { message: "Too Many Requests" }
   if (lower.includes("exhausted") || lower.includes("unavailable")) return { message: "Provider is overloaded" }
   if (matchesRetryableMessage(message)) return { message }
@@ -197,10 +197,26 @@ export function policy(opts: {
       const retry = retryable(error, opts.provider)
       if (!retry) return Cause.done(meta.attempt)
       if (opts.stop?.(error)) return Cause.done(meta.attempt)
-      if (meta.attempt > RETRY_MAX_RETRIES) return Cause.done(meta.attempt)
       return Effect.gen(function* () {
         const wait = delay(meta.attempt, SessionV1.APIError.isInstance(error) ? error : undefined)
         const now = yield* Clock.currentTimeMillis
+        const quota = isQuota(error)
+        if (quota || wait > RETRY_MAX_WAIT) {
+          const hint = SessionV1.APIError.isInstance(error) ? retryAfter(error, now) : undefined
+          const reset =
+            hint !== undefined && hint > 0 && now + hint <= 8_640_000_000_000_000
+              ? ` Retry after ${new Date(now + hint).toISOString()}.`
+              : ""
+          return yield* Effect.fail(
+            terminalError(error, {
+              message: quota
+                ? retry.message
+                : `${SessionV1.APIError.isInstance(error) ? error.data.message : retry.message}. Automatic retry stopped because the required wait exceeds 60 seconds.${reset}`,
+              action: retry.action,
+            }),
+          )
+        }
+        if (meta.attempt > RETRY_MAX_RETRIES) return yield* Cause.done(meta.attempt)
         yield* opts.set({
           attempt: meta.attempt,
           message: retry.message,
@@ -211,6 +227,14 @@ export function policy(opts: {
       })
     }),
   )
+}
+
+export function terminalError(error: Err, reason: Retryable) {
+  return new SessionV1.APIError({
+    ...(SessionV1.APIError.isInstance(error) ? error.data : {}),
+    ...reason,
+    isRetryable: false,
+  }).toObject()
 }
 
 export * as SessionRetry from "./retry"

@@ -805,7 +805,10 @@ const layer = Layer.effect(
           error: errorMessage(e),
           stack: e instanceof Error ? e.stack : undefined,
         })
-        const error = parse(e)
+        const parsed = parse(e)
+        // A fallback's stop predicate can bypass the retry policy's terminal error conversion.
+        const quota = SessionRetry.isQuota(parsed) ? SessionRetry.retryable(parsed, ctx.model.providerID) : undefined
+        const error = quota ? SessionRetry.terminalError(parsed, quota) : parsed
         if (SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error

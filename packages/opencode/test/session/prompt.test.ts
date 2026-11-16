@@ -53,7 +53,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
-import { reply, TestLLMServer } from "../lib/llm-server"
+import { httpError, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -299,6 +299,21 @@ function providerCfg(url: string) {
           ...cfg.provider.test.options,
           baseURL: url,
         },
+      },
+    },
+  }
+}
+
+function quotaProviderCfg(url: string) {
+  const config = providerCfg(url)
+  return {
+    ...config,
+    provider: {
+      ...config.provider,
+      otro: {
+        ...config.provider.test,
+        id: "otro",
+        models: { bueno: { ...cfg.provider.test.models["test-model"], id: "bueno" } },
       },
     },
   }
@@ -552,6 +567,243 @@ it.instance("loop calls LLM and returns assistant message", () =>
     const parts = result.parts.filter((p) => p.type === "text")
     expect(parts.some((p) => p.type === "text" && p.text === "world")).toBe(true)
     expect(yield* llm.hits).toHaveLength(1)
+  }),
+)
+;[
+  {
+    name: "insufficient_quota",
+    body: {
+      error: { message: "You exceeded your current quota, please check billing details.", type: "insufficient_quota" },
+    },
+  },
+  { name: "generic long retry", body: { error: { message: "Request rejected" } } },
+  {
+    name: "Gemini daily quota",
+    body: { error: { message: "RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier" } },
+  },
+  { name: "FreeUsageLimitError", body: { error: { message: "Free usage exceeded", type: "FreeUsageLimitError" } } },
+  {
+    name: "GoUsageLimitError",
+    body: {
+      error: { message: "Subscription quota exceeded", type: "GoUsageLimitError" },
+      metadata: { workspace: "wrk_test", limitName: "monthly" },
+    },
+  },
+].forEach((scenario) => {
+  it.instance(`quota recovery: ${scenario.name} ends immediately and another provider answers`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(quotaProviderCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const status = yield* SessionStatus.Service
+      const chat = yield* sessions.create({ title: "Pinned" })
+      yield* llm.push(httpError(429, scenario.body, { "retry-after": "3600" }))
+      const failed = yield* prompt
+        .prompt({
+          sessionID: chat.id,
+          model: ref,
+          parts: [{ type: "text", text: "hola" }],
+        })
+        .pipe(Effect.timeout("5 seconds"))
+      expect(failed.info.role).toBe("assistant")
+      if (failed.info.role !== "assistant") throw new Error("expected assistant")
+      expect(failed.info.error?.name).toBe("APIError")
+      if (failed.info.error?.name !== "APIError") throw new Error("expected APIError")
+      expect(failed.info.error.data.isRetryable).toBe(false)
+      if (scenario.name === "generic long retry") {
+        expect(failed.info.error.data.message).toContain("Request rejected")
+        expect(failed.info.error.data.message).toContain("exceeds 60 seconds")
+        expect(failed.info.error.data.message).toContain("Retry after")
+      }
+      if (scenario.name === "FreeUsageLimitError") expect(failed.info.error.data.action?.reason).toBe("free_tier_limit")
+      if (scenario.name === "GoUsageLimitError")
+        expect(failed.info.error.data.action?.reason).toBe("account_rate_limit")
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      expect(yield* llm.calls).toBe(1)
+      const stored = (yield* sessions.messages({ sessionID: chat.id })).find(
+        (message) => message.info.id === failed.info.id,
+      )
+      expect(stored?.info).toEqual(failed.info)
+      yield* llm.text("funciono")
+      const answered = yield* prompt
+        .prompt({
+          sessionID: chat.id,
+          model: { providerID: ProviderV2.ID.make("otro"), modelID: ModelV2.ID.make("bueno") },
+          parts: [{ type: "text", text: "sigue" }],
+        })
+        .pipe(Effect.timeout("5 seconds"))
+      expect(answered.info).toMatchObject({ role: "assistant", providerID: "otro", modelID: "bueno" })
+      expect(answered.parts.some((part) => part.type === "text" && part.text === "funciono")).toBe(true)
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      expect(yield* llm.calls).toBe(2)
+    }),
+  )
+})
+
+it.instance("quota recovery: a 2 second transient limit still retries", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.push(
+      httpError(429, { error: { message: "Too many requests" } }, { "retry-after": "2" }),
+      reply().text("reintentado").stop(),
+    )
+    const started = Date.now()
+    const fiber = yield* prompt
+      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "hola" }] })
+      .pipe(Effect.forkChild)
+    const retry = yield* pollWithTimeout(
+      status.get(chat.id).pipe(Effect.map((value) => (value.type === "retry" ? value : undefined))),
+      "never entered retry",
+      "5 seconds",
+    )
+    expect(retry.attempt).toBe(1)
+    const result = yield* Fiber.join(fiber).pipe(Effect.timeout("5 seconds"))
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900)
+    expect(result.parts.some((part) => part.type === "text" && part.text === "reintentado")).toBe(true)
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+it.instance("quota recovery: a new prompt interrupts retry and uses its own model", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(quotaProviderCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.push(httpError(429, { error: { message: "Too many requests" } }, { "retry-after": "60" }))
+    const first = yield* prompt
+      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "hola" }] })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      status.get(chat.id).pipe(Effect.map((value) => (value.type === "retry" ? true : undefined))),
+      "never entered retry",
+      "5 seconds",
+    )
+    yield* llm.text("nuevo modelo")
+    const result = yield* prompt
+      .prompt({
+        sessionID: chat.id,
+        model: { providerID: ProviderV2.ID.make("otro"), modelID: ModelV2.ID.make("bueno") },
+        parts: [{ type: "text", text: "sigue" }],
+      })
+      .pipe(Effect.timeout("5 seconds"))
+    yield* Fiber.join(first)
+    expect(result.info).toMatchObject({ role: "assistant", providerID: "otro", modelID: "bueno" })
+    expect(result.parts.some((part) => part.type === "text" && part.text === "nuevo modelo")).toBe(true)
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+it.instance("quota recovery: configured free fallback still precedes the terminal quota error", () =>
+  Effect.gen(function* () {
+    const previous = process.env.OPENCODE_CONFIG_CONTENT
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+          respaldo: { modelos: ["otro/bueno"], otro_proveedor: true },
+        })
+      }),
+      () =>
+        Effect.sync(() => {
+          if (previous === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+          else process.env.OPENCODE_CONFIG_CONTENT = previous
+        }),
+    )
+    const { llm } = yield* useServerConfig(quotaProviderCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.push(
+      httpError(
+        429,
+        { error: { message: "You exceeded your current quota", type: "insufficient_quota" } },
+        { "retry-after": "3600" },
+      ),
+      reply().text("respaldo responde").stop(),
+    )
+    const result = yield* prompt
+      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "hola" }] })
+      .pipe(Effect.timeout("5 seconds"))
+    expect(result.info).toMatchObject({ role: "assistant", providerID: "otro", modelID: "bueno" })
+    if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
+    expect(result.parts.some((part) => part.type === "text" && part.text === "respaldo responde")).toBe(true)
+    expect(result.parts.some((part) => part.type === "text" && part.metadata?.lazunox_respaldo)).toBe(true)
+    expect((yield* llm.inputs).map((input) => input.model)).toEqual(["test-model", "bueno"])
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+noLLMServer.instance("retry interruption releases the session runner without waiting for the provider", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* SessionRunState.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const interrupted = { info: yield* user(chat.id, "hola"), parts: [] }
+    const ready = yield* Deferred.make<void>()
+    const first = yield* run
+      .ensureRunning(
+        chat.id,
+        Effect.succeed(interrupted),
+        Effect.gen(function* () {
+          yield* status.set(chat.id, {
+            type: "retry",
+            attempt: 1,
+            message: "Too many requests",
+            next: Date.now() + 60_000,
+          })
+          yield* Deferred.succeed(ready, undefined)
+          return yield* Effect.never
+        }),
+      )
+      .pipe(Effect.forkChild)
+    yield* Deferred.await(ready)
+    yield* run.interruptRetry(chat.id).pipe(Effect.timeout("1 second"))
+    expect(yield* Fiber.join(first)).toEqual(interrupted)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+    const resumed = { info: yield* user(chat.id, "sigue"), parts: [] }
+    expect(yield* run.ensureRunning(chat.id, Effect.succeed(interrupted), Effect.succeed(resumed))).toEqual(resumed)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+noLLMServer.instance("retry interruption leaves an active provider turn running and missing sessions idle", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* SessionRunState.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* run.interruptRetry(chat.id)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+    const result = { info: yield* user(chat.id, "hola"), parts: [] }
+    const ready = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const first = yield* run
+      .ensureRunning(
+        chat.id,
+        Effect.die("busy work must not be interrupted"),
+        Effect.gen(function* () {
+          yield* status.set(chat.id, { type: "busy" })
+          yield* Deferred.succeed(ready, undefined)
+          yield* Deferred.await(release)
+          return result
+        }),
+      )
+      .pipe(Effect.forkChild)
+    yield* Deferred.await(ready)
+    yield* run.interruptRetry(chat.id)
+    expect(yield* status.get(chat.id)).toEqual({ type: "busy" })
+    yield* Deferred.succeed(release, undefined)
+    expect(yield* Fiber.join(first)).toEqual(result)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
   }),
 )
 

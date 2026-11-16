@@ -78,6 +78,7 @@ function leerDe(fuente: ConfigV1.Info["respaldo"] | undefined): Ajustes | undefi
 
 /** Por qué falló el modelo: «cuota» (límite gratuito/de uso agotado), «sobrecarga» (5xx, saturado, red) o `undefined` (no aplica). */
 export function motivoDe(error: SessionRetry.Err, provider: string): Motivo | undefined {
+  if (SessionRetry.isQuota(error)) return "cuota"
   const r = SessionRetry.retryable(error, provider)
   if (!r) return undefined
   if (r.action) return "cuota"

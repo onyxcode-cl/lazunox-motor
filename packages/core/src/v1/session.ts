@@ -3,6 +3,7 @@ export * as SessionV1 from "./session"
 import { Schema } from "effect"
 import { NonNegativeInt } from "../schema"
 import { NamedError } from "../util/error"
+import { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
 
 export {
   AgentPart,
@@ -54,6 +55,7 @@ export const StructuredOutputError = NamedError.create("StructuredOutputError", 
 })
 export const APIError = NamedError.create("APIError", {
   message: Schema.String,
+  action: Schema.optional(SessionStatusEvent.Action),
   statusCode: Schema.optional(NonNegativeInt),
   isRetryable: Schema.Boolean,
   responseHeaders: Schema.optional(Schema.Record(Schema.String, Schema.String)),

@@ -1133,6 +1133,8 @@ const layer = Layer.effect(
       }
 
       if (input.noReply === true) return message
+      if (input.parts.some((part) => !(part.type === "text" && part.synthetic === true)))
+        yield* state.interruptRetry(input.sessionID)
       return yield* loop({ sessionID: input.sessionID })
     })
 
