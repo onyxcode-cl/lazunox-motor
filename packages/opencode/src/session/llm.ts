@@ -19,6 +19,7 @@ import { Plugin } from "@/plugin"
 import { Permission } from "@/permission"
 import { ToolSearch } from "@/tool/tool-search"
 import { NombresReservados } from "@/provider/nombres-reservados"
+import { HistorialSeguro } from "./historial-seguro"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Wildcard } from "@/util/wildcard"
@@ -223,6 +224,16 @@ const live: Layer.Layer<
           })
         : undefined
 
+      // Lazunox: capa común de historial (session/historial-seguro.ts) ANTES de cualquier camino: el AI SDK rechaza por su
+      // cuenta llamadas sin resultado (MissingToolResultsError) antes de que llegue el middleware de abajo.
+      const corregidos = HistorialSeguro.normalizar(prepared.messages)
+      if (corregidos.cambios.length > 0)
+        yield* Effect.logWarning("historial corregido antes de enviar", {
+          "session.id": input.sessionID,
+          providerID: input.model.providerID,
+          cambios: JSON.stringify(corregidos.cambios.slice(0, 10)),
+        })
+
       // Runtime seam: native is an opt-in adapter over @opencode-ai/llm. It
       // either returns a ready LLMEvent stream or a concrete fallback reason.
       if (flags.experimentalNativeLlm) {
@@ -231,7 +242,7 @@ const live: Layer.Layer<
           provider: item,
           auth: info,
           llmClient,
-          messages: prepared.messages,
+          messages: corregidos.prompt,
           tools: prepared.tools,
           toolChoice: input.toolChoice,
           temperature: prepared.params.temperature,
@@ -331,7 +342,7 @@ const live: Layer.Layer<
           abortSignal: input.abort,
           headers: prepared.headers,
           maxRetries: input.retries ?? 0,
-          messages: prepared.messages,
+          messages: corregidos.prompt,
           model: wrapLanguageModel({
             model: language,
             middleware: [
@@ -349,7 +360,29 @@ const live: Layer.Layer<
                   return args.params
                 },
               },
-              // Lazunox: "tool_search" choca con la búsqueda nativa de OpenAI Responses (error 400 sin arguments).
+              // Lazunox: capa común que valida y corrige el historial para cualquier proveedor y, ante un 400 de formato,
+              // reintenta una vez con las llamadas viejas como texto (session/historial-seguro.ts).
+              HistorialSeguro.middleware({
+                sessionID: input.sessionID,
+                alCorregir: (cambios) =>
+                  bridge.fork(
+                    Effect.logWarning("historial corregido antes de enviar", {
+                      "session.id": input.sessionID,
+                      providerID: input.model.providerID,
+                      cambios: JSON.stringify(cambios.slice(0, 10)),
+                    }),
+                  ),
+                alRecuperar: (info) =>
+                  bridge.fork(
+                    Effect.logWarning("historial rechazado por el proveedor; reintento con herramientas como texto", {
+                      "session.id": input.sessionID,
+                      providerID: input.model.providerID,
+                      partes: info.partes,
+                      error: info.error,
+                    }),
+                  ),
+              }),
+              // Lazunox: nombres que un SDK reserva (p. ej. "tool_search" en OpenAI Responses) viajan con otro nombre.
               NombresReservados.middleware,
             ],
           }),

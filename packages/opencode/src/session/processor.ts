@@ -32,6 +32,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 
 import { Bucles } from "./bucles"
+import { HistorialSeguro } from "./historial-seguro"
 import { Objetivo } from "./objetivo"
 
 const DOOM_LOOP_THRESHOLD = 3
@@ -593,6 +594,20 @@ const layer = Layer.effect(
               usage: value.usage ?? new Usage({}),
               metadata: value.providerMetadata,
             })
+            // Lazunox: el proveedor rechazó el formato del historial y la capa común lo reenvió con las herramientas como texto.
+            const recuperado = HistorialSeguro.recuperacionDe(value.providerMetadata)
+            if (recuperado) {
+              const now = Date.now()
+              yield* session.updatePart({
+                id: PartID.ascending(),
+                messageID: ctx.assistantMessage.id,
+                sessionID: ctx.assistantMessage.sessionID,
+                type: "text",
+                text: HistorialSeguro.textoAviso(recuperado),
+                time: { start: now, end: now },
+                metadata: { lazunox_historial: { partes: recuperado.partes } },
+              })
+            }
             ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens

@@ -237,7 +237,7 @@ describe("tool_search con OpenAI Responses", () => {
       }),
     ).toEqual([
       "input[0]: tool_search_call sin herramienta tool_search nativa declarada",
-      "input[1].arguments no es texto JSON",
+      "input[1].arguments no es texto JSON de un objeto",
     ])
   })
 
