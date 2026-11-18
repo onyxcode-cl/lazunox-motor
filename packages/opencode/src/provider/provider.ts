@@ -26,6 +26,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { isRecord } from "@/util/record"
 import { optional } from "@opencode-ai/core/schema"
 import { ProviderTransform } from "./transform"
+import { NombresReservados } from "./nombres-reservados"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ModelStatus } from "./model-status"
@@ -115,6 +116,13 @@ function timeoutFetch(options: Record<string, any>) {
 
     const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
     if (combined) opts.signal = combined
+
+    // Lazunox: última revisión del historial que va a OpenAI Responses (ver nombres-reservados.ts).
+    if (opts.body !== undefined) {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "")
+      const revisado = NombresReservados.repararPeticion(url, opts.body)
+      if (revisado.problemas.length > 0) opts.body = revisado.body as BodyInit
+    }
 
     const res = await fetchFn(input, {
       ...opts,

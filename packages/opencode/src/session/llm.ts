@@ -18,6 +18,7 @@ import type { MessageV2 } from "./message-v2"
 import { Plugin } from "@/plugin"
 import { Permission } from "@/permission"
 import { ToolSearch } from "@/tool/tool-search"
+import { NombresReservados } from "@/provider/nombres-reservados"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Wildcard } from "@/util/wildcard"
@@ -348,6 +349,8 @@ const live: Layer.Layer<
                   return args.params
                 },
               },
+              // Lazunox: "tool_search" choca con la búsqueda nativa de OpenAI Responses (error 400 sin arguments).
+              NombresReservados.middleware,
             ],
           }),
           experimental_telemetry: {
