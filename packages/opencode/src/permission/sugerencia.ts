@@ -131,7 +131,7 @@ const consultaReal: Consulta = (input) =>
     if (!user) return undefined
     const ag = yield* agents.value.get("title")
     if (!ag) return undefined
-    const modelo = yield* provider.value.getSmallModel(user.model.providerID)
+    const modelo = yield* provider.value.getSmallModel(user.model.providerID, user.model.modelID)
     // Mismo proveedor que la sesión: `small_model` de la configuración puede apuntar a otro, y el objetivo de la persona no sale de ahí.
     if (!modelo || String(modelo.providerID) !== String(user.model.providerID)) return undefined
     // Pedido real de la persona (texto no sintético). Sin partes de herramienta: `extraerParaJuez` solo lee texto.

@@ -110,9 +110,13 @@ const delProyecto = (flags: NodeJS.ProcessEnv = process.env) =>
 
 const exenta = (n: string, flags: NodeJS.ProcessEnv = process.env) => EXENTAS.has(n) || n.startsWith("XDG_") || delProyecto(flags).has(n)
 
+const configGit = /^GIT_CONFIG_(?:COUNT|(?:KEY|VALUE)_\d+)$/i
+
 /** ¿Es una variable que ningún hijo debe ver, por su NOMBRE? Sin distinguir mayúsculas (en Windows los nombres no las distinguen). */
 export function nombreOculto(nombre: string, flags: NodeJS.ProcessEnv = process.env): boolean {
   const n = nombre.toUpperCase()
+  // Los pares numerados forman un bloque. Heredar solo COUNT y VALUE deja Git inutilizable y propaga valores sin nombre.
+  if (configGit.test(n)) return true
   if ((LAZUNOX_PARA_HIJOS as readonly string[]).includes(n)) return false
   if (PREFIJOS_OCULTOS.some((p) => n.startsWith(p))) return true
   if (exenta(n, flags)) return false
@@ -168,10 +172,33 @@ export function extraSinCopias(
   const env: Record<string, string> = {}
   if (!extra) return env
   const activo = entornoLimpioActivo(flags)
+  const pares: number[] = []
   for (const [k, v] of Object.entries(extra)) {
     if (v === undefined) continue
+    if (activo && configGit.test(k)) {
+      if (/^GIT_CONFIG_KEY_/i.test(k)) pares.push(Number(k.slice("GIT_CONFIG_KEY_".length)))
+      continue
+    }
     if (activo && oculta(k, v, flags) && v !== "" && valorEn(base, k) === v) continue
     env[k] = v
+  }
+  // Conserva los ajustes explícitos de Git en orden, incluso si el contador coincide por casualidad con el heredado.
+  // Reindexa después de descartar pares incompletos o copiados, sin iterar hasta un COUNT arbitrario.
+  if (pares.length) {
+    const count = Number(valorEn(extra, "GIT_CONFIG_COUNT"))
+    let n = 0
+    for (const i of pares.sort((a, b) => a - b)) {
+      if (!Number.isSafeInteger(count) || i >= count) continue
+      const key = valorEn(extra, `GIT_CONFIG_KEY_${i}`)
+      const value = valorEn(extra, `GIT_CONFIG_VALUE_${i}`)
+      if (!key || value === undefined) continue
+      if (valorEn(base, `GIT_CONFIG_VALUE_${i}`) === value && (valorEn(base, `GIT_CONFIG_KEY_${i}`) === key || valorSecreto(value)))
+        continue
+      env[`GIT_CONFIG_KEY_${n}`] = key
+      env[`GIT_CONFIG_VALUE_${n}`] = value
+      n++
+    }
+    if (n) env.GIT_CONFIG_COUNT = String(n)
   }
   return env
 }

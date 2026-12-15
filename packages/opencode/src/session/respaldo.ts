@@ -2,7 +2,7 @@
 //
 // Cuando el modelo del turno cae (sobrecarga/5xx que ya agotó los reintentos) o su cuota gratuita se agota («Free usage
 // exceeded»), el procesador reintenta UN solo paso con un modelo de respaldo. Reglas, todas comprobadas en CADA conmutación:
-//  (a) el respaldo es de coste cero (`cost.input === 0 && cost.output === 0`); nunca uno de pago;
+//  (a) todas las tarifas declaradas del respaldo son cero, incluida la caché y los tramos de contexto;
 //  (b) del mismo proveedor, o de otro solo si la persona lo consintió (`respaldo.otro_proveedor: true`): el texto de la
 //      conversación saldría hacia otro servicio;
 //  (c) la lista se lee SOLO de la configuración GLOBAL (`Config.getGlobal`) y de la config en línea que la app pone en el entorno
@@ -18,6 +18,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { Config } from "@/config/config"
 import type { Provider } from "@/provider/provider"
+import { isFree } from "@/provider/free"
 import { SessionRetry } from "./retry"
 
 export const MAX_MODELOS = 3
@@ -94,8 +95,7 @@ export type Veredicto = { ok: true } | { ok: false; razon: "pago" | "otro-provee
 export function admitido(input: { candidato: Provider.Model; actual: ModeloRef; ajustes: Ajustes }): Veredicto {
   const { candidato, actual, ajustes } = input
   if (candidato.providerID === actual.providerID && candidato.id === actual.id) return { ok: false, razon: "mismo-modelo" }
-  const c = candidato.cost
-  if (!c || c.input !== 0 || c.output !== 0) return { ok: false, razon: "pago" }
+  if (!isFree(candidato.cost)) return { ok: false, razon: "pago" }
   if (candidato.providerID !== actual.providerID && !ajustes.otroProveedor) return { ok: false, razon: "otro-proveedor" }
   return { ok: true }
 }

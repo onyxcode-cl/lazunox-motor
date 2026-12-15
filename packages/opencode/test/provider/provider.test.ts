@@ -723,6 +723,65 @@ it.instance("getSmallModel prefers Gemini for Google Vertex", () =>
 )
 
 it.instance(
+  "getSmallModel protege al modelo gratuito aunque haya candidatos más recientes con cargos o sin precio",
+  Effect.gen(function* () {
+    const id = ProviderV2.ID.make("test-provider")
+    const free = yield* Provider.use.getSmallModel(id, ModelV2.ID.make("principal"))
+    expect(free?.id).toBe(ModelV2.ID.make("gratis"))
+    const paid = yield* Provider.use.getSmallModel(id, ModelV2.ID.make("pago"))
+    expect(paid?.id).toBe(ModelV2.ID.make("pago"))
+  }),
+  {
+    config: {
+      provider: {
+        "test-provider": {
+          npm: "@ai-sdk/openai-compatible",
+          models: {
+            principal: { cost: { input: 0, output: 0 } },
+            gratis: { family: "gemini-flash", release_date: "2025-01-01", cost: { input: 0, output: 0 } },
+            desconocido: { family: "gemini-flash", release_date: "2026-01-01" },
+            pago: { family: "gemini-flash", release_date: "2026-06-01", cost: { input: 0, output: 0, cache_write: 1 } },
+          },
+          options: { apiKey: "test-key" },
+        },
+      },
+    },
+  },
+)
+
+for (const small_model of ["test-provider/pago", "test-provider/desconocido", "otro/gratis"]) {
+  it.instance(
+    `getSmallModel no selecciona ${small_model} como auxiliar automático de una sesión gratuita`,
+    Effect.gen(function* () {
+      const id = ProviderV2.ID.make("test-provider")
+      expect(yield* Provider.use.getSmallModel(id, ModelV2.ID.make("principal"))).toBeUndefined()
+      expect(yield* Provider.use.getSmallModel(id)).toBeDefined()
+    }),
+    {
+      config: {
+        small_model,
+        provider: {
+          "test-provider": {
+            npm: "@ai-sdk/openai-compatible",
+            models: {
+              principal: { cost: { input: 0, output: 0 } },
+              desconocido: {},
+              pago: { cost: { input: 1, output: 0 } },
+            },
+            options: { apiKey: "test-key" },
+          },
+          otro: {
+            npm: "@ai-sdk/openai-compatible",
+            models: { gratis: { cost: { input: 0, output: 0 } } },
+            options: { apiKey: "test-key" },
+          },
+        },
+      },
+    },
+  )
+}
+
+it.instance(
   "getSmallModel selects the latest model in the preferred family",
   Effect.gen(function* () {
     const model = yield* Provider.use.getSmallModel(ProviderV2.ID.make("test-provider"))

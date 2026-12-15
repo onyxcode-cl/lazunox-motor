@@ -129,28 +129,40 @@ export function ajustarConversacion(input: {
   messages: SessionV1.WithParts[]
   presupuesto: number
   armar: (conversation: string) => string
+  /** Solo si al quitar mensajes iniciales nunca aumenta el tamaño de la petición. */
+  longitudMonotona?: boolean
 }) {
-  const serializar = (list: SessionV1.WithParts[], max: number) =>
-    list
-      .map((m) => serialize(m, max))
-      .filter(Boolean)
-      .join("\n\n")
   const cabe = (conversation: string) =>
     input.presupuesto <= 0 || Token.estimate(input.armar(conversation)) <= input.presupuesto
-  let conversation = serializar(input.messages, NIVELES_RECORTE_SALIDAS[0])
-  if (cabe(conversation)) return { conversation, nivel: 0, descartados: 0 }
-  for (let nivel = 1; nivel < NIVELES_RECORTE_SALIDAS.length; nivel++) {
-    conversation = serializar(input.messages, NIVELES_RECORTE_SALIDAS[nivel])
+  const ultimo = NIVELES_RECORTE_SALIDAS.length - 1
+  const separador = "\n\n"
+  const serializar = (nivel: number) => input.messages.map((m) => serialize(m, NIVELES_RECORTE_SALIDAS[nivel]))
+  const unir = (textos: string[]) => textos.filter(Boolean).join(separador)
+  for (let nivel = 0; nivel < ultimo; nivel++) {
+    const conversation = unir(serializar(nivel))
     if (cabe(conversation)) return { conversation, nivel, descartados: 0 }
   }
-  const ultimo = NIVELES_RECORTE_SALIDAS.length - 1
-  let descartados = 0
-  while (descartados < input.messages.length - 1) {
-    descartados++
-    conversation = serializar(input.messages.slice(descartados), NIVELES_RECORTE_SALIDAS[ultimo])
-    if (cabe(conversation)) break
+
+  const textos = serializar(ultimo)
+  const conversation = unir(textos)
+  if (cabe(conversation) || textos.length < 2) return { conversation, nivel: ultimo, descartados: 0 }
+
+  // Incluso los mensajes vacíos cuentan como descartados, pero no añaden separador.
+  let posicion = 0
+  const inicios = textos.map((texto) => {
+    const inicio = posicion
+    if (texto) posicion += texto.length + separador.length
+    return inicio
+  })
+  // Primer sufijo que cabe, o el último mensaje aunque exceda el presupuesto.
+  let descartados = 1
+  let fin = textos.length - 1
+  while (descartados < fin) {
+    const i = input.longitudMonotona ? Math.floor((descartados + fin) / 2) : descartados
+    if (cabe(conversation.slice(inicios[i]))) fin = i
+    else descartados = i + 1
   }
-  return { conversation, nivel: ultimo, descartados }
+  return { conversation: conversation.slice(inicios[descartados]), nivel: ultimo, descartados }
 }
 
 function summaryText(message: SessionV1.WithParts) {
@@ -757,6 +769,8 @@ const layer = Layer.effect(
         ajustarConversacion({
           messages: msgs,
           presupuesto,
+          // Ambas plantillas añaden texto fijo a una sola copia de la conversación.
+          longitudMonotona: true,
           armar: (conversation) => [armar(conversation), ...(compacting.prompt ? [conversation] : [])].join("\n\n"),
         })
       let ajuste = ajustar(Math.floor(usableTokens * RESUMEN_FRACCION_USABLE))

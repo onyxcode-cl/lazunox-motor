@@ -975,3 +975,24 @@ La revisión independiente (`documentos/v1813/RI1-B2-b2-confianza.md`) RECHAZÓ 
 - Por qué después de las familias: esa lista está curada; el mapa solo cubre servicios que no tienen familia, así que nunca pisa una elección buena.
 - No toca permisos, confianza ni compactación (el resumen no usa el modelo pequeño).
 - Pruebas: `test/provider/provider.test.ts` (bloque «getSmallModel por servicio»: válida, otro servicio, inexistente, sin herramientas, sin mapa, familia gana, mapa ajeno, `small_model` global manda).
+
+## 2026-12-15 · Estabilidad y cuota gratuita en la rama local `motor-estable`
+
+Trabajo sobre `411f124` del motor 1.19.0. El ejecutable distribuido se actualiza por separado.
+
+- **Reintentos.** El modelo principal y el respaldo comparten cinco reintentos y 60 segundos de espera programada por paso. Cada uno conserva su primer intento. El tiempo de red se suma aparte. Se respeta el veto de reintento del proveedor y se tratan por separado la autenticación, la cuota agotada y la saturación temporal. Una vez observada una llamada, resultado o error de herramienta, el procesador evita repetir el paso automáticamente.
+- **Selección automática.** `src/provider/free.ts` examina entrada, salida, caché, tramos y tarifa sobre 200 mil tokens. El dato `cost.unverified` distingue los ceros de relleno. Un respaldo requiere precio cero conocido y enviar la sesión a otro proveedor sigue requiriendo consentimiento. Al pasar el modelo principal gratuito a `getSmallModel` se filtran también la configuración global, los complementos, las familias y las selecciones por servicio. Se mantienen las elecciones explícitas de modelo del agente.
+- **Títulos.** Una frase corta de texto simple en un turno gratuito sirve de título local si no hay modelo de título o pequeño configurado. Antes de guardarlo se comprueba que el título siga siendo el inicial.
+- **Historial.** La última fase de recorte serializa una vez y busca el primer sufijo que cabe por búsqueda binaria en la plantilla de longitud monótona. Las plantillas arbitrarias mantienen el recorrido secuencial. El normalizador solo copia listas que cambian y evita buscar repetidamente los mismos identificadores.
+- **Uso.** La consulta de consumo filtra en SQLite las partes `step-finish`, incluidas las de los ayudantes. Conserva paginación, totales e historial normal. La prueba distingue los bytes serializados que recibe JavaScript de la memoria real del proceso.
+- **Carpetas.** Git recibe grupos completos de configuración explícita con índices continuos. Las referencias relativas en carpetas sin repositorio se resuelven desde la carpeta activa.
+
+Para repetir las mediciones aisladas, desde `packages/opencode` con Bun 1.3.14 y el entorno de pruebas preparado se pueden ejecutar estos comandos.
+
+```sh
+LAZUNOX_BENCH_COMPACTION=1 bun test test/session/compaction-trim.test.ts
+bun run test/session/historial-seguro.bench.ts
+LAZUNOX_MEDIR_USO=1 bun test test/lazunox/uso.test.ts --timeout 30000
+```
+
+Estas mediciones usan datos sintéticos. Se deben contrastar con tareas completas del banco aislado antes de proyectar un ahorro de tiempo, de memoria o de cuota para el usuario.

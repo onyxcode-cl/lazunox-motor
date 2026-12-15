@@ -10,6 +10,7 @@ import { SessionRevert } from "./revert"
 import { Session } from "./session"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
+import { isFree } from "@/provider/free"
 
 import { type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
@@ -62,7 +63,7 @@ import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { Todo } from "./todo"
-import { finalTitle } from "./title"
+import { finalTitle, tituloBreve } from "./title"
 import { SessionTools } from "./tools"
 import { Objetivo } from "./objetivo"
 import * as Presupuesto from "./presupuesto"
@@ -199,7 +200,7 @@ const layer = Layer.effect(
 
           const filepath = name.startsWith("~/")
             ? path.join(os.homedir(), name.slice(2))
-            : path.resolve(ctx.worktree, name)
+            : path.resolve(ctx.worktree === "/" ? ctx.directory : ctx.worktree, name)
 
           const info = yield* fsys.stat(filepath).pipe(Effect.option)
           if (Option.isNone(info)) {
@@ -245,10 +246,24 @@ const layer = Layer.effect(
 
       const ag = yield* agents.get("title")
       if (!ag) return
+      const principal = yield* provider.getModel(input.providerID, input.modelID)
+      const fallback = firstUser.parts
+        .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+        .join(" ")
+      const guardar = Effect.fn("SessionPrompt.saveTitle")(function* (texto: string) {
+        if (!texto) return
+        const actual = yield* sessions.get(input.session.id)
+        if (!Session.isDefaultTitle(actual.title)) return
+        yield* sessions.setTitle({ sessionID: input.session.id, title: texto })
+      })
+      // Un pedido breve ya sirve como título. Evita competir por la cuota del primer turno gratuito.
+      const automatico = !ag.model && !(yield* config.get()).small_model
+      const gratis = isFree(principal.cost)
+      if (automatico && gratis && firstUser.parts.length === 1 && tituloBreve(fallback))
+        return yield* guardar(fallback.trim())
       const mdl = ag.model
         ? yield* provider.getModel(ag.model.providerID, ag.model.modelID)
-        : ((yield* provider.getSmallModel(input.providerID)) ??
-          (yield* provider.getModel(input.providerID, input.modelID)))
+        : ((yield* provider.getSmallModel(input.providerID, input.modelID)) ?? principal)
       const msgs = onlySubtasks
         ? [{ role: "user" as const, content: subtasks.map((p) => p.prompt).join("\n") }]
         : yield* MessageV2.toModelMessagesEffect(context, mdl)
@@ -272,14 +287,7 @@ const layer = Layer.effect(
           Stream.mkString,
           Effect.orDie,
         )
-      const fallback = firstUser.parts
-        .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
-        .join(" ")
-      const t = finalTitle(text, fallback)
-      if (!t) return
-      yield* sessions
-        .setTitle({ sessionID: input.session.id, title: t })
-        .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
+      yield* guardar(finalTitle(text, fallback))
     })
 
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
@@ -1283,7 +1291,7 @@ const layer = Layer.effect(
       const { providerID, modelID } = input.lastUser.model
       // El juez ve la conversación: solo un modelo pequeño del MISMO proveedor que eligió la persona (un `small_model` de otro proveedor
       // mandaría el texto a un servicio distinto); si no hay, el modelo de la propia sesión.
-      const pequeno = yield* provider.getSmallModel(providerID)
+      const pequeno = yield* provider.getSmallModel(providerID, modelID)
       const mdl =
         pequeno && pequeno.providerID === providerID
           ? pequeno

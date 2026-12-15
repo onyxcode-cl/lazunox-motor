@@ -31,7 +31,10 @@ import { provideTmpdirInstance } from "../fixture/fixture"
 import { TestConfig } from "../fixture/config"
 import { testEffect } from "../lib/effect"
 
-const modelo = (id: string, cost: { input: number; output: number }) => ({
+const modelo = (
+  id: string,
+  cost?: { input: number; output: number; cache_read?: number; context_over_200k?: { input: number; output: number } },
+) => ({
   id,
   name: id,
   attachment: false,
@@ -57,6 +60,9 @@ const cfgProveedores = {
       "test-model": modelo("test-model", { input: 0, output: 0 }),
       "free-b": modelo("free-b", { input: 0, output: 0 }),
       "free-c": modelo("free-c", { input: 0, output: 0 }),
+      desconocido: modelo("desconocido"),
+      cache: modelo("cache", { input: 0, output: 0, cache_read: 0.01 }),
+      largo: modelo("largo", { input: 0, output: 0, context_over_200k: { input: 0, output: 1 } }),
       pago: modelo("pago", { input: 1, output: 2 }),
     }),
     otro: proveedor("otro", { "otro-free": modelo("otro-free", { input: 0, output: 0 }), "otro-pago": modelo("otro-pago", { input: 3, output: 3 }) }),
@@ -137,6 +143,20 @@ describe("respaldo (núcleo)", () => {
     expect(v(m("test", "b", { input: 1, output: 0 }))).toEqual({ ok: false, razon: "pago" })
     expect(v(m("test", "b", { input: 0, output: 0.1 }))).toEqual({ ok: false, razon: "pago" })
     expect(v(m("test", "b", undefined))).toEqual({ ok: false, razon: "pago" })
+    const base = m("test", "b", { input: 0, output: 0 })
+    const nivel = { ...base.cost, tier: { type: "context" as const, size: 20_000 } }
+    expect(v({ ...base, cost: { ...base.cost, tiers: [nivel] } })).toEqual({ ok: true })
+    for (const extra of [
+      { unverified: true as const },
+      { cache: { read: 0, write: 1 } },
+      { experimentalOver200K: { ...base.cost, cache: { read: 0.5, write: 0 } } },
+      { tiers: [nivel, { ...nivel, output: 0.1 }] },
+      { tiers: [{ ...nivel, cache: { read: 0, write: 0.1 } }] },
+    ]) {
+      const cambiado = { ...base, cost: { ...base.cost, ...extra } }
+      expect(v(cambiado)).toEqual({ ok: false, razon: "pago" })
+      expect(Respaldo.admitir(cambiado, actual, true)).toBe(false)
+    }
     expect(v(m("test", "test-model", { input: 0, output: 0 }))).toEqual({ ok: false, razon: "mismo-modelo" })
     expect(v(m("otro", "x", { input: 0, output: 0 }))).toEqual({ ok: false, razon: "otro-proveedor" })
     expect(v(m("otro", "x", { input: 0, output: 0 }), true)).toEqual({ ok: true })
@@ -286,6 +306,12 @@ describe("respaldo (resolutor)", () => {
           const actual = mr("test", "test-model")
           const ids = (r: Respaldo.Candidatos) => r.modelos.map((m) => `${m.providerID}/${m.id}`)
           const lista = ["test/pago", "otro/otro-free", "test/free-b"]
+          const ambiguos = ["test/desconocido", "test/cache", "test/largo"]
+          for (const id of ["desconocido", "cache", "largo"]) {
+            const encontrado = yield* provider.getModel(ref.providerID, ModelV2.ID.make(id))
+            expect(Respaldo.admitir(encontrado, actual, true)).toBe(false)
+          }
+          expect(ids(yield* resolver(global({ modelos: ambiguos }))(actual))).toEqual([])
           expect(ids(yield* resolver(global({ modelos: lista }))(actual))).toEqual(["test/free-b"])
           expect(ids(yield* resolver(global({ modelos: lista, otro_proveedor: true }))(actual))).toEqual(["otro/otro-free", "test/free-b"])
           expect(ids(yield* resolver(global({ modelos: ["test/no-existe", "test/test-model", "otro/otro-pago"], otro_proveedor: true }))(actual))).toEqual([])
@@ -366,6 +392,55 @@ describe("respaldo (resolutor)", () => {
 })
 
 describe("respaldo (procesador)", () => {
+  it.live("una caída después de una herramienta no repite el paso ni con el modelo de respaldo", () => {
+    reiniciar()
+    porModelo = {
+      "test-model": () =>
+        Stream.make(
+          LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.toolInputStart({ id: "call-1", name: "guardar" }),
+          LLMEvent.toolInputEnd({ id: "call-1", name: "guardar" }),
+          LLMEvent.toolCall({ id: "call-1", name: "guardar", input: {}, providerExecuted: true }),
+          LLMEvent.toolResult({
+            id: "call-1",
+            name: "guardar",
+            result: { type: "text", value: "listo" },
+            providerExecuted: true,
+          }),
+        ).pipe(Stream.concat(Stream.fail(caida()))),
+    }
+    return provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const { paso } = yield* preparar(dir, global({ modelos: ["test/free-b"] }))
+          const r = yield* paso()
+          expect(r.resultado).toBe("stop")
+          expect(r.msg.error?.name).toBe("APIError")
+          expect(r.parts.filter((p) => p.type === "tool" && p.state.status === "completed")).toHaveLength(1)
+          expect(llamadas).toEqual(["test/test-model"])
+          expect(avisos(r.parts)).toHaveLength(0)
+        }),
+      { config: cfgProveedores },
+    )
+  })
+
+  it.live("dos modelos caídos comparten los cinco reintentos automáticos del paso", () => {
+    reiniciar()
+    porModelo = { "test-model": falla(caida), "free-b": falla(caida) }
+    return provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const { paso } = yield* preparar(dir, global({ modelos: ["test/free-b"] }))
+          const r = yield* paso()
+          expect(r.resultado).toBe("stop")
+          expect(llamadas.filter((l) => l === "test/test-model")).toHaveLength(6)
+          expect(llamadas.filter((l) => l === "test/free-b")).toHaveLength(1)
+          expect(avisos(r.parts)).toHaveLength(0)
+        }),
+      { config: cfgProveedores },
+    )
+  })
+
   it.live("cuota agotada: sin esperar, el paso se hace con el respaldo gratuito y se avisa", () => {
     reiniciar()
     porModelo = { "test-model": falla(cuotaAgotada), "free-b": bien("respuesta del respaldo") }

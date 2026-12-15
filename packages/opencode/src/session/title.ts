@@ -1,3 +1,13 @@
+/** Solo frases breves. Evita usar como título código, enlaces o identificadores largos. */
+export function tituloBreve(text: string) {
+  return (
+    text.length <= 80 &&
+    /^[\p{L}\p{M} ][\p{L}\p{M} ,.!?¿¡-]*$/u.test(text) &&
+    /\p{L}/u.test(text) &&
+    !/[\p{L}\p{M}]{22}|\b(?:password|clave|secreto|token|contraseña|secret|key)\b/iu.test(text)
+  )
+}
+
 /** Algunos modelos emiten el razonamiento como texto antes del título final. Nunca se usa la primera línea. */
 export function finalTitle(text: string, fallback: string) {
   const cleaned = text.replace(

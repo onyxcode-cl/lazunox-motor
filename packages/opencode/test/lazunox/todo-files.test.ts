@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { completeWrittenTask, writtenFiles } from "../../src/session/todo-files"
 import { Todo } from "../../src/session/todo"
-import { finalTitle } from "../../src/session/title"
+import { finalTitle, tituloBreve } from "../../src/session/title"
 
 const task = (content: string, status = "pending", extra: Partial<Todo.Info> = {}): Todo.Info => ({
   content,
@@ -67,6 +67,12 @@ test("apply_patch solo cuenta los archivos escritos y el destino de una mudanza;
     ),
   ).toEqual(["index.html", "menu.html"])
   expect(writtenFiles("shell", { command: "echo hola > index.html" }, { exit: 0 })).toEqual([])
+})
+
+test("títulos locales solo para frases breves", () => {
+  expect(tituloBreve("Revisa la página de inicio")).toBe(true)
+  for (const text of ["", "  ", "código\nsegunda línea", "clave privada", "a@b.com", "https://ejemplo.cl", "a".repeat(90)])
+    expect(tituloBreve(text)).toBe(false)
 })
 
 test("título final en español sin razonamiento de Haiku", () => {

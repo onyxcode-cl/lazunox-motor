@@ -32,6 +32,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
+import { isFree } from "./free"
 import { Politica } from "@/permission/politica"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
@@ -239,7 +240,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
 
       if (!ok) {
         for (const [key, value] of Object.entries(input.models)) {
-          if (value.cost.input === 0) continue
+          if (isFree(value.cost)) continue
           delete input.models[key]
         }
       }
@@ -744,7 +745,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
                   status: "active",
                   headers: {},
                   options: { workflowRef: m.ref },
-                  cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+                  cost: { input: 0, output: 0, cache: { read: 0, write: 0 }, unverified: true },
                   limit: { context: m.context, output: m.output },
                   capabilities: {
                     temperature: false,
@@ -1116,6 +1117,8 @@ const ProviderCostTier = Schema.Struct({
 })
 
 const ProviderCost = Schema.Struct({
+  // Los ceros por defecto sirven para estimar el uso, pero no acreditan una tarifa gratuita.
+  unverified: optional(Schema.Literal(true)),
   input: Schema.Finite,
   output: Schema.Finite,
   cache: ProviderCacheCost,
@@ -1261,7 +1264,7 @@ export interface Interface {
     providerID: ProviderV2.ID,
     query: string[],
   ) => Effect.Effect<{ providerID: ProviderV2.ID; modelID: string } | undefined>
-  readonly getSmallModel: (providerID: ProviderV2.ID) => Effect.Effect<Model | undefined>
+  readonly getSmallModel: (providerID: ProviderV2.ID, parentID?: ModelV2.ID) => Effect.Effect<Model | undefined>
   readonly defaultModel: () => Effect.Effect<{ providerID: ProviderV2.ID; modelID: ModelV2.ID }, DefaultModelError>
 }
 
@@ -1280,6 +1283,7 @@ export const use = serviceUse(Service)
 
 function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
   const result: Model["cost"] = {
+    ...(!c ? { unverified: true as const } : {}),
     input: c?.input ?? 0,
     output: c?.output ?? 0,
     cache: {
@@ -1309,6 +1313,22 @@ function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
     }
   }
   return result
+}
+
+function configuredCost(override: ModelsDev.Model["cost"], catalog?: Model["cost"]): Model["cost"] {
+  if (!catalog) return cost(override)
+  if (!override) return catalog
+  const merged = {
+    ...catalog,
+    ...cost(override),
+    cache: {
+      read: override.cache_read ?? catalog.cache.read,
+      write: override.cache_write ?? catalog.cache.write,
+    },
+  }
+  // Se respeta el precio configurado para las estimaciones. Un cero local no autoriza usar un modelo de pago.
+  if (isFree(merged) && !isFree(catalog)) merged.unverified = true
+  return merged
 }
 
 // Cloudflare AI Gateway routes OpenAI and Anthropic models through their native
@@ -1390,7 +1410,7 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
         ...base,
         id: ModelV2.ID.make(id),
         name: `${model.name} ${mode[0].toUpperCase()}${mode.slice(1)}`,
-        cost: opts.cost ? mergeDeep(base.cost, cost(opts.cost)) : base.cost,
+        cost: !opts.cost ? base.cost : base.cost.unverified ? cost(opts.cost) : mergeDeep(base.cost, cost(opts.cost)),
         options: modeOptions(base, opts.provider?.body),
         headers: opts.provider?.headers ?? base.headers,
       }
@@ -1620,14 +1640,7 @@ const layer = Layer.effect(
                     ? { field: "reasoning_content" }
                     : false),
               },
-              cost: {
-                input: model?.cost?.input ?? existingModel?.cost?.input ?? 0,
-                output: model?.cost?.output ?? existingModel?.cost?.output ?? 0,
-                cache: {
-                  read: model?.cost?.cache_read ?? existingModel?.cost?.cache.read ?? 0,
-                  write: model?.cost?.cache_write ?? existingModel?.cost?.cache.write ?? 0,
-                },
-              },
+              cost: configuredCost(model.cost, existingModel?.cost),
               options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
               limit: {
                 context: model.limit?.context ?? existingModel?.limit?.context ?? 0,
@@ -1982,18 +1995,22 @@ const layer = Layer.effect(
       return undefined
     })
 
-    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (providerID: ProviderV2.ID) {
+    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (providerID: ProviderV2.ID, parentID?: ModelV2.ID) {
       const cfg = yield* config.get()
+      const s = yield* InstanceState.get(state)
+      const provider = s.providers[providerID]
+      // Si el turno es gratuito, ninguna selección automática auxiliar debe salir del proveedor ni consumir saldo.
+      const free = parentID !== undefined && isFree(provider?.models[parentID]?.cost)
+      const allowed = (model: Model) => !free || (model.providerID === providerID && isFree(model.cost))
 
       if (cfg.small_model) {
         const parsed = parseModel(cfg.small_model)
         return yield* getModel(parsed.providerID, parsed.modelID).pipe(
+          Effect.map((model) => allowed(model) ? model : undefined),
           Effect.catchTag("ProviderModelNotFoundError", () => Effect.succeed(undefined)),
         )
       }
 
-      const s = yield* InstanceState.get(state)
-      const provider = s.providers[providerID]
       if (!provider) return undefined
 
       const experimental = yield* plugin.trigger<"experimental.provider.small_model">(
@@ -2002,11 +2019,12 @@ const layer = Layer.effect(
         { model: undefined },
       )
       if (experimental.model) {
-        return {
+        const model = {
           ...experimental.model,
           id: ModelV2.ID.make(experimental.model.id),
           providerID: ProviderV2.ID.make(experimental.model.providerID),
         }
+        if (allowed(model)) return model
       }
 
       // TODO: Remove these provider-specific assumptions once model syncing reliably reports available deployments.
@@ -2020,7 +2038,7 @@ const layer = Layer.effect(
           ? ["gpt-mini", ...smallModelFamilyPriority]
           : smallModelFamilyPriority
       const models = sortBy(
-        Object.values(provider.models),
+        Object.values(provider.models).filter(allowed),
         [(model) => model.release_date, "desc"],
         [(model) => model.id, "desc"],
       )
@@ -2055,7 +2073,7 @@ const layer = Layer.effect(
         const parsed = parseModel(porServicio)
         if (parsed.providerID === providerID) {
           const model = provider.models[parsed.modelID]
-          if (model && model.capabilities.toolcall) return model
+          if (model && model.capabilities.toolcall && allowed(model)) return model
         }
       }
 

@@ -148,7 +148,7 @@ export const SkillTool = Tool.define(
           cambiado = true
         } else if (res.tipo === "pequeno") {
           const pequeno = yield* providers
-            .getSmallModel(ProviderV2.ID.make(sesion.providerID))
+            .getSmallModel(msg.info.providerID, msg.info.modelID)
             .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           if (pequeno && pequeno.providerID === sesion.providerID) {
             modelo = { providerID: pequeno.providerID, modelID: pequeno.id }

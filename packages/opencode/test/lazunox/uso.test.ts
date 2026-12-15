@@ -175,6 +175,81 @@ const paso = Effect.fn("test.paso")(function* (
 })
 
 describe("uso (sesión real y ruta)", () => {
+  it.instance("filtra en SQLite antes de cargar las partes de uso, incluso con varias páginas y ayudantes", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "principal" })
+      const hija = yield* sessions.create({ parentID: chat.id, title: "ayudante" })
+      const texto = "x".repeat(256 * 1024)
+      // Cada paso inserta usuario y asistente. Las dos partes grandes caen en páginas distintas.
+      for (let i = 0; i < 26; i++) {
+        const msg = yield* paso(chat.id, PASOS[i % PASOS.length]!)
+        if (i === 0 || i === 25) {
+          yield* sessions.updatePart({
+            id: PartID.ascending(),
+            sessionID: chat.id,
+            messageID: msg.id,
+            type: "text",
+            text: texto,
+          })
+        }
+        if (i === 25) {
+          yield* sessions.updatePart({
+            id: PartID.ascending(),
+            sessionID: chat.id,
+            messageID: msg.parentID,
+            type: "file",
+            mime: "text/plain",
+            url: "data:text/plain,archivo",
+          })
+          yield* sessions.updatePart({
+            id: PartID.ascending(),
+            sessionID: chat.id,
+            messageID: msg.id,
+            type: "step-finish",
+            reason: "stop",
+            cost: 0,
+            tokens: { input: 13, output: 7, reasoning: 0, cache: { read: 0, write: 0 } },
+          })
+        }
+      }
+      const ayudante = yield* paso(hija.id, PASOS[0]!)
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        sessionID: hija.id,
+        messageID: ayudante.id,
+        type: "tool",
+        tool: "read",
+        callID: "lectura",
+        state: { status: "completed", input: {}, output: texto, title: "", metadata: {}, time: { start: 0, end: 1 } },
+      })
+
+      const completa = yield* sessions.messages({ sessionID: chat.id })
+      const secundaria = yield* sessions.messages({ sessionID: hija.id })
+      expect(completa).toHaveLength(52)
+      const filtrada = yield* sessions.messages({ sessionID: chat.id, partType: "step-finish" })
+      expect(filtrada.flatMap((m) => m.parts)).toHaveLength(27)
+      expect(filtrada).toEqual(completa.map((m) => ({ ...m, parts: m.parts.filter((p) => p.type === "step-finish") })))
+      expect(yield* sessions.messages({ sessionID: chat.id, limit: 3, partType: "step-finish" })).toEqual(filtrada.slice(-3))
+
+      // Mide el JSON que devuelve el servicio al cálculo real de uso, no memoria ni tiempo de SQLite.
+      const bytes = (msgs: SessionV1.WithParts[]) => Buffer.byteLength(JSON.stringify(msgs))
+      const antes = bytes(completa) + bytes(secundaria)
+      let despues = 0
+      const medir: Session.Interface["messages"] = Effect.fnUntraced(function* (input) {
+        const msgs = yield* sessions.messages(input)
+        despues += bytes(msgs)
+        return msgs
+      })
+      const uso = yield* Uso.calcular({ ...sessions, messages: medir }, chat.id)
+      if (process.env.LAZUNOX_MEDIR_USO === "1") console.info({ antes, despues })
+      expect(despues).toBeLessThan(antes / 10)
+      expect(uso.sesion).toEqual(Uso.resumir(Uso.pasosDe(completa)))
+      expect(uso.ayudantes[0]).toMatchObject({ pasos: 1, tokensEnviados: 500, salida: 50 })
+      expect(uso.total).toEqual({ tokensEnviados: 5 * 3080 + 500 + 13 + 500, salida: 5 * 145 + 50 + 7 + 50 })
+    }),
+  )
+
   it.instance("las cifras de la sesión coinciden con el caso calculado a mano; los ayudantes suman aparte", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service

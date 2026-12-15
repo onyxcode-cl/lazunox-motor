@@ -39,13 +39,23 @@ const esObjeto = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 
 export const SIN_RESULTADO = "[La herramienta no devolvió resultado en este historial]"
 
+// En historiales sanos se recorren todos los mensajes y sus partes sin copiar los arreglos.
+function mapearSiCambia<T>(items: readonly T[], aplicar: (item: T, i: number) => T) {
+  let copia: T[] | undefined
+  items.forEach((item, i) => {
+    const nuevo = aplicar(item, i)
+    if (nuevo === item) return
+    copia ??= items.slice()
+    copia[i] = nuevo
+  })
+  return copia ?? items
+}
+
 // --- Corrector 1: argumentos. Siempre un objeto JSON (texto JSON válido al llegar al proveedor). ---
 function argumentos<T extends Prompt>(prompt: T, cambios: Cambio[]): T {
-  let cambio = false
-  const out = prompt.map((msg) => {
+  return mapearSiCambia(prompt, (msg) => {
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) return msg
-    let tocado = false
-    const content = partes(msg).map((part) => {
+    const content = mapearSiCambia(partes(msg), (part) => {
       if (part?.type !== "tool-call" || esObjeto(part.input)) return part
       let input: Record<string, unknown> = {}
       if (typeof part.input === "string") {
@@ -54,63 +64,59 @@ function argumentos<T extends Prompt>(prompt: T, cambios: Cambio[]): T {
           if (esObjeto(parsed)) input = parsed
         } catch {}
       }
-      tocado = true
       cambios.push({
         corrector: "argumentos",
         detalle: `${part.toolName} (${part.toolCallId}): ${typeof part.input === "string" ? "texto" : part.input === undefined ? "sin argumentos" : "argumentos no son objeto"}`,
       })
       return { ...part, input }
     })
-    if (!tocado) return msg
-    cambio = true
-    return { ...msg, content }
-  })
-  return (cambio ? out : prompt) as T
+    return content === msg.content ? msg : { ...msg, content }
+  }) as T
 }
 
 // --- Corrector 2: ids. Toda llamada del cliente tiene id y no se repite; su resultado sigue a la llamada que le toca. ---
 function ids<T extends Prompt>(prompt: T, cambios: Cambio[]): T {
   const vistos = new Set<string>()
+  const sufijos = new Map<string, number>()
   const pendientes = new Map<string, string[]>()
-  let cambio = false
-  const out = prompt.map((msg, i) => {
+  return mapearSiCambia(prompt, (msg, i) => {
     if (msg.role === "assistant" && Array.isArray(msg.content)) {
-      let tocado = false
-      const content = partes(msg).map((part, j) => {
+      const content = mapearSiCambia(partes(msg), (part, j) => {
         if (!esLlamadaCliente(part)) return part
         const original = typeof part.toolCallId === "string" ? part.toolCallId : ""
-        let id = original || `lzx_${i}_${j}`
-        for (let n = 2; vistos.has(id); n++) id = `${original || `lzx_${i}_${j}`}_${n}`
+        const base = original || `lzx_${i}_${j}`
+        let id = base
+        // Los ids vistos nunca se liberan. Retomar el sufijo evita una búsqueda cuadrática si un proveedor repite un id.
+        if (vistos.has(base)) {
+          let n = sufijos.get(base) ?? 2
+          while (vistos.has(`${base}_${n}`)) n++
+          id = `${base}_${n}`
+          sufijos.set(base, n + 1)
+        }
         vistos.add(id)
         const cola = pendientes.get(original) ?? []
         cola.push(id)
         pendientes.set(original, cola)
         if (id === original) return part
-        tocado = true
         cambios.push({ corrector: "ids", detalle: `${part.toolName}: ${original ? `id repetido ${original}` : "sin id"} → ${id}` })
         return { ...part, toolCallId: id }
       })
-      if (!tocado) return msg
-      cambio = true
-      return { ...msg, content }
+      return content === msg.content ? msg : { ...msg, content }
     }
-    if (msg.role === "tool") {
-      let tocado = false
-      const content = partes(msg).map((part) => {
+    if (msg.role === "tool" && Array.isArray(msg.content)) {
+      const content = mapearSiCambia(partes(msg), (part) => {
         if (part?.type !== "tool-result") return part
         const original = typeof part.toolCallId === "string" ? part.toolCallId : ""
-        const id = pendientes.get(original)?.shift()
+        const cola = pendientes.get(original)
+        const id = cola?.shift()
+        if (cola?.length === 0) pendientes.delete(original)
         if (id === undefined || id === original) return part
-        tocado = true
         return { ...part, toolCallId: id }
       })
-      if (!tocado) return msg
-      cambio = true
-      return { ...msg, content }
+      return content === msg.content ? msg : { ...msg, content }
     }
     return msg
-  })
-  return (cambio ? out : prompt) as T
+  }) as T
 }
 
 // --- Corrector 3: pares. Cada llamada del cliente tiene su resultado justo después; sin resultados huérfanos ni repetidos. ---
@@ -166,27 +172,23 @@ function pares<T extends Prompt>(prompt: T, cambios: Cambio[]): T {
 }
 
 function paresSanos(prompt: Prompt) {
-  for (let i = 0; i < prompt.length; i++) {
-    const msg = prompt[i]
+  const pendientes = new Set<string>()
+  for (const msg of prompt) {
     if (msg.role === "tool") {
-      // Un mensaje de resultados solo es válido justo después de un mensaje del asistente con llamadas.
-      const prev = prompt[i - 1]
-      if (prev?.role !== "assistant" || !partes(prev).some(esLlamadaCliente)) {
-        if (partes(msg).some((p) => p?.type === "tool-result")) return false
+      for (const p of partes(msg)) {
+        if (p?.type === "tool-result" && !pendientes.delete(p.toolCallId)) return false
       }
-      continue
     }
+    // Toda llamada del mensaje anterior debe tener exactamente un resultado aquí, en cualquier orden.
+    if (pendientes.size > 0) return false
     if (msg.role !== "assistant") continue
-    const propias = partes(msg).filter(esLlamadaCliente).map((p) => p.toolCallId)
-    if (propias.length === 0) continue
-    const next = prompt[i + 1]
-    if (next?.role !== "tool") return false
-    const res = partes(next).filter((p): p is ToolResult => p?.type === "tool-result").map((p) => p.toolCallId)
-    if (res.length !== propias.length || new Set(res).size !== res.length) return false
-    const set = new Set(propias)
-    if (!res.every((id) => set.has(id))) return false
+    for (const p of partes(msg)) {
+      if (!esLlamadaCliente(p)) continue
+      if (pendientes.has(p.toolCallId)) return false
+      pendientes.add(p.toolCallId)
+    }
   }
-  return true
+  return pendientes.size === 0
 }
 
 // Orden: primero argumentos e ids (los pares dependen de ids únicos).

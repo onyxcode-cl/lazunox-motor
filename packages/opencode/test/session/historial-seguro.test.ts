@@ -69,6 +69,63 @@ describe("correctores", () => {
     expect(out.cambios).toEqual([])
   })
 
+  test("acepta resultados en otro orden e ignora las llamadas ejecutadas por el proveedor", () => {
+    const historial = [
+      {
+        role: "assistant",
+        content: [
+          call("a", "read", {}),
+          { ...call("b", "search", {}), providerExecuted: true },
+          call("c", "glob", {}),
+        ],
+      },
+      { role: "tool", content: [result("c", "glob"), result("a", "read")], providerOptions: { anthropic: {} } },
+    ]
+    expect(HistorialSeguro.normalizar(historial).prompt).toBe(historial)
+  })
+
+  test("al corregir argumentos conserva las referencias sanas y no modifica la entrada", () => {
+    const llamadas = [call("a", "read", {}), call("b", "read", '{"filePath":"b"}')]
+    const historial = [
+      { role: "assistant", content: llamadas },
+      { role: "tool", content: [result("a", "read"), result("b", "read")] },
+    ] as const
+    const { prompt } = HistorialSeguro.normalizar(historial)
+    expect(prompt[0].content[0]).toBe(llamadas[0])
+    expect(prompt[0].content[1].input).toEqual({ filePath: "b" })
+    expect(llamadas[1].input).toBe('{"filePath":"b"}')
+    expect(prompt[1]).toBe(historial[1])
+    expect(HistorialSeguro.normalizar(prompt).prompt).toBe(prompt)
+  })
+
+  test("al repetir un id salta los sufijos ocupados y respeta el orden de los resultados entre turnos", () => {
+    const primeros = ["x", "x_2", "x", "x_4", "x"]
+    const historial = [
+      { role: "assistant", content: primeros.map((id) => call(id, "read", {})) },
+      { role: "tool", content: primeros.map((id, i) => result(id, "read", String(i))) },
+      { role: "assistant", content: [call("x", "read", {})] },
+      { role: "tool", content: [result("x", "read", "5")] },
+    ] as const
+    const { prompt } = HistorialSeguro.normalizar(historial)
+    const esperados = ["x", "x_2", "x_3", "x_4", "x_5", "x_6"]
+    expect([...prompt[0].content, ...prompt[2].content].map((p) => p.toolCallId)).toEqual(esperados)
+    expect([...prompt[1].content, ...prompt[3].content]).toEqual(esperados.map((id, i) => result(id, "read", String(i))))
+  })
+
+  test("reúne resultados separados y completa una llamada pendiente al final", () => {
+    const historial: ModelMessage[] = [
+      { role: "assistant", content: [call("a", "read", {}), call("b", "glob", {})] },
+      { role: "tool", content: [result("a", "read")] },
+      { role: "tool", content: [result("b", "glob")] },
+    ]
+    const { prompt } = HistorialSeguro.normalizar(historial)
+    expect(prompt[1].content).toEqual([result("a", "read"), result("b", "glob")])
+    const final = HistorialSeguro.normalizar<ModelMessage[]>([{ role: "assistant", content: [call("c", "read", {})] }])
+    expect(final.prompt[1].content).toEqual([
+      { ...result("c", "read"), output: { type: "error-text", value: HistorialSeguro.SIN_RESULTADO } },
+    ])
+  })
+
   test("argumentos: siempre un objeto", () => {
     const { prompt, cambios } = HistorialSeguro.normalizar(danado(), [
       HistorialSeguro.CORRECTORES.find((c) => c.nombre === "argumentos")!,

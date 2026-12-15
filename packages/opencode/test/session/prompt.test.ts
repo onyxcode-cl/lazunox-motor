@@ -612,6 +612,22 @@ it.instance("loop exits without an LLM request for interrupted orphan tool calls
   }),
 )
 
+it.instance("a short free request uses one model call including the automatic title", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({})
+    const text = "Revisa mi proyecto"
+    yield* user(chat.id, text)
+    yield* llm.text("Listo")
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.parts.some((part) => part.type === "text" && part.text === "Listo")).toBe(true)
+    expect((yield* sessions.get(chat.id)).title).toBe(text)
+    expect(yield* llm.calls).toBe(1)
+  }),
+)
+
 it.instance("loop calls LLM and returns assistant message", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
@@ -2563,6 +2579,18 @@ noLLMServer.instance(
       yield* sessions.remove(session.id)
     }),
   { git: true, config: cfg },
+)
+
+noLLMServer.instance("outside a Git checkout, relative mentions start in the open folder", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    yield* writeText(path.join(directory, "nota.txt"), "hola")
+    const prompt = yield* SessionPrompt.Service
+    const parts = yield* prompt.resolvePromptParts("Lee @nota.txt")
+    const file = parts.find((p) => p.type === "file")
+    if (file?.type !== "file") throw new Error("missing local file")
+    expect(fileURLToPath(file.url)).toBe(path.join(directory, "nota.txt"))
+  }),
 )
 
 // Regression: empty assistant turn loop

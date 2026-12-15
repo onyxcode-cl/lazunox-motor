@@ -46,7 +46,7 @@ export const review = (request: PermissionV1.Request, provider: Provider.Interfa
       if (!user) return ""
       const texts = userTexts(messages)
       if (!texts.length) return ""
-      const small = yield* provider.getSmallModel(user.model.providerID)
+      const small = yield* provider.getSmallModel(user.model.providerID, user.model.modelID)
       const model =
         small?.providerID === user.model.providerID
           ? small

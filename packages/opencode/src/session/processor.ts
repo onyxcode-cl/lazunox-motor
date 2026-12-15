@@ -889,6 +889,10 @@ const layer = Layer.effect(
         }
 
         return yield* Effect.gen(function* () {
+          const budget = SessionRetry.budget()
+          // Una herramienta puede haber modificado el proyecto incluso si el proveedor se corta antes del resultado.
+          // Repetir todo el paso, también con otro modelo, podría ejecutar la misma operación una segunda vez.
+          let herramientaEnviada = false
           const intento = (parar: (e: SessionRetry.Err) => boolean) =>
             Effect.gen(function* () {
               ctx.currentText = undefined
@@ -901,7 +905,11 @@ const layer = Layer.effect(
               while (!ctx.agotado) {
                 ctx.textoPaso = ""
                 yield* llm.stream(entrada).pipe(
-                  Stream.tap((event) => handleEvent(event)),
+                  Stream.tap((event) => {
+                    if (event.type === "tool-call" || event.type === "tool-result" || event.type === "tool-error")
+                      herramientaEnviada = true
+                    return handleEvent(event)
+                  }),
                   Stream.takeUntil(() => ctx.needsCompaction || ctx.agotado !== undefined),
                   Stream.runDrain,
                 )
@@ -958,7 +966,8 @@ const layer = Layer.effect(
                 SessionRetry.policy({
                   provider: ctx.model.providerID,
                   parse,
-                  stop: parar,
+                  budget,
+                  stop: (error) => herramientaEnviada || parar(error),
                   set: (info) => {
                     return status.set(ctx.sessionID, {
                       type: "retry",
@@ -978,7 +987,7 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 const error = parse(e)
                 const original = ctx.model
-                const motivo = aborted ? undefined : Respaldo.motivoDe(error, original.providerID)
+                const motivo = aborted || herramientaEnviada ? undefined : Respaldo.motivoDe(error, original.providerID)
                 const otro = motivo ? candidatos.find((m) => Respaldo.admitir(m, original, consentido)) : undefined
                 if (!motivo || !otro || conmutado) return yield* Effect.fail(e)
                 conmutado = true

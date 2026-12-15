@@ -408,7 +408,7 @@ export const TaskTool = Tool.define(
       // Un fork usa el modelo del padre (misma caché) y su variante; no el pequeño ni el propio del agente.
       const small =
         next.modelSmall && !heredando && !elegido
-          ? yield* providers.getSmallModel(msg.info.providerID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          ? yield* providers.getSmallModel(msg.info.providerID, msg.info.modelID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           : undefined
       const { pequeno, ...model } = modeloDelAyudante(
         elegido ? { model: { providerID: elegido.providerID, modelID: elegido.id } } : heredando ? {} : next,
