@@ -444,6 +444,29 @@ it.instance("objetivo: juez manipulado por un archivo: el juez no lo ve y el ver
   }),
 )
 
+unix("un fallo verificado del plan prevalece sobre el texto hasta que se comprueba la corrección", () =>
+  Effect.gen(function* () {
+    Objetivo.reiniciarParaPruebas()
+    const { llm, chat } = yield* nuevaSesion()
+    const todos = [{ id: "a", content: "crear marca", priority: "medium", status: "completed", verificar: "$ test -f marca.txt" }]
+    yield* llm.toolMatch(worker, "todowrite", { todos })
+    yield* llm.textMatch(worker, "Todo pasó, incluido test -f marca.txt")
+    yield* llm.toolMatch(worker, "bash", { command: "touch marca.txt", description: "marca" })
+    yield* llm.toolMatch(worker, "todowrite", { todos })
+    yield* llm.textMatch(worker, "Ahora sí pasó la verificación")
+    yield* llm.textMatch(judge, "CUMPLIDO")
+    Objetivo.crear(chat.id, { condicion: "existe marca.txt" }, MessageID.ascending())
+    yield* correr(chat.id)
+    const { trabajador, juez } = yield* peticiones(llm)
+    expect(trabajador).toHaveLength(5)
+    expect(JSON.stringify(trabajador[2])).toContain("Falló una comprobación del plan")
+    expect(juez).toHaveLength(1)
+    expect(JSON.stringify(juez[0])).toContain("Ahora sí pasó la verificación")
+    expect(JSON.stringify(juez[0])).not.toContain("test -f")
+    expect(Objetivo.obtener(chat.id)?.estado).toBe("cumplido")
+  }),
+)
+
 unix("objetivo con verificar: falla, el modelo actúa, pasa => cumplido sin juez", () =>
   Effect.gen(function* () {
     Objetivo.reiniciarParaPruebas()

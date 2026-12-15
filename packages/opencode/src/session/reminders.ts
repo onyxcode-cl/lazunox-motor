@@ -1,6 +1,6 @@
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import { Agent } from "@/agent/agent"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { InstanceState } from "@/effect/instance-state"
@@ -17,6 +17,38 @@ import { marcaModoPlan } from "./plan-modo"
 
 export const TODO_TOOL_STEPS = 3
 export const TODO_CLOSE_TOKENS = 2048
+export const AVISO_FALLO = "Falló una comprobación del plan. Queda trabajo pendiente de verificar."
+
+/** Solo cuenta un fallo de la petición actual que siga pendiente con el mismo criterio. Nunca se interpreta la salida del comando. */
+export function falloPendiente(messages: readonly SessionV1.WithParts[], todos: readonly Todo.Info[]) {
+  const pendientes = todos.filter((t) => t.verificar && (t.status === "pending" || t.status === "in_progress"))
+  if (!pendientes.length) return false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!
+    if (m.info.role === "user") {
+      if (m.parts.some((p) => p.type !== "text" || !p.synthetic)) break
+      continue
+    }
+    for (const part of m.parts) {
+      if (
+        part.type !== "tool" ||
+        part.tool !== "todowrite" ||
+        part.state.status !== "completed" ||
+        part.metadata?.providerExecuted
+      ) continue
+      const { verificacionesFallidas, todos: lista } = part.state.metadata
+      if (!Array.isArray(verificacionesFallidas) || !Array.isArray(lista)) continue
+      for (const index of verificacionesFallidas) {
+        if (!Number.isSafeInteger(index) || index < 0) continue
+        const item: unknown = lista[index]
+        if (Schema.is(Todo.Info)(item) && pendientes.some((t) => t.verificar === item.verificar && Todo.mismaTarea(t, item)))
+          return true
+      }
+    }
+  }
+  return false
+}
+
 export function avisoAvance(actual: string | undefined, siguiente: string | undefined) {
   if (!actual)
     return `Si ya terminaste alguna tarea, márcala completed y pon «${siguiente}» in_progress junto con tu próxima herramienta; si no, sigue sin llamar a todowrite.`

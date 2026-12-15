@@ -158,7 +158,7 @@ const layer = Layer.effect(
             ...(preview === undefined
               ? []
               : [
-                  "  Directory snapshot refreshed for this model call, including files you created earlier in this conversation. This is NOT the initial directory state and does not imply those files existed before your writes.",
+                  "  Directory snapshot taken at this model's first step in this turn. It may include files you created earlier. Verify later changes with tools before relying on this list.",
                   preview,
                 ]),
             `</env>`,

@@ -1196,6 +1196,16 @@ const layer = Layer.effect(
       })
     })
 
+    const avisarFalloPlan = (asistente: SessionV1.Assistant) =>
+      sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: asistente.id,
+        sessionID: asistente.sessionID,
+        type: "text",
+        text: "\n\n" + SessionReminders.AVISO_FALLO,
+        metadata: { lazunox_verificacion: "fallida" },
+      })
+
     const anotarObjetivo = Effect.fn("SessionPrompt.anotarObjetivo")(function* (
       asistente: SessionV1.Assistant,
       text: string,
@@ -1384,8 +1394,11 @@ const layer = Layer.effect(
             yield* termina("presupuesto_agotado", undefined, agotada)
           }
           let veredicto: Objetivo.Veredicto | undefined
+          let falloPlan = false
           if (!decidido && !obj.verificar) {
-            veredicto = yield* juzgar({ session, lastUser, msgs, condicion: obj.condicion })
+            // Un juez que solo ve texto no puede invalidar una comprobación real fallida.
+            falloPlan = SessionReminders.falloPendiente(msgs, yield* todos.get(sessionID))
+            veredicto = falloPlan ? "sigue" : yield* juzgar({ session, lastUser, msgs, condicion: obj.condicion })
             obj.ultimoVeredicto = veredicto
             if (veredicto === "cumplido") {
               decidido = true
@@ -1411,7 +1424,8 @@ const layer = Layer.effect(
             yield* mensajeSintetico(
               sessionID,
               lastUser,
-              Objetivo.plantillaContinuacion({ info: obj, verificacion, veredicto }),
+              Objetivo.plantillaContinuacion({ info: obj, verificacion, veredicto }) +
+                (falloPlan ? "\n" + SessionReminders.AVISO_FALLO + " Corrige la causa y comprueba de nuevo la tarea con todowrite." : ""),
               { lazunox_objetivo: "continuar" },
             )
             return { seguir: true, ganchos: 0 }
@@ -1754,8 +1768,14 @@ const layer = Layer.effect(
                   : isLastStep && ultimoPasoSinHerramientas() ? "none" : undefined,
             })
 
-            // No se entrega el resultado de todowrite en otro turno ni se reintenta el cierre si el modelo lo ignora.
-            if (closeTodo) return "break" as const
+            // Un fallo en la última comprobación se comunica sin volver a pedir el cierre al modelo.
+            if (closeTodo) {
+              const parts = yield* MessageV2.parts(handle.message.id).pipe(Effect.provideService(Database.Service, database))
+              const cierre = [{ info: handle.message, parts }]
+              if (!handle.message.error && SessionReminders.falloPendiente(cierre, yield* todos.get(sessionID)))
+                yield* avisarFalloPlan(handle.message)
+              return "break" as const
+            }
             if (trackTodo) {
               todoProgress.observe(
                 yield* MessageV2.parts(handle.message.id).pipe(Effect.provideService(Database.Service, database)),
@@ -1829,9 +1849,12 @@ const layer = Layer.effect(
             latest.assistant.parentID === latest.user.id && latest.assistant.finish === "stop" &&
             !latest.assistant.error && !final?.parts.some((part) => part.type === "tool") &&
             !huboRechazo(msgs.filter((msg) => msg.info.role === "assistant" && msg.info.parentID === latest.user?.id)) &&
-            !Presupuesto.estaAgotado(String(sessionID), session.metadata) &&
-            Todo.pendientes(yield* todos.get(sessionID))
-          ) return yield* runLoop(sessionID, ganchos, todoProgress, true)
+            !Presupuesto.estaAgotado(String(sessionID), session.metadata)
+          ) {
+            const plan = yield* todos.get(sessionID)
+            if (SessionReminders.falloPendiente(msgs, plan)) yield* avisarFalloPlan(latest.assistant)
+            else if (Todo.pendientes(plan)) return yield* runLoop(sessionID, ganchos, todoProgress, true)
+          }
         }
 
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))

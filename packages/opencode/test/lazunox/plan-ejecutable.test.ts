@@ -28,6 +28,7 @@ import {
   porVerificar,
   provisional,
   TodoWriteTool,
+  validarDependencias,
   normalizarEnCurso,
   resumenLista,
 } from "../../src/tool/todo"
@@ -139,6 +140,21 @@ describe("plan ejecutable: funciones puras", () => {
     expect(texto).toContain("in_progress")
     expect(texto).toContain("boom")
     expect(informe(lista, [])).toBe("")
+  })
+
+  test("el estado provisional no adelanta dependencias invertidas, ni siquiera sin comando intermedio", () => {
+    const lista = [
+      t("final", "completed", { depende_de: ["b"], verificar: "$ true" }),
+      t("intermedia", "completed", { id: "b", depende_de: ["a"] }),
+      t("base", "completed", { id: "a", verificar: "$ false" }),
+      t("libre", "completed"),
+      t("cancelada", "cancelled", { depende_de: ["a"] }),
+    ]
+    const antes = provisional(lista, porVerificar([], lista))
+    expect(antes.map((item) => item.status)).toEqual(["pending", "pending", "in_progress", "completed", "cancelled"])
+    expect(validarDependencias(antes)).toBeUndefined()
+    expect(aplicarFallos(lista, new Set([2]))).toEqual(antes)
+    expect(lista[0]!.status).toBe("completed")
   })
 })
 
@@ -310,6 +326,58 @@ it.instance(
 
 describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
   it.instance(
+    "verifica primero los requisitos, omite las dependientes y sigue con las independientes",
+    Effect.gen(function* () {
+      const tmp = yield* TestInstance
+      const sessionID = (yield* (yield* Session.Service).create({})).id
+      const tool = yield* herramienta
+      const lista = [
+        t("publicar", "completed", { depende_de: ["b", "d"], verificar: "$ echo final >> orden.txt" }),
+        t("empaquetar", "completed", { id: "b", depende_de: ["a"] }),
+        t("probar", "completed", { id: "a", verificar: "$ echo base >> orden.txt; exit 3" }),
+        t("documentar", "completed", { id: "d", verificar: "$ echo doc >> orden.txt" }),
+        t("otra", "completed", { verificar: "$ echo otra >> orden.txt; exit 4" }),
+      ]
+      const r = yield* tool.execute({ todos: lista }, contexto(sessionID))
+      const orden = () => fs.readFileSync(path.join(tmp.directory, "orden.txt"), "utf8").trim().split("\n")
+      expect(orden()).toEqual(["base", "doc", "otra"])
+      expect(yield* estados(sessionID)).toEqual(["pending", "pending", "in_progress", "completed", "pending"])
+      expect(r.metadata.verificacionesFallidas).toEqual([2, 4]) // sin contar la comprobación omitida
+      expect(validarDependencias(r.metadata.todos)).toBeUndefined()
+      expect(r.output).toContain("«publicar»: verificación omitida")
+      expect(r.output).toContain("«empaquetar»: queda pending")
+      expect(r.output).toContain("código 3). Queda in_progress")
+      expect(r.output).toContain("código 4). Queda pending")
+      expect(r.output).not.toContain("si ya está, márcala completed")
+      // Al corregir, la tarea independiente ya verificada no vuelve a ejecutarse.
+      const corregida = lista.map((item, i) =>
+        i === 2 || i === 4 ? { ...item, verificar: "$ echo corregida >> orden.txt" } : item,
+      )
+      const segunda = yield* tool.execute({ todos: corregida }, contexto(sessionID))
+      expect(orden()).toEqual(["base", "doc", "otra", "corregida", "final", "corregida"])
+      expect(segunda.metadata.todos.every((item) => item.status === "completed")).toBe(true)
+      expect(segunda.metadata).not.toHaveProperty("verificacionesFallidas")
+    }),
+  )
+
+  it.instance(
+    "un permiso rechazado conserva una lista provisional válida y no confirma las dependientes",
+    Effect.gen(function* () {
+      const sessionID = (yield* (yield* Session.Service).create({})).id
+      const tool = yield* herramienta
+      const ctx = contexto(sessionID, {
+        ask: (permission) => (permission === "bash" ? Effect.die(new Error("RejectedError")) : Effect.void),
+      })
+      const todos = [
+        t("final", "completed", { depende_de: ["a"] }),
+        t("base", "completed", { id: "a", verificar: "$ true" }),
+      ]
+      expect((yield* fallo(tool.execute({ todos }, ctx))).message).toContain("RejectedError")
+      expect(yield* estados(sessionID)).toEqual(["pending", "in_progress"])
+    }),
+  )
+
+  it.instance(
     "cerrar sin verificar ejecuta el comando guardado una vez aunque se renombre la tarea con id",
     Effect.gen(function* () {
       const tmp = yield* TestInstance
@@ -434,9 +502,8 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
       expect(r.output).toContain("FALLÓ")
       expect(r.output).toContain("código 3")
       expect(r.output).toContain("rotas")
-      expect(r.output).toContain(
-        "En curso: «pasar pruebas». Al terminarla, márcala completed junto con la llamada que empiece «siguiente».",
-      )
+      expect(r.output).toContain("En curso: «pasar pruebas». Corrige la verificación fallida antes de marcarla completed.")
+      expect(r.output).not.toContain("empiece «siguiente»")
       expect(r.metadata.todos.map((x) => x.status)).toEqual(["in_progress", "pending"])
       expect(yield* estados(sessionID)).toEqual(["in_progress", "pending"])
     }),

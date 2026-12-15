@@ -456,6 +456,11 @@ sinRed.instance("V23C sin red: crear, mover, borrar y cruzar medianoche no cambi
     expect(first.join("\n")).toContain("carta.txt")
     expect(first.join("\n")).toContain("Today's date: Tue Nov 10 2026")
     expect(first.join("\n")).not.toContain("nuevo.txt")
+    // En el segundo paso ya existe nuevo.txt, pero el listado corresponde al primer paso del modelo.
+    const segundo = peticionesSinRed[1]!.system.join("\n")
+    expect(segundo).toContain("Directory snapshot taken at this model's first step in this turn")
+    expect(segundo).toContain("Verify later changes with tools")
+    expect(segundo).not.toContain("refreshed for this model call")
     for (const peticion of peticionesSinRed) {
       expect(peticion.system).toEqual(first)
       expect(peticion.messages[0]).toEqual(peticionesSinRed[0]!.messages[0])
@@ -517,6 +522,8 @@ it.instance("V23C: crear un archivo conserva el prefijo entre pasos y el turno s
     expect(pasos).toHaveLength(3)
     expect(JSON.stringify(unica(pasos[0]!))).toContain("carta.txt")
     expect(JSON.stringify(unica(pasos[0]!))).not.toContain("resumen.txt")
+    expect(unica(pasos[1]!).content).toContain("Verify later changes with tools")
+    expect(unica(pasos[1]!).content).not.toContain("resumen.txt")
     for (const fila of reportar("v23c-crear-archivo", yield* llm.hits)) expect(fila.ok).toBe(true)
 
     yield* llm.text("segundo turno")

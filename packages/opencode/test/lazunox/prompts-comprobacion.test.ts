@@ -47,6 +47,17 @@ test("todos los textos de modelos piden comprobar el resultado y declarar las pr
   }
 })
 
+test("los modelos de la oferta gratuita reciben instrucciones coherentes sobre edición y verificación", () => {
+  for (const id of ["ling-3.1-flash-free", "mimo-v2.6-flash-free", "big-pickle", "nemotron-3.5-lightning-free"]) {
+    const prompt = SystemPrompt.provider({ providerID: "opencode", api: { id } } as Provider.Model).join("\n")
+    expect(prompt).not.toMatch(/just stop|fewer than 4 lines|no summary of what you did/i)
+    expect(prompt).toContain("Reproduce the bug")
+    expect(prompt).toContain("rerun the failing check")
+    expect(prompt).toContain("only if it ran after the last relevant change")
+    expect(prompt).toContain("NEVER commit")
+  }
+})
+
 const rules = [
   "When 'this' or 'that' has no clear referent or attachment, inspect the working directory and read the likely file before answering; ask only if ambiguity remains.",
   "Fill known details, including today's date for a new letter; mark only unknown details as placeholders.",
@@ -79,9 +90,9 @@ test("cada modelo recibe una sola copia de las siete reglas de comprensión, con
   expect(Token.estimate("\n" + rules.slice(5).join("\n"))).toBeLessThanOrEqual(65)
 })
 
-// Huellas obtenidas de git show 7bac581^:<ruta> (base) y 7bac581:<ruta> (enabled).
+// Huellas de 7bac581 salvo default-compacto, revisado en motor-estable para comprobar antes de cerrar.
 // La prueba no necesita git ni reconstruye el resultado histórico con el código nuevo.
-test("los once textos base y la selección 1–4 conservan las huellas históricas de 7bac581", async () => {
+test("los once textos base y la selección 1–4 coinciden con sus huellas revisadas", async () => {
   for (const [name, hash] of Object.entries(hashes)) {
     const text = await Bun.file(path.resolve(import.meta.dir, `../../src/session/prompt/${name}.txt`)).text()
     expect(new Bun.CryptoHasher("sha256").update(text).digest("hex")).toBe(hash.base)

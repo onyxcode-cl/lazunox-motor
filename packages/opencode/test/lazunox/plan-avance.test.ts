@@ -295,6 +295,68 @@ describe("V28: avance del plan en el bucle real", () => {
     }),
   )
 
+  it.instance("el cierre avisa si la comprobación real contradice el texto final, sin otra llamada", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("termina y comprueba")
+      const todos = yield* Todo.Service
+      const etapa = { ...tarea(), verificar: "$ exit 7" }
+      yield* todos.update({ sessionID: session.id, todos: [etapa] })
+      yield* llm.text("Todo pasó")
+      yield* llm.tool("todowrite", { todos: [{ ...etapa, status: "completed" }] })
+      const result = yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(2)
+      expect((yield* todos.get(session.id))[0]!.status).toBe("in_progress")
+      const notice = result.parts.find((p) => p.type === "text" && p.text.includes("Falló una comprobación del plan"))
+      expect(notice).toBeDefined()
+      expect(JSON.stringify(notice)).not.toContain("exit 7")
+    }),
+  )
+
+  it.instance("un fallo sin resolver no se reintenta ni se cancela durante el cierre automático", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("comprueba la tarea")
+      const todos = yield* Todo.Service
+      yield* llm.tool("todowrite", { todos: [{ ...tarea("completed"), verificar: "$ exit 7" }] })
+      yield* llm.text("Todo pasó")
+      yield* llm.tool("todowrite", { todos: [tarea("cancelled")] })
+      const result = yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(2)
+      expect((yield* todos.get(session.id))[0]!.status).toBe("in_progress")
+      expect(result.parts.some((p) => p.type === "text" && p.text.includes("Falló una comprobación del plan"))).toBe(true)
+    }),
+  )
+
+  it.instance("el fallo anterior no impide comprobar de nuevo tras un pedido humano", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("comprueba el proyecto")
+      const todos = yield* Todo.Service
+      const etapa = {
+        ...tarea("completed"),
+        verificar: process.platform === "win32"
+          ? `$ node -e "process.exit(require('fs').existsSync('listo.txt') ? 0 : 1)"`
+          : "$ test -f listo.txt",
+      }
+      yield* llm.tool("todowrite", { todos: [etapa] })
+      yield* llm.text("Aún falta listo.txt")
+      yield* prompt.loop({ sessionID: session.id })
+      expect((yield* todos.get(session.id))[0]?.status).toBe("in_progress")
+      yield* Effect.promise(() => Bun.write(path.join(dir, "listo.txt"), "listo"))
+      yield* llm.text("Revisando")
+      yield* llm.tool("todowrite", { todos: [etapa] })
+      const result = yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        parts: [{ type: "text", text: "vuelve a comprobar" }],
+      })
+      expect((yield* todos.get(session.id))[0]?.status).toBe("completed")
+      expect(yield* llm.calls).toBe(4)
+      expect(result.parts.some((p) => p.type === "text" && p.text.includes(SessionReminders.AVISO_FALLO))).toBe(false)
+    }),
+  )
+
   it.instance("si ignora el cierre termina sin bucle ni otro aviso al volver a pedir loop", () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig()
@@ -776,7 +838,8 @@ it.instance("V28 ronda 4: el generador guarda solo el título final español en 
       sessionID: session.id,
       agent: "build",
       noReply: true,
-      parts: [{ type: "text", text: "responde ok B" }],
+      // Un pedido de varias líneas usa el generador. Para una frase breve gratuita el título se obtiene localmente.
+      parts: [{ type: "text", text: "responde ok B\nMantén las mayúsculas indicadas." }],
     })
     yield* llm.title(
       'Spanish input, so title in Spanish. Message asks to reply "ok B" — keep it short.\n\n<title>Confirmación ok B</title>',

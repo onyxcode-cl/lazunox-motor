@@ -996,3 +996,22 @@ LAZUNOX_MEDIR_USO=1 bun test test/lazunox/uso.test.ts --timeout 30000
 ```
 
 Estas mediciones usan datos sintéticos. Se deben contrastar con tareas completas del banco aislado antes de proyectar un ahorro de tiempo, de memoria o de cuota para el usuario.
+
+## 2026-12-15 · Comprobación de resultados con el mismo modelo
+
+### Instrucciones y contexto
+
+El texto de sistema compacto por defecto pedía detenerse tras editar y al mismo tiempo exigía verificar el resultado. Ahora pide identificar el comportamiento esperado, reproducir el fallo cuando sea posible, comprobar el arreglo y comunicar límites. Se conserva la distinción entre una consulta y una petición de cambios. La política de permisos permanece intacta.
+
+El texto base de `default-compacto.txt` pasó de 3.798 a 2.896 bytes. Es la longitud de esa plantilla, no el total de la petición. La prueba de huellas actualiza solo esa plantilla. Las instrucciones específicas de otras familias y de agentes con texto propio siguen sus rutas habituales. El listado de la carpeta se identifica como una instantánea del primer paso del modelo en el turno. Las herramientas permiten comprobar cambios posteriores sin invalidar el prefijo en cada paso.
+
+### Qué hace el motor ante una verificación fallida
+
+- Al cerrar varias tareas, `todowrite` ejecuta las comprobaciones de los requisitos antes de las de sus dependientes, aunque la lista esté al revés. Si un requisito falla, deja pendientes las tareas afectadas y continúa con las independientes. La lista provisional también respeta esas dependencias si se rechaza un permiso.
+- La herramienta registra los índices de las comprobaciones fallidas en `metadata.verificacionesFallidas`. El motor comprueba la identidad, el criterio y el estado actual de la tarea. Los comandos, los nombres y la salida de las herramientas quedan fuera del mensaje de aviso y de la entrada adicional al revisor.
+- En un turno normal, si el modelo se despide con una comprobación fallida pendiente, se añade un aviso visible y se evita una llamada de cierre que podría cancelar la tarea o repetir el comando. Si la comprobación falla durante el cierre también se añade el aviso. Un nuevo pedido de la persona permite volver a comprobar.
+- En modo objetivo sin comando propio, el revisor textual espera mientras siga pendiente esa comprobación. El modelo recibe el motivo en la continuación prevista, dentro de los límites existentes. Si la persona configuró un comando de objetivo, su resultado conserva prioridad.
+
+Esta regla se aplica a comprobaciones ejecutables del plan dentro del historial disponible. Una búsqueda sin coincidencias, una frase en una salida de terminal o una nota de verificación en texto libre no disparan el control. La comprobación de la calidad final sigue dependiendo de que exista un criterio adecuado para la tarea.
+
+Las pruebas de `test/lazunox/plan-ejecutable.test.ts`, `plan-avance.test.ts` y `objetivo.test.ts` usan sesiones temporales y respuestas controladas. Cubren fallos reales de comandos, dependencias transitivas, rechazo de permiso, corrección posterior y un modelo que afirma éxito antes de que la prueba pase. `prompts-comprobacion.test.ts` y `q12-cache-prefijo.test.ts` comprueban el texto enviado y la estabilidad del contexto.
