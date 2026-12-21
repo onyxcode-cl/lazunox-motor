@@ -1,3 +1,6 @@
+import { SessionReminders } from "./reminders"
+import { Todo } from "./todo"
+import { completeWrittenTask, writtenFiles } from "./todo-files"
 import { Agent } from "@/agent/agent"
 import { conGanchoDeFallo } from "./ganchos-fallo"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -69,6 +72,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const flags = yield* RuntimeFlags.Service
   // Lazunox (4D): opcional para no exigirlo a quien arma esta capa sin instrucciones.
   const instruction = Option.getOrUndefined(yield* Effect.serviceOption(Instruction.Service))
+  // También se usa este resolvedor fuera del bucle de sesión, sin servicio de plan.
+  const todos = Option.getOrUndefined(yield* Effect.serviceOption(Todo.Service))
 
   // Lazunox (4D): tras editar un archivo se adjuntan las reglas por ruta que le corresponden (una vez por turno, con tope).
   const conReglas = Effect.fnUntraced(function* <T extends { output: string }>(
@@ -77,7 +82,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     ctx: Tool.Context,
     result: T,
   ) {
-    if (!instruction || (id !== "edit" && id !== "write" && id !== "apply_patch" && id !== "cuaderno_editar")) return result
+    if (!instruction || (id !== "edit" && id !== "write" && id !== "apply_patch" && id !== "cuaderno_editar"))
+      return result
     const dir = yield* InstanceState.directory
     const archivos =
       id === "apply_patch"
@@ -177,6 +183,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     agent: input.agent,
     permission: input.session.permission,
   })) {
+    if (item.id === "cambiar_modelo" && input.session.parentID) continue
     const schema = ProviderTransform.schema(input.model, ToolJsonSchema.fromTool(item))
     tools[item.id] = tool({
       description: item.description,
@@ -192,7 +199,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             )
             const result = yield* Effect.gen(function* () {
               return yield* conReglas(item.id, args as Record<string, unknown>, ctx, yield* item.execute(args, ctx))
-            }).pipe(conGanchoDeFallo(plugin, { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID ?? "", args }))
+            }).pipe(
+              conGanchoDeFallo(plugin, { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID ?? "", args }),
+            )
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -207,6 +216,22 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
               output,
             )
+            if (
+              todos &&
+              !options.abortSignal?.aborted &&
+              SessionReminders.tracksTodos(input.session, input.agent.name) &&
+              SessionReminders.avisaResultado(item.id, output.metadata)
+            ) {
+              const previous = yield* todos.get(ctx.sessionID)
+              const completed = completeWrittenTask(
+                previous,
+                writtenFiles(item.id, args, output.metadata),
+                ctx.messages,
+              )
+              if (completed) yield* todos.update({ sessionID: ctx.sessionID, todos: completed.todos })
+              const aviso = completed?.notice ?? SessionReminders.avanceEnResultado(previous)
+              if (aviso) output.output += `\n\n${aviso}`
+            }
             if (options.abortSignal?.aborted) {
               yield* input.processor.completeToolCall(options.toolCallId, output)
             }
@@ -471,10 +496,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
   // Lazunox (Ola 7 — 7.3): candado de lectura/escritura por sesión alrededor de cada `execute` (ver paralelismo.ts).
   // Se envuelve al final, en un solo punto: las de solo lectura comparten el candado; el resto es exclusivo y en orden.
-  const conParalelismoSeguro = (mcpLectura: (key: string, args: unknown) => boolean) => {
+  const conParalelismoSeguro = (
+    mcpLectura: (key: string, args: unknown) => boolean,
+    control?: ReadonlyMap<string, MCP.McpTool>,
+  ) => {
     // Lazunox (7.20): último filtro de la política de la organización, para TODAS las herramientas que se arman aquí (registro, MCP directas,
     // recursos MCP, tool_search, mcp_call): lo denegado no se ofrece al modelo y, si lo nombra igual, no existe para el bucle.
-    if (Politica.hayPolitica()) for (const key of Object.keys(tools)) if (Politica.herramientaDenegada(key)) delete tools[key]
+    if (Politica.hayPolitica())
+      for (const key of Object.keys(tools)) if (Politica.herramientaDenegada(key)) delete tools[key]
     for (const [key, def] of Object.entries(tools)) {
       const original = def.execute
       if (!original) continue
@@ -482,9 +511,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       const esquema = bruto && typeof (bruto as { then?: unknown }).then !== "function" ? bruto : undefined
       def.execute = ((rawArgs: unknown, opts: ToolExecutionOptions) => {
         // Lazunox (7.13): la entrada se repara ANTES de ganchos, permisos y candado; lo reparado es lo que se muestra y evalúa.
-        const reparada = esquema && repararActiva() ? repararEntrada(rawArgs, esquema) : undefined
+        // Las entradas de control deben llegar tal cual al validador. Convertir una cadena en una acción sería ambiguo.
+        const reparada = !control?.has(key) && esquema && repararActiva() ? repararEntrada(rawArgs, esquema) : undefined
         // Sin cambios se conserva la MISMA referencia (los ganchos mutan `args` y la herramienta debe verlo).
-        const args = reparada && reparada.cambios.length > 0 ? reparada.valor : rawArgs
+        const preparado = reparada && reparada.cambios.length > 0 ? reparada.valor : rawArgs
+        const diferida = key === ToolSearch.MCP_CALL && isRecord(preparado) ? preparado.tool : undefined
+        const args = typeof diferida === "string" && control?.has(diferida) ? rawArgs : preparado
         return conCandado(input.session.id, esSoloLectura(key) || mcpLectura(key, args), opts.abortSignal, async () =>
           // Lazunox (7.5, nivel 2): con LAZUNOX_SANITIZAR_MODELO=1 la salida de comandos llega al modelo sin secretos.
           resultadoParaElModelo(key, await original(args as never, opts)),
@@ -508,11 +540,17 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       def: source.def,
       source,
     }))
-    const visibleByRules = Permission.visibleTools(Object.fromEntries(entries.map((entry) => [entry.key, entry])), ruleset)
+    const visibleByRules = Permission.visibleTools(
+      Object.fromEntries(entries.map((entry) => [entry.key, entry])),
+      ruleset,
+    )
     const visible = new Set(Object.keys(visibleByRules).filter((key) => input.userTools?.[key] !== false))
-    return { entries, visible, decision: ToolSearch.decide(entries, visible, searchConfig, false) }
+    const control = new Map(
+      entries.filter((e) => e.source.server === "computer" && visible.has(e.key)).map((e) => [e.key, e.source]),
+    )
+    return { entries, visible, control, decision: ToolSearch.decide(entries, visible, searchConfig, false) }
   })
-  const { decision } = yield* catalog()
+  const { decision, control } = yield* catalog()
 
   for (const { key, source: entry } of decision.direct) {
     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
@@ -522,11 +560,15 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, { ...schema, properties: schema.properties ?? {} })
     item.inputSchema = jsonSchema(transformed)
-    item.execute = (args, opts) =>
-      run.promise(
+    item.execute = async (args, opts) => {
+      if (entry.server === "computer" && !isRecord(args)) {
+        throw new Error("No se ejecutó ningún paso. Envía un objeto JSON con los argumentos de la herramienta.")
+      }
+      return run.promise(
         McpInvocar.run({
           key,
           entry,
+          control,
           args: toRecord(args),
           opts,
           ctx: context(args as Record<string, unknown>, opts),
@@ -538,6 +580,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           admiteImagen: input.model.capabilities?.input?.image,
         }),
       )
+    }
     tools[key] = item
   }
 
@@ -552,7 +595,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           type: "object",
           properties: {
             query: { type: "string", description: "Texto libre o `select:nombre1,nombre2` (nombres exactos)." },
-            limit: { type: "integer", minimum: 1, maximum: ToolSearch.MAX_LIMIT, description: "Máximo de resultados (5 por defecto)." },
+            limit: {
+              type: "integer",
+              minimum: 1,
+              maximum: ToolSearch.MAX_LIMIT,
+              description: "Máximo de resultados (5 por defecto).",
+            },
           },
           required: ["query"],
         }),
@@ -593,7 +641,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           type: "object",
           properties: {
             tool: { type: "string", description: "Nombre exacto de la herramienta (del índice de tool_search)." },
-            arguments: { type: "object", description: "Argumentos según el esquema devuelto por tool_search.", additionalProperties: true },
+            arguments: {
+              type: "object",
+              description: "Argumentos según el esquema devuelto por tool_search.",
+              additionalProperties: true,
+            },
           },
           required: ["tool"],
         }),
@@ -621,15 +673,21 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             }
             const entry = found!
             // Lazunox (7.13): los argumentos de la herramienta diferida se reparan con SU esquema.
-            if (repararActiva()) {
+            if (entry.source.server === "computer") {
+              if (params.arguments === null || Object.keys(params).some((k) => k !== "tool" && k !== "arguments")) {
+                fail("No se ejecutó ningún paso. mcp_call solo admite tool y arguments (objeto JSON).")
+              }
+            } else if (repararActiva()) {
               const rep = repararEntrada(callArgs, entry.def.inputSchema)
               if (rep.cambios.length > 0 && isRecord(rep.valor)) callArgs = rep.valor
             }
-            const invalid = ToolSearch.validateArguments(entry.def, callArgs as Record<string, unknown>)
+            const invalid =
+              entry.source.server === "computer" ? undefined : ToolSearch.validateArguments(entry.def, callArgs as Record<string, unknown>)
             if (invalid) fail(`${invalid} Revisa el esquema con tool_search { query: "select:${name}" }.`)
             return yield* McpInvocar.run({
               key: entry.key,
               entry: entry.source,
+              control: now.control,
               args: callArgs as Record<string, unknown>,
               opts: options,
               ctx: context(callArgs as Record<string, unknown>, options),
@@ -656,7 +714,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     const diferida = typeof nombre === "string" ? decision.deferred.find((e) => e.key === nombre) : undefined
     return !!diferida && mcpSoloLectura(diferida.source.def)
   }
-  return conParalelismoSeguro(lecturaMcp)
+  return conParalelismoSeguro(lecturaMcp, control)
 })
 
 function toRecord(value: unknown) {

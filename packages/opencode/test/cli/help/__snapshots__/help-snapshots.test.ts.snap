@@ -44,7 +44,7 @@ Options:
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode attach --help 1`] = `
 "opencode attach <url>
 
-attach to a running opencode server
+attach to a running Lazunox Motor server
 
 Positionals:
   url  http://localhost:4096                                                     [string] [required]
@@ -70,41 +70,53 @@ Options:
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode run --help 1`] = `
 "opencode run [message..]
 
-run opencode with a message
+run Lazunox Motor with a message
 
 Positionals:
   message  message to send                                                     [array] [default: []]
 
 Options:
-  -h, --help         show help                                                             [boolean]
-  -v, --version      show version number                                                   [boolean]
-      --print-logs   print logs to stderr                                                  [boolean]
-      --log-level    log level                  [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
-      --pure         run without external plugins                                          [boolean]
-      --command      the command to run, use message for args                               [string]
-  -c, --continue     continue the last session                                             [boolean]
-  -s, --session      session id to continue                                                 [string]
-      --fork         fork the session before continuing (requires --continue or --session) [boolean]
-      --share        share the session                                                     [boolean]
-  -m, --model        model to use in the format of provider/model                           [string]
-      --agent        agent to use                                                           [string]
-      --format       format: default (formatted) or json (raw JSON events)
+  -h, --help                show help                                                      [boolean]
+  -v, --version             show version number                                            [boolean]
+      --print-logs          print logs to stderr                                           [boolean]
+      --log-level           log level           [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
+      --pure                run without external plugins                                   [boolean]
+      --command             the command to run, use message for args                        [string]
+  -c, --continue            continue the last session                                      [boolean]
+  -s, --session             session id to continue                                          [string]
+      --fork                fork the session before continuing (requires --continue or --session)
+                                                                                           [boolean]
+      --share               share the session                                              [boolean]
+  -m, --model               model to use in the format of provider/model                    [string]
+      --agent               agent to use                                                    [string]
+      --format              format: default (formatted) or json (raw JSON events)
                                           [string] [choices: "default", "json"] [default: "default"]
-  -f, --file         file(s) to attach to message                                            [array]
-      --title        title for the session (uses truncated prompt if no value provided)     [string]
-      --attach       attach to a running opencode server (e.g., http://localhost:4096)      [string]
-  -p, --password     basic auth password (defaults to OPENCODE_SERVER_PASSWORD)             [string]
-  -u, --username     basic auth username (defaults to OPENCODE_SERVER_USERNAME or 'opencode')
+  -f, --file                file(s) to attach to message                                     [array]
+      --title               title for the session (uses truncated prompt if no value provided)
                                                                                             [string]
-      --dir          directory to run in, path on remote server if attaching                [string]
-      --port         port for the local server (defaults to random port if no value provided)
+      --attach              attach to a running Lazunox Motor server (e.g., http://localhost:4096)
+                                                                                            [string]
+  -p, --password            basic auth password (defaults to OPENCODE_SERVER_PASSWORD)      [string]
+  -u, --username            basic auth username (defaults to OPENCODE_SERVER_USERNAME or 'opencode')
+                                                                                            [string]
+      --dir                 directory to run in, path on remote server if attaching         [string]
+      --port                port for the local server (defaults to random port if no value provided)
                                                                                             [number]
-      --variant      model variant (provider-specific reasoning effort, e.g., high, max, minimal)
-                                                                                            [string]
-      --thinking     show thinking blocks                                                  [boolean]
-  -i, --interactive  run in direct interactive split-footer mode          [boolean] [default: false]
-      --auto         auto-approve permissions that are not explicitly denied (dangerous!)
-                                                                          [boolean] [default: false]"
+      --variant             model variant (provider-specific reasoning effort, e.g., high, max,
+                            minimal)                                                        [string]
+      --thinking            show thinking blocks                                           [boolean]
+  -i, --interactive         run in direct interactive split-footer mode   [boolean] [default: false]
+      --auto                auto-approve permissions that are not explicitly denied (dangerous!)
+                                                                          [boolean] [default: false]
+      --json-schema         archivo con un esquema JSON: la respuesta final debe validar contra él
+                            (si no, sale con código 3)                                      [string]
+      --max-steps           corta el bucle del agente tras N pasos (código de salida 4)     [number]
+      --presupuesto-tokens  corta al superar N tokens (entrada + salida) acumulados (código de
+                            salida 5)                                                       [number]
+      --permisos            ninguno: lo que preguntaría se NIEGA (nunca espera una aprobación)
+                                                                       [string] [choices: "ninguno"]
+      --informe             archivo donde dejar el informe JSON final (tokens, pasos, herramientas,
+                            tiempo y motivo del fin)                                        [string]"
 `;
 
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode debug --help 1`] = `
@@ -173,7 +185,7 @@ Options:
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode upgrade --help 1`] = `
 "opencode upgrade [target]
 
-upgrade opencode to the latest or a specific version
+show how to update Lazunox Motor
 
 Positionals:
   target  version to upgrade to, for ex '0.1.48' or 'v0.1.48'                               [string]
@@ -186,13 +198,13 @@ Options:
       --pure        run without external plugins                                           [boolean]
   -m, --method      installation method to use
                           [string] [choices: "curl", "npm", "pnpm", "bun", "brew", "choco", "scoop"]
-      --major       upgrade to OpenCode 2 and remove OpenCode 1                            [boolean]"
+      --major       show guidance for a major engine update                                [boolean]"
 `;
 
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode uninstall --help 1`] = `
 "opencode uninstall
 
-uninstall opencode and remove all related files
+uninstall the Lazunox Motor CLI and remove its local files
 
 Options:
   -h, --help         show help                                                             [boolean]
@@ -209,7 +221,7 @@ Options:
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode serve --help 1`] = `
 "opencode serve
 
-starts a headless opencode server
+start the Lazunox Motor server without an interface
 
 Options:
   -h, --help         show help                                                             [boolean]
@@ -229,7 +241,7 @@ Options:
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode web --help 1`] = `
 "opencode web
 
-start opencode server and open web interface
+start the Lazunox Motor server and open the web interface
 
 Options:
   -h, --help         show help                                                             [boolean]
@@ -335,7 +347,7 @@ Options:
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode pr --help 1`] = `
 "opencode pr <number>
 
-fetch and checkout a GitHub PR branch, then run opencode
+check out a GitHub PR branch, then run Lazunox Motor
 
 Positionals:
   number  PR number to checkout                                                  [number] [required]
@@ -490,7 +502,7 @@ exports[`opencode CLI help-text snapshots every documented command emits stable 
 log in to a provider
 
 Positionals:
-  url  opencode auth provider                                                               [string]
+  url  provider for the authentication command                                              [string]
 
 Options:
   -h, --help        show help                                                              [boolean]

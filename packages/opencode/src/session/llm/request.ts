@@ -12,6 +12,7 @@ import type { Provider } from "@/provider/provider"
 import { ProviderTransform } from "@/provider/transform"
 import { SystemPrompt } from "../system"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { ProviderHeaders } from "@opencode-ai/core/provider-headers"
 import { Effect, Record } from "effect"
 import { jsonSchema, tool as aiTool, type ModelMessage, type Tool } from "ai"
 import type { Plugin } from "@/plugin"
@@ -57,9 +58,13 @@ const mergeOptions = (target: Record<string, any>, source: Record<string, any> |
 
 export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: PrepareInput) {
   const isOpenaiOauth = input.provider.id === "openai" && input.auth?.type === "oauth"
+  // Sin instancia (pruebas o usos sin carpeta) el piso de la configuración queda vacío.
+  const directory = (yield* InstanceRef)?.directory
   const system = [
     [
-      ...(input.agent.prompt ? [input.agent.prompt] : SystemPrompt.provider(input.model)),
+      ...(input.agent.prompt
+        ? [agentPrompt(input, input.agent.prompt, directory)]
+        : SystemPrompt.provider(input.model)),
       ...input.system,
       ...(input.user.system ? [input.user.system] : []),
     ]
@@ -148,8 +153,6 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     },
   )
 
-  // Sin instancia (pruebas o usos sin carpeta) no hay carpeta: el piso de la config queda vacío, como en lazunox.15.
-  const directory = (yield* InstanceRef)?.directory
   const tools = resolveTools({ ...input, directory })
   // Codex parity: OpenAI Responses-family providers hardcode `strict: false`
   // on every function tool so MCP-sourced and dynamic schemas that don't
@@ -179,9 +182,13 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     })
   }
 
-  const opencodeProjectID = input.model.providerID.startsWith("opencode")
-    ? (yield* InstanceState.context).project.id
-    : undefined
+  const identity = ProviderHeaders.identification({
+    providerID: input.model.providerID,
+    projectID: input.model.providerID.startsWith("opencode") ? (yield* InstanceState.context).project.id : "",
+    sessionID: input.sessionID,
+    requestID: input.user.id,
+    client: input.flags.client,
+  })
 
   return {
     system,
@@ -192,14 +199,9 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     headers: {
       "x-opencode-session-id": input.sessionID,
       ...(input.parentSessionID ? { "x-opencode-parent-session-id": input.parentSessionID } : {}),
+      ...identity,
       ...(input.model.providerID.startsWith("opencode")
-        ? {
-            ...(opencodeProjectID ? { "x-opencode-project": opencodeProjectID } : {}),
-            "x-opencode-session": input.sessionID,
-            "x-opencode-request": input.user.id,
-            "x-opencode-client": input.flags.client,
-            "User-Agent": USER_AGENT,
-          }
+        ? {}
         : {
             "x-session-affinity": recorteActivo("cache") ? (input.parentSessionID ?? input.sessionID) : input.sessionID,
             "X-Session-Id": recorteActivo("cache") ? (input.parentSessionID ?? input.sessionID) : input.sessionID,
@@ -212,13 +214,44 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   }
 })
 
+// Solo la app marca un turno de video. Nunca se buscan delimitadores en el historial ni en las instrucciones del pedido.
+function agentPrompt(input: PrepareInput, prompt: string, directory?: string) {
+  const marker = "<!-- produccion-video -->"
+  const system = input.user.system
+  if (
+    input.agent.name !== "chat" ||
+    !system?.endsWith(marker) ||
+    system.indexOf(marker) !== system.length - marker.length
+  )
+    return prompt
+
+  const open = "<manual-documentos>"
+  const close = "</manual-documentos>"
+  const start = prompt.indexOf(open)
+  const end = prompt.indexOf(close)
+  if (
+    start < 0 ||
+    end <= start + open.length ||
+    start !== prompt.lastIndexOf(open) ||
+    end !== prompt.lastIndexOf(close)
+  )
+    return prompt
+
+  // Comprobar las herramientas efectivas sin mover la resolución definitiva por delante de los plugins.
+  const tools = resolveTools({ ...input, directory })
+  if (!tools.video_cuadros || !tools.video_render) return prompt
+  return prompt.slice(0, start) + prompt.slice(end + close.length)
+}
+
 // Lazunox (P02): orden determinista por nombre (puntos de código, sin depender del idioma del sistema)
 // para que la lista de herramientas, también las MCP, serialice igual en pasos consecutivos.
 export function ordenarHerramientas<T>(tools: Record<string, T>): Record<string, T> {
   return Object.fromEntries(Object.entries(tools).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
 }
 
-function resolveTools(input: Pick<PrepareInput, "tools" | "agent" | "permission" | "user"> & { readonly directory?: string }) {
+function resolveTools(
+  input: Pick<PrepareInput, "tools" | "agent" | "permission" | "user"> & { readonly directory?: string },
+) {
   // Lazunox (B1): mismo `Permission.efectivo` que usa `ask`, para que lo que se oculta y lo que se rechaza coincidan.
   const disabled = Permission.disabled(
     Object.keys(input.tools),

@@ -51,6 +51,15 @@ describe("OpenAI Chat route", () => {
     }),
   )
 
+  it.effect("keeps compatible-only reasoning efforts out of OpenAI Chat", () =>
+    Effect.gen(function* () {
+      const error = yield* LLMClient.prepare(
+        LLM.updateRequest(request, { providerOptions: { openai: { reasoningEffort: "max" } } }),
+      ).pipe(Effect.flip)
+      expect(error.message).toContain("does not support reasoning effort max")
+    }),
+  )
+
   it.effect("lowers chronological system updates to escaped user wrappers in order", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare<OpenAIChat.OpenAIChatBody>(

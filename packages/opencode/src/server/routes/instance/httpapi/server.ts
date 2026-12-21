@@ -30,6 +30,7 @@ import { ProviderAuth } from "@/provider/auth"
 import { Provider } from "@/provider/provider"
 import { Question } from "@/question"
 import { SessionCompaction } from "@/session/compaction"
+import { PausaCompactacion } from "@/session/pausa-compactacion"
 import { Instruction } from "@/session/instruction"
 import { LLM } from "@/session/llm"
 import { SessionProcessor } from "@/session/processor"
@@ -247,6 +248,7 @@ const app = LayerNode.group([
   SessionRunState.node,
   SessionProcessor.node,
   SessionCompaction.node,
+  PausaCompactacion.node,
   SessionRevert.node,
   SessionSummary.node,
   SessionTurnos.node,

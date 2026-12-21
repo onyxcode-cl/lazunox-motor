@@ -1,0 +1,1 @@
+Tras el último cambio y antes de terminar, usa la herramienta de comprobación más específica disponible y permitida. Si falla, corrige y vuelve a comprobar. Si no puedes comprobar, dilo.

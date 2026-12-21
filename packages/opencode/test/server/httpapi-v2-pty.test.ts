@@ -15,7 +15,12 @@ import { disposeAllInstances, tmpdir, tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
 const context = Context.empty() as Context.Context<unknown>
-const testPty = process.platform === "win32" ? test.skip : test
+// El plazo por defecto de bun (5 s) es menor que las esperas internas de estas pruebas (sondeo de hasta 20 s y
+// 5 s por mensaje del websocket). Arrancar la instancia (y cargar el plugin) cuesta de 0,5 s a 4 s en una máquina
+// cargada, así que el plazo propio debe cubrir arranque + espera interna. Las esperas siguen siendo por condición.
+const PTY_TIMEOUT = 30_000
+const testPty = (name: string, fn: () => Promise<unknown>) =>
+  process.platform === "win32" ? test.skip(name, fn) : test(name, fn, PTY_TIMEOUT)
 
 function request(route: string, directory: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers)
@@ -173,11 +178,27 @@ describe("v2 pty HttpApi", () => {
         )
         expect(removed.status).toBe(204)
       }),
+    PTY_TIMEOUT,
   )
   ;(process.platform === "win32" ? effectIt.live.skip : effectIt.live)(
     "applies plugin shell environment before forced PTY values",
     () =>
       Effect.gen(function* () {
+        // Con un plugin configurado, la instancia instala `@opencode-ai/plugin` con npm y la creación del PTY espera
+        // esa instalación (config.waitForDependencies). Contra el registro real tarda de 3 s a más de 30 s según la red
+        // (71 s con el registro inalcanzable) y esta prueba trata del entorno del shell, no de npm: se apunta npm a un
+        // puerto local cerrado sin reintentos, de modo que la instalación falla al instante y no depende de la red.
+        const npmEnv = { npm_config_registry: "http://127.0.0.1:9/", npm_config_fetch_retries: "0" }
+        const previous = Object.fromEntries(Object.keys(npmEnv).map((key) => [key, process.env[key]]))
+        for (const [key, value] of Object.entries(npmEnv)) if (value !== undefined) process.env[key] = value
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const [key, value] of Object.entries(previous)) {
+              if (value === undefined) delete process.env[key]
+              else process.env[key] = value
+            }
+          }),
+        )
         const dir = yield* tmpdirScoped({ git: true, config: { formatter: false, lsp: false } })
         const plugin = path.join(dir, "plugin.ts")
         const cwd = path.join(dir, "child")
@@ -246,5 +267,6 @@ describe("v2 pty HttpApi", () => {
         yield* write(new Socket.CloseEvent(1000, "done")).pipe(Effect.catch(() => Effect.void))
         yield* HttpClientRequest.delete(`/api/pty/${info.id}`).pipe(directoryHeader(dir), HttpClient.execute)
       }),
+    PTY_TIMEOUT,
   )
 })

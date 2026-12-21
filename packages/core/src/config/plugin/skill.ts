@@ -1,6 +1,6 @@
 export * as ConfigSkillPlugin from "./skill"
 
-import { define } from "../../plugin/internal"
+import { define } from "../../plugin/definition"
 import path from "path"
 import { Effect } from "effect"
 import { Config } from "../../config"

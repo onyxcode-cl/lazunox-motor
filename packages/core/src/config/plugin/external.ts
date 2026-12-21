@@ -12,7 +12,7 @@ import { Global } from "../../global"
 import { FSUtil } from "../../fs-util"
 import { Location } from "../../location"
 import { Npm } from "../../npm"
-import { define } from "../../plugin/internal"
+import { define } from "../../plugin/definition"
 import { PluginPromise } from "../../plugin/promise"
 
 const PluginModule = Schema.Struct({

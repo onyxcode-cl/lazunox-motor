@@ -1,8 +1,11 @@
+# Lazunox
+
+For changes to the engine, search [the change map](MAPA-DE-CAMBIOS.md) for the feature and its tests. Read the relevant row first. See `LAZUNOX.md` for fork history. Run engine tests from `packages/opencode`. Desktop UI and the pinned runtime binaries live in a separate repository.
+
 - To regenerate the legacy JavaScript SDK, run `./packages/sdk/js/script/build.ts`.
 - After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client`. Do not edit `src/generated` or `src/generated-effect` directly.
 - Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk-next` composes Client, Core, and Server.
-- The default branch in this repo is `dev`.
-- Local `main` ref may not exist; use `dev` or `origin/dev` for diffs.
+- Upstream uses `dev`. This fork can have different refs. Check `git branch -avv` and compare with the actual base of your branch.
 
 ## Branch Names
 

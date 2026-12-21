@@ -1,14 +1,38 @@
-import { Effect } from "effect"
+import { ProjectCopy } from "@opencode-ai/schema/project-copy"
+import { Effect, Schema } from "effect"
 import { AbsolutePath } from "../schema"
-import { Git } from "../git"
-import { DirectoryUnavailableError, StrategyID, type ListEntry, type Strategy } from "./copy"
+import type { Git } from "../git"
+
+export const ListEntry = Schema.Struct({
+  directory: AbsolutePath,
+  type: Schema.Literals(["root", "copy"]),
+}).annotate({ identifier: "ProjectCopy.ListEntry" })
+export type ListEntry = typeof ListEntry.Type
+
+export class DirectoryUnavailableError extends Schema.TaggedErrorClass<DirectoryUnavailableError>()(
+  "ProjectCopy.DirectoryUnavailableError",
+  { directory: AbsolutePath },
+) {}
+
+export interface Strategy {
+  readonly id: ProjectCopy.StrategyID
+  readonly create: (input: {
+    sourceDirectory: AbsolutePath
+    directory: AbsolutePath
+  }) => Effect.Effect<ProjectCopy.Copy, Git.WorktreeError | DirectoryUnavailableError>
+  readonly remove: (input: {
+    directory: AbsolutePath
+    force: boolean
+  }) => Effect.Effect<void, Git.WorktreeError | DirectoryUnavailableError>
+  readonly list: (directory: AbsolutePath) => Effect.Effect<ListEntry[], Git.WorktreeError | DirectoryUnavailableError>
+}
 
 export function makeGitWorktreeStrategy(input: {
   git: Git.Interface
   canonical: (directory: AbsolutePath) => Effect.Effect<AbsolutePath, DirectoryUnavailableError>
 }) {
   return {
-    id: StrategyID.make("git_worktree"),
+    id: ProjectCopy.StrategyID.make("git_worktree"),
     create: Effect.fn("ProjectCopy.GitWorktree.create")(function* (options) {
       const repository = yield* input.git.repo.discover(options.sourceDirectory)
       if (!repository) return yield* new DirectoryUnavailableError({ directory: options.sourceDirectory })

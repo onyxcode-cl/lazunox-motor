@@ -3883,6 +3883,28 @@ describe("ProviderTransform.reasoningVariants", () => {
     expect(ProviderTransform.reasoningVariants(model([]), target("@ai-sdk/openai"))).toEqual({})
   })
 
+  test("offers explicit non-thinking on Go DeepSeek Flash without overriding the catalog or other providers", () => {
+    const go = { ...target("@ai-sdk/openai-compatible", "deepseek-v4.1-flash"), providerID: "opencode-go" }
+    const catalog = model([{ type: "effort", values: ["low", "high", "max"] }])
+    const expected = {
+      low: { reasoningEffort: "low" },
+      high: { reasoningEffort: "high" },
+      max: { reasoningEffort: "max" },
+    }
+    expect(ProviderTransform.reasoningVariants(catalog, go)).toEqual({
+      ...expected,
+      none: { thinking: { type: "disabled" } },
+    })
+    expect(ProviderTransform.reasoningVariants(catalog, { ...go, providerID: "opencode" })).toEqual(expected)
+    expect(ProviderTransform.reasoningVariants(catalog, { ...go, api: { ...go.api, id: "mimo-v2.6-flash" } })).toEqual(
+      expected,
+    )
+    expect(ProviderTransform.reasoningVariants(model([]), go)).toEqual({})
+    expect(ProviderTransform.reasoningVariants(model([{ type: "effort", values: [null] }]), go)).toEqual({
+      none: { reasoningEffort: "none" },
+    })
+  })
+
   test.each([
     ["@openrouter/ai-sdk-provider", { reasoning: { effort: "high" } }],
     ["@ai-sdk/anthropic", { thinking: { type: "adaptive" }, effort: "high" }, "claude-opus-4-6"],

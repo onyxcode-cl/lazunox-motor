@@ -27,7 +27,7 @@ const scope = Effect.fnUntraced(function* () {
 // remap(root) rewrites any path under Global.Path.data to live under `root` instead.
 // Used by remappedFs to build an FSUtil that Storage thinks is the real global
 // data dir but actually targets a tmp dir — letting migration tests stage legacy layouts.
-// NOTE: only the 6 methods below are intercepted. If Storage starts using a different
+// NOTE: only the methods below are intercepted. If Storage starts using a different
 // FSUtil method that touches Global.Path.data, add it here.
 function remap(root: string, file: string) {
   if (file === Global.Path.data) return root
@@ -45,6 +45,9 @@ function remappedFs(root: string) {
         isDir: (file) => fs.isDir(remap(root, file)),
         readJson: (file) => fs.readJson(remap(root, file)),
         writeWithDirs: (file, content, mode) => fs.writeWithDirs(remap(root, file), content, mode),
+        ensureDir: (file) => fs.ensureDir(remap(root, file)),
+        writeFileString: (file, content, opts) => fs.writeFileString(remap(root, file), content, opts),
+        rename: (from, to) => fs.rename(remap(root, from), remap(root, to)),
         readFileString: (file) => fs.readFileString(remap(root, file)),
         remove: (file) => fs.remove(remap(root, file)),
         glob: (pattern, options) =>
@@ -61,6 +64,22 @@ const remappedStorage = (root: string) =>
   Layer.fresh(LayerNode.compile(Storage.node, [[FSUtil.node, remappedFs(root)]]))
 
 describe("Storage", () => {
+  it.live("a private record replaces earlier content with the requested permissions", () =>
+    Effect.gen(function* () {
+      const { root, svc } = yield* scope()
+      const fs = yield* FSUtil.Service
+      const key = [...root, "local"]
+      yield* svc.write(key, { v: 1 })
+      yield* svc.write(key, { v: 2 }, 0o600)
+      expect(yield* svc.read(key)).toEqual({ v: 2 })
+      expect(yield* fs.readDirectory(path.join(dir, ...root))).toEqual(["local.json"])
+      if (process.platform !== "win32") {
+        const file = yield* fs.stat(path.join(dir, ...key) + ".json")
+        expect(file.mode & 0o777).toBe(0o600)
+      }
+    }),
+  )
+
   it.live("round-trips JSON content", () =>
     Effect.gen(function* () {
       const { root, svc } = yield* scope()

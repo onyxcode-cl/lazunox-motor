@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { testRender } from "@opentui/solid"
-import { onMount } from "solid-js"
+import { onMount, type JSX } from "solid-js"
 import { ArgsProvider } from "../../../../src/context/args"
 import { KVProvider, useKV } from "../../../../src/context/kv"
 import { ProjectProvider, useProject } from "../../../../src/context/project"
@@ -12,9 +12,9 @@ import { createEventSource, createFetch, type FetchHandler, directory } from "..
 import { TestTuiContexts } from "../../../fixture/tui-environment"
 export { createEventSource, createFetch, directory, eventSource, json, worktree } from "../../../fixture/tui-sdk"
 
-export async function wait(fn: () => boolean, timeout = 2000) {
+export async function wait(fn: () => boolean | Promise<boolean>, timeout = 2000) {
   const start = Date.now()
-  while (!fn()) {
+  while (!(await fn())) {
     if (Date.now() - start > timeout) throw new Error("timed out waiting for condition")
     await Bun.sleep(10)
   }
@@ -22,7 +22,7 @@ export async function wait(fn: () => boolean, timeout = 2000) {
 
 type Ctx = { kv: ReturnType<typeof useKV>; project: ReturnType<typeof useProject>; sync: ReturnType<typeof useSync> }
 
-export async function mount(override?: FetchHandler, state?: string) {
+export async function mount(override?: FetchHandler, state?: string, render?: () => JSX.Element) {
   const calls = createFetch(override)
   const events = createEventSource()
   let sync!: ReturnType<typeof useSync>
@@ -41,7 +41,7 @@ export async function mount(override?: FetchHandler, state?: string) {
       kv = ctx.kv
       done()
     })
-    return <box />
+    return render ? render() : <box />
   }
 
   const app = await testRender(() => (

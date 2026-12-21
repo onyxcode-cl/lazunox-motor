@@ -71,6 +71,32 @@ describe("7.21 imagen", () => {
     expect(out.output).toContain("no admite imágenes")
     expect(rutaEn(out.output)).toBeDefined()
   })
+  for (const key of ["video_cuadros", "video_render"]) {
+    test(`${key} da un solo aviso al modelo sin visión y conserva las mediciones y los archivos`, async () => {
+      const text = JSON.stringify({ composicion: "index.html", movimiento: 0.32, avisos: ["Contraste bajo"] })
+      const image = { type: "image", mimeType: "image/png", data: b64(png(2000)) }
+      const content = [{ type: "text", text }, image, image]
+      const out = await correr(content, { key, admiteImagen: false })
+      expect(out.attachments).toHaveLength(0)
+      expect(out.metadata.lazunoxBinarios).toHaveLength(2)
+      expect(out.output).toContain(text)
+      expect(out.output.match(/no recibe los cuadros/g)).toHaveLength(1)
+      expect(out.output).not.toContain("Ábrelo")
+      expect(out.output).not.toContain(image.data)
+      const visual = await correr(content, { key, admiteImagen: true })
+      expect(visual.attachments).toHaveLength(2)
+      expect(visual.output).not.toContain("no recibe los cuadros")
+      process.env.LAZUNOX_MCP_BINARIOS = "0"
+      const sinArchivos = await correr(content, { key, admiteImagen: false })
+      expect(sinArchivos.attachments).toHaveLength(0)
+      expect(sinArchivos.output).toEqual(out.output)
+    })
+  }
+  test("una exportación sin cuadros conserva el resultado y no sugiere repetirla", async () => {
+    const text = JSON.stringify({ ruta: "demo.mp4", bytes: 48_000 })
+    const out = await correr([{ type: "text", text }], { key: "video_render", admiteImagen: false })
+    expect(out.output).toBe(text)
+  })
   test("el tipo se comprueba: bytes que no son PNG se guardan como .bin y no se adjuntan", async () => {
     const out = await correr([{ type: "image", mimeType: "image/png", data: b64(Buffer.from("<script>alert(1)</script>")) }])
     expect(out.attachments.length).toBe(0)

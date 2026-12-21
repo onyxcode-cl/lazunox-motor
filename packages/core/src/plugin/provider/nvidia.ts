@@ -1,5 +1,5 @@
 import { Effect } from "effect"
-import { define } from "../internal"
+import { define } from "../definition"
 
 export const NvidiaPlugin = define({
   id: "nvidia",

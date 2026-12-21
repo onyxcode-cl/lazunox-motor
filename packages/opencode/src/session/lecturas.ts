@@ -3,7 +3,8 @@
 // anterior se responde con una línea corta SOLO si la lectura anterior sigue visible en el contexto del modelo
 // (la parte existe en los mensajes de la llamada, está completada y no fue podada). Al compactar o rebobinar esos
 // mensajes desaparecen del contexto, así que la comprobación de visibilidad ya cubre esos casos; `vaciar` además
-// borra el mapa por si el integrador quiere conectarlo a esos eventos.
+// borra el mapa por si el integrador quiere conectarlo a esos eventos. Al reanudar en otro proceso, `recuperar`
+// permite usar una salida completa idéntica que siga visible, sin depender de este mapa en memoria.
 import { createHash } from "crypto"
 import fs from "fs"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -45,6 +46,27 @@ export function vaciar(sessionID: string) {
 
 export function anterior(sessionID: string, ruta: string): Lectura | undefined {
   return sesiones.get(sessionID)?.rutas.get(ruta)
+}
+
+// El CLI reanuda sesiones en procesos nuevos. Solo se recupera una salida idéntica, nunca una referencia podada.
+export function recuperar(messages: SessionV1.WithParts[], output: string, h: string): Lectura | undefined {
+  const partes = messages
+    .flatMap((m) => m.parts)
+    .filter((p): p is SessionV1.ToolPart => p.type === "tool" && p.tool === "read")
+    .filter(
+      (p) =>
+        p.state.status === "completed" &&
+        !p.state.input.offset &&
+        p.state.input.limit === undefined &&
+        p.state.output.includes("<type>file</type>"),
+    )
+  const index = partes.findLastIndex(
+    (p) => p.state.status === "completed" && !p.state.time.compacted && p.state.output === output,
+  )
+  const previa = partes[index]
+  if (!previa) return
+  // Sin el contador del proceso anterior, el ordinal se reconstruye de las lecturas del historial disponible.
+  return { hash: h, callID: previa.callID, numero: index + 1 }
 }
 
 /** Lazunox (6.7): solo con LAZUNOX_AVISOS_CAMBIOS=1 se guarda mtime/tamaño/hash de bytes de cada lectura. */

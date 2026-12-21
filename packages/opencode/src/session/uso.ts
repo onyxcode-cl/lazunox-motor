@@ -194,7 +194,8 @@ const MAX_POR_PASO = 200
 
 /** Calcula el uso de una sesión y de todas sus sesiones hijas (ayudantes), a cualquier profundidad. */
 export const calcular = Effect.fn("SessionUso.calcular")(function* (sessions: Session.Interface, sessionID: SessionID) {
-  const propia = pasosDe(yield* sessions.messages({ sessionID }))
+  const pasos = (id: SessionID) => sessions.messages({ sessionID: id, partType: "step-finish" }).pipe(Effect.map(pasosDe))
+  const propia = yield* pasos(sessionID)
   const sesion = resumir(propia)
   const ayudantes: Ayudante[] = []
   const vistos = new Set<string>([String(sessionID)])
@@ -206,7 +207,7 @@ export const calcular = Effect.fn("SessionUso.calcular")(function* (sessions: Se
         if (vistos.has(String(hija.id)) || ayudantes.length >= MAX_AYUDANTES) continue
         vistos.add(String(hija.id))
         siguiente.push(hija.id)
-        const r = resumir(pasosDe(yield* sessions.messages({ sessionID: hija.id }).pipe(Effect.orElseSucceed(() => [] as SessionV1.WithParts[]))))
+        const r = resumir(yield* pasos(hija.id).pipe(Effect.orElseSucceed(() => [])))
         ayudantes.push({
           sessionID: String(hija.id),
           titulo: hija.title,

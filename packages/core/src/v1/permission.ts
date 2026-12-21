@@ -31,3 +31,5 @@ export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("Per
 }) {}
 
 export type Error = DeniedError | RejectedError | CorrectedError
+
+export class InvalidRulesError extends Schema.TaggedErrorClass<InvalidRulesError>()("Permission.InvalidRulesError", { message: Schema.String }) {}

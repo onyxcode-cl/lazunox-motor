@@ -26,11 +26,12 @@ import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/l
 import { Reference } from "@opencode-ai/core/reference"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Comprension } from "./comprension"
+import { Ritmo } from "./ritmo"
 import { MCP } from "@/mcp"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 
 export function provider(model: Provider.Model) {
-  return base(model).map((text) => Comprension.agregarLineas(text))
+  return base(model).map((text) => Ritmo.agregar(Comprension.agregarLineas(text), model.api.id))
 }
 
 function base(model: Provider.Model) {
@@ -48,6 +49,9 @@ function base(model: Provider.Model) {
     return [PROMPT_GPT]
   }
   if (model.api.id.includes("gemini-")) return [PROMPT_GEMINI]
+  // Ensayo acotado a la versión medida. El prompt especializado sigue siendo el predeterminado.
+  if (model.api.id === "claude-haiku-5-5" && process.env.LAZUNOX_HAIKU_COMPACTO === "1" && recorteActivo("sistema"))
+    return [PROMPT_DEFAULT_COMPACTO]
   if (model.api.id.includes("claude")) return [PROMPT_ANTHROPIC]
   if (model.api.id.toLowerCase().includes("trinity")) return [PROMPT_TRINITY]
   if (
@@ -154,7 +158,12 @@ const layer = Layer.effect(
               ? [`  Temporary directory (exists, pre-approved for external directory access): ${Global.Path.tmp}`]
               : []),
             `  Today's date: ${stableDate()}`,
-            ...(preview === undefined ? [] : [preview]),
+            ...(preview === undefined
+              ? []
+              : [
+                  "  Directory snapshot taken at this model's first step in this turn. It may include files you created earlier. Verify later changes with tools before relying on this list.",
+                  preview,
+                ]),
             `</env>`,
           ].join("\n"),
           references.length === 0

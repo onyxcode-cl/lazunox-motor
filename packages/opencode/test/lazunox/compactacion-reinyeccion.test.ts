@@ -7,8 +7,10 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
 import { Plugin } from "../../src/plugin"
@@ -19,6 +21,8 @@ import { MessageV2 } from "../../src/session/message-v2"
 import { SessionSummary } from "../../src/session/summary"
 import { Session as SessionNs } from "@/session/session"
 import { Todo } from "@/session/todo"
+import { TodoWriteTool } from "@/tool/todo"
+import { Truncate } from "@/tool/truncate"
 import { TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { assistantMsg, cfg, createModel, llm, plano, reply, userMsg, wide } from "./compactacion-util"
@@ -54,6 +58,12 @@ const env = AppNodeBuilder.build(
     Database.node,
     EventV2Bridge.node,
     CrossSpawnSpawner.node,
+    FSUtil.node,
+    Truncate.node,
+    Config.node,
+    RuntimeFlags.node,
+    Plugin.node,
+    Agent.node,
     Todo.node,
     BackgroundJob.node,
   ]),
@@ -271,6 +281,86 @@ describe("reinyección <contexto-vigente> tras compactar", () => {
         // El bloque viejo se oculta junto con su compactación: solo hay uno visible en la petición.
         const texto = JSON.stringify(yield* MessageV2.toModelMessagesEffect(yield* MessageV2.filterCompactedEffect(session.id), modelo))
         expect(texto.split("<contexto-vigente>").length - 1).toBe(1)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "verificar sobrevive a dos compactaciones sin aparecer en los resúmenes y se ejecuta al cerrar sin repetir el campo",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const sessions = yield* SessionNs.Service
+        const todos = yield* Todo.Service
+        const session = yield* sessions.create({})
+        const toolInfo = yield* TodoWriteTool
+        const tool = yield* toolInfo.init()
+        const inicial = yield* userMsg(session.id, "Prepara la tarea y conserva su comprobación")
+        const permisos: string[] = []
+        const ctx = {
+          sessionID: session.id,
+          messageID: inicial.id,
+          agent: "build",
+          abort: AbortSignal.any([]),
+          messages: [],
+          metadata: () => Effect.void,
+          ask: (req: { permission: string }) =>
+            Effect.sync(() => {
+              permisos.push(req.permission)
+            }),
+        }
+        // `echo` y la redirección funcionan en sh, PowerShell y cmd; no se necesita un ejecutable de prueba.
+        const tarea = { id: "verificacion-v25", content: "Comprobar el resultado", status: "pending", priority: "medium" }
+        const verificar = "$ echo verificacion-v25 > verificacion-v25.txt"
+        const guardado = yield* tool.execute({ todos: [{ ...tarea, verificar }] }, ctx)
+        const antiguo = yield* assistantMsg(session.id, inicial.id, {
+          tools: [
+            { tool: "todowrite", input: { todos: [{ ...tarea, verificar }] }, output: guardado.output, metadata: guardado.metadata },
+          ],
+        })
+        yield* userMsg(session.id, "Continúa con la tarea")
+        const primera = yield* compactar(session.id)
+        expect(primera.bloque?.text).toContain("verificar")
+        expect(primera.bloque?.text).toContain("echo verificacion-v25")
+        expect(Buffer.byteLength(primera.bloque!.text)).toBeLessThanOrEqual(BLOQUE_MAX_BYTES)
+        const visibles = yield* MessageV2.filterCompactedEffect(session.id)
+        expect(visibles.map((m) => m.info.id)).not.toContain(inicial.id)
+        expect(visibles.map((m) => m.info.id)).not.toContain(antiguo.id)
+
+        // La actualización posterior al resumen ya no trae el campo: debe conservarse en la lista durable.
+        const siguiente = yield* userMsg(session.id, "Empieza la tarea")
+        const actualizado = yield* tool.execute(
+          { todos: [{ ...tarea, status: "in_progress" }] },
+          { ...ctx, messageID: siguiente.id },
+        )
+        yield* assistantMsg(session.id, siguiente.id, { text: actualizado.output })
+        expect(actualizado.output).not.toContain("echo verificacion-v25")
+        expect((yield* todos.get(session.id))[0]?.verificar).toBe(verificar)
+
+        const segunda = yield* compactar(session.id)
+        expect(segunda.bloque?.text).toContain("echo verificacion-v25")
+        expect(Buffer.byteLength(segunda.bloque!.text)).toBeLessThanOrEqual(BLOQUE_MAX_BYTES)
+        const finales = yield* MessageV2.filterCompactedEffect(session.id)
+        expect(finales.map((m) => m.info.id)).not.toContain(primera.parent)
+        expect(finales.map((m) => m.info.id)).not.toContain(antiguo.id)
+        const resumenes = (yield* sessions.messages({ sessionID: session.id }))
+          .filter((m) => m.info.role === "assistant" && m.info.summary)
+          .flatMap((m) => m.parts.filter((p) => p.type === "text").map((p) => p.text))
+        expect(resumenes).toEqual(["RESUMEN", "RESUMEN"])
+        const peticion = JSON.stringify(yield* MessageV2.toModelMessagesEffect(finales, modelo))
+        expect(peticion.split("<contexto-vigente>").length - 1).toBe(1)
+        expect(peticion.split("echo verificacion-v25").length - 1).toBe(1)
+        expect(fs.existsSync(path.join(tmp.directory, "verificacion-v25.txt"))).toBe(false)
+
+        const cierre = yield* tool.execute(
+          { todos: [{ ...tarea, status: "completed" }] },
+          { ...ctx, messageID: segunda.parent },
+        )
+        expect(permisos).toContain("bash")
+        expect(fs.existsSync(path.join(tmp.directory, "verificacion-v25.txt"))).toBe(true)
+        expect(cierre.output).toContain("verificación OK")
+        expect(cierre.metadata.todos).toEqual([{ ...tarea, status: "completed", verificar }])
+        expect(yield* todos.get(session.id)).toEqual(cierre.metadata.todos)
       }),
     { git: true },
   )

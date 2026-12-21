@@ -812,6 +812,89 @@ describe("session.compaction.prune", () => {
   )
 })
 
+describe("session.compaction: modelo del agente", () => {
+  const free = ProviderTest.model({ providerID: ref.providerID, id: ref.modelID })
+  const local = ProviderTest.model({ providerID: ref.providerID, id: ModelV2.ID.make("local") })
+  const paid = { ...local, id: ModelV2.ID.make("paid"), cost: { ...local.cost, output: 1 } }
+  const other = { ...local, providerID: ProviderV2.ID.make("other") }
+  const unknown = { ...local, cost: { ...local.cost, unverified: true as const } }
+
+  for (const overflow of [false, true]) {
+    itCompaction.instance(`solo gratis conserva el límite al resumir y reanudar (overflow ${overflow})`, () => {
+      const stub = llm()
+      const flags: (boolean | undefined)[] = []
+      stub.push(reply("Resumen", (input) => flags.push(input.freeOnly)))
+      return Effect.gen(function* () {
+        const sessions = yield* SessionNs.Service
+        const sessionID = (yield* sessions.create({})).id
+        yield* createUserMessage(sessionID, "Primero")
+        const user = yield* createUserMessage(sessionID, "Video")
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          sessionID,
+          messageID: user.id,
+          type: "text",
+          text: "",
+          ignored: true,
+          synthetic: true,
+          metadata: { lazunox_free_only: true },
+        })
+        yield* SessionCompaction.use.create({ sessionID, agent: "build", model: ref, auto: true, overflow })
+        const messages = yield* sessions.messages({ sessionID })
+        const parentID = messages.at(-1)!.info.id
+        yield* SessionCompaction.use.process({ sessionID, messages, parentID, auto: true, overflow })
+        const last = (yield* sessions.messages({ sessionID })).at(-1)!
+        expect(flags).toEqual([true])
+        expect(last.info.role).toBe("user")
+        expect(last.parts.some((p) => p.type === "text" && p.metadata?.lazunox_free_only === true)).toBe(true)
+      }).pipe(withCompaction({ provider: ProviderTest.fake({ model: free }), llm: stub.llmLayer }))
+    })
+  }
+
+  for (const [name, auto, parent, auxiliary, expected] of [
+    ["una sesión gratuita no se compacta con un auxiliar de pago", true, free, paid, free],
+    ["un auxiliar gratuito de otro proveedor no recibe la conversación", true, free, other, free],
+    ["una tarifa sin verificar no basta para cambiar de modelo", true, free, unknown, free],
+    ["un auxiliar ausente no impide la compactación gratuita", true, free, undefined, free],
+    ["un auxiliar gratuito del mismo proveedor sí puede compactar", true, free, local, local],
+    ["compactar a mano mantiene el modelo gratuito elegido frente a un auxiliar de pago", false, free, paid, free],
+    ["una sesión de pago conserva el auxiliar configurado", true, paid, other, other],
+  ] as const) {
+    itCompaction.instance(name, () => {
+      const models = [parent, auxiliary]
+      const provider = ProviderTest.fake({
+        model: parent,
+        getModel: (providerID, modelID) => {
+          const model = models.find((m) => m?.providerID === providerID && m.id === modelID)
+          return model ? Effect.succeed(model) : Effect.fail(new Provider.ModelNotFoundError({ providerID, modelID }))
+        },
+      })
+      const model = auxiliary ? `${auxiliary.providerID}/${auxiliary.id}` : "test/missing"
+      const config = TestConfig.layer({ get: () => Effect.succeed({ agent: { compaction: { model } } }) })
+      const stub = llm()
+      const requests: Provider.Model[] = []
+      stub.push(reply("Resumen", (input) => requests.push(input.model)))
+      return Effect.gen(function* () {
+        const sessions = yield* SessionNs.Service
+        const session = yield* sessions.create({})
+        const sessionID = session.id
+        yield* createUserMessage(sessionID, "Contenido de la conversación")
+        const selected = { providerID: parent.providerID, modelID: parent.id }
+        yield* SessionCompaction.use.create({ sessionID, agent: "build", model: selected, auto })
+        const messages = yield* sessions.messages({ sessionID })
+        const parentID = messages.at(-1)!.info.id
+        const result = yield* SessionCompaction.use.process({ sessionID, messages, parentID, auto })
+        expect(result).toBe("continue")
+        expect(requests).toEqual([expected])
+        const after = yield* sessions.messages({ sessionID })
+        const summary = after.find((m) => m.info.role === "assistant" && m.info.summary)
+        expect(summary?.info).toMatchObject({ providerID: expected.providerID, modelID: expected.id })
+        if (auto) expect(after.at(-1)?.info).toMatchObject({ role: "user", model: selected })
+      }).pipe(withCompaction({ provider, config, llm: stub.llmLayer }))
+    })
+  }
+})
+
 describe("session.compaction.process", () => {
   it.instance(
     "throws when parent is not a user message",
@@ -1528,8 +1611,8 @@ describe("session.compaction.process", () => {
         yield* todo.update({
           sessionID: session.id,
           todos: [
-            { content: "Migrar la tabla de usuarios", status: "in_progress", priority: "high" },
-            { content: "Escribir las pruebas", status: "pending", priority: "medium" },
+            { id: "migrar", content: "Migrar la tabla de usuarios", status: "in_progress", priority: "high" },
+            { content: "Escribir las pruebas", status: "pending", priority: "medium", depende_de: ["migrar"] },
           ],
         })
         yield* createUserMessage(session.id, "older context")
@@ -1545,15 +1628,16 @@ describe("session.compaction.process", () => {
         })
 
         expect(captured).toContain("Lista de tareas de la sesión")
-        expect(captured).toContain("[in_progress] Migrar la tabla de usuarios")
-        expect(captured).toContain("[pending] Escribir las pruebas")
+        expect(captured).toContain("[in_progress] (id migrar) Migrar la tabla de usuarios")
+        // El resumen también recibe las dependencias; antes solo llegaban al bloque reinyectado después.
+        expect(captured).toContain("[pending] (depende de migrar) Escribir las pruebas")
       }).pipe(withCompaction({ llm: stub.llmLayer }))
     },
     { git: true },
   )
 
   itCompaction.instance(
-    "serializes repeated compaction history as one user message",
+    "keeps prior tool data in assistant text without replaying tool calls",
     () => {
       const stub = llm()
       let captured: LLM.StreamInput["messages"] = []
@@ -1610,8 +1694,9 @@ describe("session.compaction.process", () => {
         expect(parent).toBeTruthy()
         yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
 
-        expect(captured).toHaveLength(1)
-        expect(captured[0]?.role).toBe("user")
+        expect(captured.map((m) => m.role)).toEqual(["user", "assistant", "user"])
+        expect(JSON.stringify(captured[1])).toContain("[Tool result]: file contents")
+        expect(JSON.stringify(captured.filter((m) => m.role === "user"))).not.toContain("file contents")
         expect(JSON.stringify(captured)).toContain('[Assistant tool call]: read({\\"filePath\\":\\"src/index.ts\\"})')
         expect(JSON.stringify(captured)).toContain("[Tool result]: file contents")
         expect(JSON.stringify(captured)).not.toContain('\\"role\\":\\"assistant\\"')

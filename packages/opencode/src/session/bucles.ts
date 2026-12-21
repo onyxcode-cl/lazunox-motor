@@ -1,3 +1,7 @@
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { isDeepStrictEqual } from "node:util"
+import { isRecord } from "@/util/record"
+
 export * as Bucles from "./bucles"
 
 // Lazunox (motor-18, J): detectores de bucle que complementan el de siempre (3 llamadas idénticas seguidas, processor.ts).
@@ -5,16 +9,17 @@ export * as Bucles from "./bucles"
 //  - Ciclos de 2 a 5 llamadas que se repiten (A-B-A-B…): se compara herramienta + argumentos, así que leer muchos archivos distintos
 //    con la misma herramienta NO cuenta. Umbral conservador: el ciclo completo repetido 4 veces si es de largo 2 (8 llamadas) y 3 veces
 //    si es de largo 3 a 5 (9 a 15 llamadas), todas seguidas al final del turno.
-//  - Texto repetido del asistente: el mismo trozo de 64 caracteres (con letras) 8 o más veces en los últimos 6000, sin contar bloques de
+//  - Texto repetido del asistente: un ciclo idéntico repetido 8 veces seguidas al final de los últimos 6000 caracteres, sin contar bloques de
 //    código, tablas, listas, encabezados ni citas (donde repetir es normal).
 // Al detectar, el procesador hace lo mismo que el detector de siempre: pide el permiso `doom_loop` (la persona decide si seguir).
-// LAZUNOX_BUCLES_AMPLIADOS=0 apaga los dos detectores nuevos.
+// LAZUNOX_BUCLES_AMPLIADOS=0 apaga los detectores ampliados y el aviso entre mensajes.
 
 export const activo = (env: NodeJS.ProcessEnv = process.env) => env.LAZUNOX_BUCLES_AMPLIADOS !== "0"
 
 /** Firma de una llamada: herramienta + argumentos (JSON). */
 export const firma = (tool: string, input: unknown) => `${tool}\u0000${JSON.stringify(input ?? null)}`
 
+const MAX_CICLO = 5
 const repeticionesPara = (largo: number) => (largo === 2 ? 4 : 3)
 
 /**
@@ -22,7 +27,7 @@ const repeticionesPara = (largo: number) => (largo === 2 ? 4 : 3)
  * 1) lo cubre el detector de siempre y aquí no se cuenta.
  */
 export function ciclo(firmas: readonly string[]): number | undefined {
-  for (let largo = 2; largo <= 5; largo++) {
+  for (let largo = 2; largo <= MAX_CICLO; largo++) {
     const veces = repeticionesPara(largo)
     const total = largo * veces
     if (firmas.length < total) continue
@@ -34,30 +39,162 @@ export function ciclo(firmas: readonly string[]): number | undefined {
   return undefined
 }
 
+type Paso = NonNullable<ReturnType<typeof observable>>
+
+const AVISO =
+  "Aviso del motor. Se repiten las mismas acciones con los mismos resultados. Cambia de estrategia. " +
+  "Antes de repetir una escritura, comprueba su efecto en el destino correcto. Respeta los permisos y los límites. " +
+  "Si no puedes avanzar con seguridad, explica el bloqueo y detente."
+
+/**
+ * Aviso efímero entre pasos del modelo. Solo compara referencias del historial visible, sin guardar argumentos
+ * ni resultados. El control de permisos dentro de cada mensaje sigue en processor.ts.
+ */
+export function avisoSinCambios(msgs: readonly SessionV1.WithParts[]) {
+  const ultimo = msgs.at(-1)?.info
+  if (!ultimo || !activo()) return
+  const pasos: Paso[] = []
+  let partes = 0
+  let padre: string | undefined
+  let reciente: string | undefined
+  for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 32); i--) {
+    const m = msgs[i]
+    partes += m.parts.length
+    if (partes > 256 || m.info.sessionID !== ultimo.sessionID || m.info.agent !== ultimo.agent) return
+    if (m.info.role === "user") {
+      // Solo una continuación explícita del objetivo puede unir dos turnos. Un resumen también corta la serie.
+      if (padre && padre !== m.info.id) return
+      if (
+        !m.parts.length ||
+        !m.parts.every((p) => p.type === "text" && p.synthetic && p.metadata?.lazunox_objetivo === "continuar")
+      )
+        return
+      padre = undefined
+      continue
+    }
+    if (m.info.summary || m.info.error || (padre && m.info.parentID !== padre)) return
+    padre = m.info.parentID
+    if (m.parts.some((p) => p.type === "patch" && p.files.length)) return
+    for (let j = m.parts.length - 1; j >= 0; j--) {
+      const p = m.parts[j]
+      if (p.type !== "tool") continue
+      const paso = observable(p)
+      if (!paso) return
+      reciente ??= m.info.id
+      pasos.push(paso)
+      // La cola se recorre al revés. Solo importa el sufijo repetido, nunca coincidencias dispersas.
+      if (m.info.id !== reciente && seRepite(pasos)) return AVISO
+      if (pasos.length === MAX_CICLO * repeticionesPara(MAX_CICLO)) return
+    }
+  }
+}
+
+function seRepite(pasos: readonly Paso[]) {
+  for (let largo = 1; largo <= MAX_CICLO; largo++) {
+    if (pasos.length !== largo * repeticionesPara(largo)) continue
+    if (pasos.every((p) => p.consulta)) return false
+    return pasos.every((p, k) => k < largo || isDeepStrictEqual(p, pasos[k % largo]))
+  }
+  return false
+}
+
+function observable(p: SessionV1.ToolPart) {
+  const s = p.state
+  if (p.metadata?.providerExecuted || (s.status !== "completed" && s.status !== "error")) return
+  const meta = s.metadata
+  if (meta?.running || meta?.interrupted || meta?.truncated || meta?.lazunoxPermisoRechazado) return
+  if (s.status === "completed" && s.time.compacted !== undefined) return
+  const tool: unknown = p.tool === "mcp_call" ? s.input.tool : p.tool
+  const args: unknown = p.tool === "mcp_call" ? (s.input.arguments ?? {}) : s.input
+  if (typeof tool !== "string" || !isRecord(args)) return
+  const datos = {
+    tool,
+    args,
+    exit: meta?.exit,
+    campo: meta?.lazunoxControl,
+    tareas: meta?.todos,
+    fallos: meta?.verificacionesFallidas,
+  }
+  if (!acotado(datos)) return
+  // Una espera explícita rompe la secuencia. Una observación solo cuenta si se intercala con acciones.
+  const espera = /(^|_)(wait|sleep|poll)(_|$)/i
+  if (tool === "question" || espera.test(tool)) return
+  if (
+    tool === "computer_batch" &&
+    Array.isArray(args.actions) &&
+    args.actions.some((a) => isRecord(a) && typeof a.tool === "string" && espera.test(a.tool))
+  )
+    return
+  if (
+    (tool === "bash" || tool === "shell") &&
+    typeof args.command === "string" &&
+    /(^|[;&|]\s*)(sleep|wait|start-sleep)\b/i.test(args.command.trim())
+  )
+    return
+  const consulta =
+    /(^|_)(status|state|observe|screenshot|list|progress)(_|$)/i.test(tool) ||
+    (tool === "computer_batch" && args.status === true)
+  const salida = s.status === "completed" ? s.output : s.error
+  if (salida.length > 65536) return
+  const adjuntos = s.status === "completed" ? (s.attachments ?? []) : []
+  if (adjuntos.length > 1 || adjuntos.some((a) => !a.url.startsWith("data:") || a.url.length > 1048576)) return
+  return { consulta, datos, estado: s.status, salida, imagen: adjuntos[0]?.url }
+}
+
+// Si no cabe la comparación completa, se descarta la muestra en vez de comparar dos prefijos.
+function acotado(objeto: unknown) {
+  let nodos = 256
+  let caracteres = 16384
+  function cabe(valor: unknown, profundidad: number): boolean {
+    if (--nodos < 0 || profundidad > 10) return false
+    if (typeof valor === "string") return (caracteres -= valor.length) >= 0
+    if (Array.isArray(valor)) return valor.length <= nodos && valor.every((v) => cabe(v, profundidad + 1))
+    if (!isRecord(valor)) return true
+    for (const k in valor) {
+      if ((caracteres -= k.length) < 0 || !cabe(valor[k], profundidad + 1)) return false
+    }
+    return true
+  }
+  return cabe(objeto, 0)
+}
+
 const TROZO = 64
 const VENTANA = 6000
 const MIN_VECES = 8
 
 /** Quita lo que suele repetirse sin ser un bucle: bloques de código, tablas, listas, encabezados, citas y líneas vacías. */
 export function sinEstructura(texto: string): string {
-  const sinCodigo = texto.replace(/```[\s\S]*?(```|$)/g, "\n")
-  return sinCodigo
-    .split("\n")
-    .filter((l) => {
-      const t = l.trim()
-      if (!t) return false
-      return !/^(\||[-*+]\s|\d+[.)]\s|#|>)/.test(t)
-    })
-    .join("\n")
+  // Se conserva el contexto desde el inicio: cortar antes a 12 kB perdía la apertura de la cerca.
+  const lineas: string[] = []
+  let cerca: string | undefined
+  for (const linea of texto.split("\n")) {
+    const marca = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(linea)
+    if (cerca) {
+      if (marca && marca[1][0] === cerca[0] && marca[1].length >= cerca.length && !marca[2].trim()) cerca = undefined
+      continue
+    }
+    if (marca) {
+      cerca = marca[1]
+      continue
+    }
+    const t = linea.trim()
+    if (!t || /^(\||[-*+]\s|\d+[.)]\s|#|>)/.test(t)) continue
+    lineas.push(linea)
+  }
+  return lineas.join("\n")
 }
 
 /** ¿El asistente está repitiendo el mismo trozo de texto una y otra vez? */
 export function textoRepetido(texto: string): boolean {
-  const limpio = sinEstructura(texto.slice(-VENTANA * 2)).slice(-VENTANA)
+  const limpio = sinEstructura(texto).slice(-VENTANA)
   if (limpio.length < TROZO * MIN_VECES) return false
   const trozo = limpio.slice(-TROZO)
   if ((trozo.match(/\p{L}/gu) ?? []).length < 24) return false
-  let veces = 0
-  for (let i = limpio.indexOf(trozo); i >= 0; i = limpio.indexOf(trozo, i + 1)) veces++
-  return veces >= MIN_VECES
+  // Repetir una clase CSS, cabecera o pie no basta: TODO el ciclo debe ser idéntico,
+  // sin texto nuevo entre las coincidencias. Así una lámina nueva cuenta como avance.
+  for (let largo = 1; largo <= Math.floor(limpio.length / MIN_VECES); largo++) {
+    const patron = limpio.slice(-largo)
+    if (limpio.endsWith(patron.repeat(MIN_VECES))) return true
+  }
+  return false
 }

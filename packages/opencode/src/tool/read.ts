@@ -151,7 +151,7 @@ export const ReadTool = Tool.define<
     const lines = Effect.fn("ReadTool.lines")(function* (filepath: string, opts: { limit: number; offset: number }) {
       const start = opts.offset - 1
       const raw: string[] = []
-      const flags = { bytes: 0, count: 0, cut: false, more: false, done: false }
+      const flags = { bytes: 0, count: 0, cut: false, more: false, done: false, lineCut: false }
 
       // Note: prefer manual TextDecoder over Stream.decodeText — when the source stream
       // ends without flushing, decodeText drops the final unterminated line. We also
@@ -177,6 +177,7 @@ export const ReadTool = Tool.define<
             const size = Buffer.byteLength(line, "utf-8") + (raw.length > 0 ? 1 : 0)
             if (flags.bytes + size <= MAX_BYTES) {
               raw.push(line)
+              if (text.length > MAX_LINE_LENGTH) flags.lineCut = true
               flags.bytes += size
               return
             }
@@ -190,43 +191,10 @@ export const ReadTool = Tool.define<
         Effect.catchTag("ReadStop", () => Effect.void),
       )
 
-      return { raw, count: flags.count, cut: flags.cut, more: flags.more, offset: opts.offset }
+      return { raw, count: flags.count, cut: flags.cut, more: flags.more, lineCut: flags.lineCut, offset: opts.offset }
     })
 
-    const isBinaryFile = (filepath: string, bytes: Uint8Array) => {
-      const ext = path.extname(filepath).toLowerCase()
-      switch (ext) {
-        case ".zip":
-        case ".tar":
-        case ".gz":
-        case ".exe":
-        case ".dll":
-        case ".so":
-        case ".class":
-        case ".jar":
-        case ".war":
-        case ".7z":
-        case ".doc":
-        case ".docx":
-        case ".xls":
-        case ".xlsx":
-        case ".ppt":
-        case ".pptx":
-        case ".odt":
-        case ".ods":
-        case ".odp":
-        case ".bin":
-        case ".dat":
-        case ".obj":
-        case ".o":
-        case ".a":
-        case ".lib":
-        case ".wasm":
-        case ".pyc":
-        case ".pyo":
-          return true
-      }
-
+    const isBinaryFile = (bytes: Uint8Array) => {
       if (bytes.length === 0) return false
 
       let nonPrintableCount = 0
@@ -320,10 +288,18 @@ export const ReadTool = Tool.define<
       const loaded = yield* instruction.resolve(ctx.messages, filepath, ctx.messageID)
       const sample = yield* readSample(filepath, Number(stat.size), SAMPLE_BYTES)
 
+      // ZIP (including empty/spanned archives) and OLE must never enter the text or attachment path by extension.
+      const archive =
+        (sample[0] === 0x50 &&
+          sample[1] === 0x4b &&
+          ((sample[2] === 0x03 && sample[3] === 0x04) ||
+            (sample[2] === 0x05 && sample[3] === 0x06) ||
+            (sample[2] === 0x07 && sample[3] === 0x08))) ||
+        [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1].every((byte, i) => sample[i] === byte)
       const mime = sniffAttachmentMime(sample, FSUtil.mimeType(filepath))
       const isImage = SUPPORTED_IMAGE_MIMES.has(mime)
 
-      if (isImage || isPdfAttachment(mime)) {
+      if (!archive && (isImage || isPdfAttachment(mime))) {
         const bytes = yield* fs.readFile(filepath)
         const msg = isPdfAttachment(mime) ? "PDF read successfully" : "Image read successfully"
         return {
@@ -344,8 +320,11 @@ export const ReadTool = Tool.define<
         }
       }
 
-      if (isBinaryFile(filepath, sample)) {
-        return yield* Effect.fail(new Error(`Cannot read binary file: ${filepath}`))
+      if (archive || isBinaryFile(sample)) {
+        const hint = /\.(docx?|xlsx?|pptx?|odt|ods|odp)$/i.test(filepath)
+          ? ". For Office documents, use the matching format skill if available, or extract the text with a program via the shell."
+          : ""
+        return yield* Effect.fail(new Error(`Cannot read binary file: ${filepath}${hint}`))
       }
 
       const file = yield* lines(filepath, { limit: params.limit ?? DEFAULT_READ_LIMIT, offset: params.offset || 1 })
@@ -355,13 +334,43 @@ export const ReadTool = Tool.define<
         )
       }
 
-      // No releer: solo para lecturas completas (sin rango, sin corte). Los permisos y la lectura ya se hicieron arriba.
-      const completa = !params.offset && params.limit === undefined && !file.more && !file.cut
+      let output = [`<path>${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
+      output += file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n")
+
+      const last = file.offset + file.raw.length - 1
+      const next = last + 1
+      const truncated = file.more || file.cut || file.lineCut
+      if (file.cut) {
+        output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}. Use offset=${next} to continue.)`
+      } else if (file.more) {
+        output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue.)`
+      } else if (file.lineCut) {
+        output += `\n\n(Reached last line - total ${file.count} lines; some line content is omitted.)`
+      } else {
+        output += `\n\n(End of file - total ${file.count} lines)`
+      }
+      if (file.lineCut) {
+        output += `\n\n(One or more lines were truncated to ${MAX_LINE_LENGTH} characters. Use the shell to extract the required character range or parse the file; read offset/limit selects lines, not characters.)`
+      }
+      output += "\n</content>"
+
+      if (loaded.length > 0) {
+        output += `\n\n<system-reminder>\n${loaded.map((item) => item.content).join("\n\n")}\n</system-reminder>`
+      }
+
+      // Los rangos explícitos fuerzan la relectura. Una línea recortada tampoco prueba que todo el archivo sea igual.
+      const completa =
+        !params.offset &&
+        params.limit === undefined &&
+        !file.more &&
+        !file.cut &&
+        !file.raw.some((line) => line.endsWith(MAX_LINE_SUFFIX))
       const callID = ctx.callID ?? ""
       const claveLectura = LecturasSesion.activo() && completa && callID ? yield* lecturaClave(filepath) : undefined
       if (claveLectura) {
         const h = LecturasSesion.hash(file.raw.join("\n") + "\n" + file.count)
-        const previa = LecturasSesion.anterior(ctx.sessionID, claveLectura)
+        const previa =
+          LecturasSesion.anterior(ctx.sessionID, claveLectura) ?? LecturasSesion.recuperar(ctx.messages, output, h)
         if (
           previa &&
           previa.hash === h &&
@@ -380,26 +389,7 @@ export const ReadTool = Tool.define<
         LecturasSesion.registrar(ctx.sessionID, claveLectura, h, callID, { msgID: String(ctx.messageID), pedida: filepath })
       }
 
-      let output = [`<path>${filepath}</path>`, `<type>file</type>`, "<content>\n"].join("\n")
-      output += file.raw.map((line, i) => `${i + file.offset}: ${line}`).join("\n")
-
-      const last = file.offset + file.raw.length - 1
-      const next = last + 1
-      const truncated = file.more || file.cut
-      if (file.cut) {
-        output += `\n\n(Output capped at ${MAX_BYTES_LABEL}. Showing lines ${file.offset}-${last}. Use offset=${next} to continue.)`
-      } else if (file.more) {
-        output += `\n\n(Showing lines ${file.offset}-${last} of ${file.count}. Use offset=${next} to continue.)`
-      } else {
-        output += `\n\n(End of file - total ${file.count} lines)`
-      }
-      output += "\n</content>"
-
       yield* warm(filepath)
-
-      if (loaded.length > 0) {
-        output += `\n\n<system-reminder>\n${loaded.map((item) => item.content).join("\n\n")}\n</system-reminder>`
-      }
 
       return {
         title,

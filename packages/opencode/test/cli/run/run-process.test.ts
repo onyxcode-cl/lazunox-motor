@@ -258,7 +258,8 @@ describe("opencode run (non-interactive subprocess)", () => {
         const denied = yield* opencode.run("request permission", { permission: { bash: "ask" } })
         opencode.expectExit(denied, 0)
         expect(denied.stderr).toContain("permission requested: bash")
-        expect(denied.stdout).toBe("")
+        // Lazunox (fe13bfa): un rechazo devuelve la corrección al modelo y el turno sigue.
+        expect(denied.stdout).toContain("continued after rejection")
 
         yield* llm.reset
         yield* llm.tool("bash", { command: "rm -f allowed-file", description: "Remove a test file" })

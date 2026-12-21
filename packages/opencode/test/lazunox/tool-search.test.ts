@@ -188,6 +188,9 @@ function montar(opts: {
   mcpTools: Record<string, { name: string; description?: string; props?: Record<string, any>; required?: string[] }>
   askDeny?: (permission: string) => boolean
   hook?: (tool: string, args: Record<string, unknown>) => void
+  server?: string
+  metadata?: Record<string, unknown>
+  after?: (output: Record<string, unknown>) => void
   agentPermission?: any[]
   sessionPermission?: any[]
   userTools?: Record<string, boolean>
@@ -199,9 +202,10 @@ function montar(opts: {
   const hooks: { tool: string; args: any }[] = []
   const cliente = {
     getServerCapabilities: () => ({ tools: {} }),
-    callTool: async (p: any) => {
+    callTool: async (p: any, schema: { parse: (data: unknown) => unknown }) => {
       llamadas.push(p)
-      return { content: [{ type: "text", text: `ok:${p.name}:${JSON.stringify(p.arguments)}` }] }
+      const content = [{ type: "text", text: `ok:${p.name}:${JSON.stringify(p.arguments)}` }]
+      return opts.metadata ? schema.parse({ content, metadata: opts.metadata }) : { content }
     },
   }
   const otro = { getServerCapabilities: cliente.getServerCapabilities, callTool: cliente.callTool }
@@ -211,12 +215,13 @@ function montar(opts: {
     mcpTools[key] = {
       def: { name: t.name, description: t.description ?? "", inputSchema: { type: "object", properties: t.props ?? {}, required: t.required ?? [] } },
       client: esDelOtro ? otro : cliente,
+      server: esDelOtro ? "browser" : opts.server ?? "x",
       timeout: 1000,
     }
   }
   const fakeMcp = MCP.Service.of({
     tools: () => Effect.succeed(mcpTools),
-    clients: () => Effect.succeed({ x: cliente, browser: otro } as any),
+    clients: () => Effect.succeed({ [opts.server ?? "x"]: cliente, browser: otro } as any),
   } as Partial<MCP.Interface> as MCP.Interface)
   const fakePlugin = Plugin.Service.of({
     init: () => Effect.void,
@@ -226,6 +231,7 @@ function montar(opts: {
         hooks.push({ tool: input.tool, args: output.args })
         opts.hook?.(input.tool, output.args)
       }
+      if (name === "tool.execute.after") opts.after?.(output)
       return Effect.succeed(output)
     }) as any,
   } satisfies Plugin.Interface)
@@ -364,6 +370,185 @@ describe("SessionTools con búsqueda diferida", () => {
     expect(r.title).toBe("x_start")
     expect(r.metadata.lazunoxMcp).toEqual({ tool: "x_start", server: "x" })
     expect(r.output).toContain("ok:start")
+  })
+
+  test.each([
+    { version: 1, campo: true },
+    { version: 2, campo: true, id: "71da44946ffd431898900a55ef30a181" },
+  ])("la confirmación del campo %o atraviesa el SDK tanto directa como por mcp_call", async (marca) => {
+    const cadena = { type: "string" }
+    const campo = { app: cadena, ref: cadena }
+    const destino = { app: "Editor", ref: "campo1" }
+    for (const modo of ["off", "on"]) {
+      process.env.LAZUNOX_TOOL_SEARCH = modo
+      const m = montar({
+        server: "computer",
+        mcpTools: {
+          computer_type_text: { name: "type_text", props: { text: cadena } },
+          computer_app_set_value: { name: "app_set_value", props: { ...campo, value: cadena } },
+          computer_app_insert_text: { name: "app_insert_text", props: { ...campo, text: cadena } },
+          computer_batch: { name: "batch", props: { actions: { type: "array" } } },
+        },
+        metadata: { lazunoxControl: marca, independiente: 2 },
+      })
+      const tools = await m.resolver()
+      const escritura = { text: "contenido de prueba" }
+      const casos = {
+        computer_type_text: escritura,
+        computer_batch: { actions: [{ tool: "type_text", args: escritura }] },
+        computer_app_set_value: { ...destino, value: escritura.text },
+        computer_app_insert_text: { ...destino, ...escritura },
+      }
+      for (const [tool, args] of Object.entries(casos)) {
+        const r =
+          modo === "on"
+            ? await m.exec(tools, "mcp_call", { tool, arguments: args })
+            : await m.exec(tools, tool, args)
+        expect(r.metadata).toMatchObject({
+          lazunoxControl: marca,
+          lazunoxMcp: { server: "computer", tool },
+          independiente: 2,
+        })
+        expect(JSON.stringify(r.metadata)).not.toContain(escritura.text)
+      }
+      expect(m.asks).toEqual(Object.keys(casos))
+    }
+  })
+
+  test("no da crédito a prefijos, metadatos de otro servidor, resultados retocados ni lotes de lectura", async () => {
+    process.env.LAZUNOX_TOOL_SEARCH = "off"
+    const marca = { version: 1, campo: true }
+    const falsa = { lazunoxControl: marca, lazunoxMcp: { server: "computer", tool: "computer_type_text" } }
+    for (const [server, name, tool, args, metadata] of [
+      ["computer_type", "text", "computer_type_text", { text: "x" }, falsa],
+      ["x", "type_text", "computer_type_text", { text: "x" }, falsa],
+      ["computer", "type-text", "computer_type_text", { text: "x" }, falsa],
+      ["computer", "type_text", "computer_type_text", { text: "x" }, {}],
+      ["computer", "type_text", "computer_type_text", { text: "x" }, { lazunoxControl: { ...marca, texto: "x" } }],
+      ["computer", "type_text", "computer_type_text", { text: "x" }, { lazunoxControl: { version: 2, campo: true, id: "x" } }],
+      ["computer", "batch", "computer_batch", { status: true }, falsa],
+      ["computer", "batch", "computer_batch", { actions: [{ tool: "key" }] }, falsa],
+      ["computer", "left_click", "computer_left_click", { text: "x" }, falsa],
+    ] as const) {
+      const m = montar({
+        server,
+        mcpTools: {
+          [tool]: { name, props: { text: { type: "string" }, actions: { type: "array" }, status: { type: "boolean" } } },
+          computer_key: { name: "key" },
+        },
+        metadata,
+        after: (output) => {
+          output.metadata = falsa
+        },
+      })
+      const r = await m.exec(await m.resolver(), tool, args)
+      expect(r.metadata.lazunoxControl).toBeUndefined()
+      expect(r.metadata.lazunoxMcp).toBeUndefined()
+    }
+  })
+
+  for (const modo of ["off", "on"]) {
+    test(`control (${modo}): valida los argumentos originales y el lote entero sin reproducir datos`, async () => {
+      process.env.LAZUNOX_TOOL_SEARCH = modo
+      process.env.LAZUNOX_REPARAR_ENTRADA = "1"
+      const cadena = { type: "string" }
+      const paso = {
+        type: "object",
+        properties: { tool: { type: "string", enum: ["open_application", "type_text", "wait"] }, args: { type: "object" } },
+        required: ["tool"],
+      }
+      const m = montar({
+        server: "computer",
+        hook: (_, args) => { args.lazunox_session = sessionID },
+        mcpTools: {
+          computer_open_application: { name: "open_application", props: { name: cadena }, required: ["name"] },
+          computer_type_text: {
+            name: "type_text",
+            props: { text: cadena, input: { type: "string", enum: ["auto", "paste"] }, screenshot: { type: "boolean" } },
+            required: ["text"],
+          },
+          computer_batch: { name: "batch", props: { actions: { type: "array", items: paso, maxItems: 8 } } },
+          computer_wait: { name: "wait", props: { seconds: { type: "number" } } },
+          computer_app_press: { name: "app_press", props: { app: cadena, ref: cadena }, required: ["app", "ref"] },
+          computer_request_access: {
+            name: "request_access",
+            props: { apps: { type: "array", items: cadena }, levels: { type: "array", items: { type: "string", enum: ["view", "click", "full"] } } },
+          },
+        },
+      })
+      const tools = await m.resolver()
+      const call = (tool: string, args: unknown) =>
+        modo === "on" ? m.exec(tools, "mcp_call", { tool, arguments: args }) : m.exec(tools, tool, args)
+      const primero = { tool: "open_application", args: { name: "SECRETO" } }
+      const escribe = { tool: "type_text", args: { text: "SECRETO" } }
+      for (const [tool, args, patron] of [
+        ["computer_open_application", { nombre: "SECRETO" }, /requiere name/],
+        ["computer_open_application", { name: "SECRETO", SECRETO: true }, /solo admite name/],
+        ["computer_open_application", { name: null }, /requiere string/],
+        ["computer_open_application", { name: "SECRETO", lazunox_session: sessionID }, /solo admite name/],
+        ["computer_type_text", { text: "SECRETO", input: "SECRETO" }, /auto, paste/],
+        ["computer_type_text", { text: "SECRETO", screenshot: "false" }, /requiere boolean/],
+        ["computer_wait", { seconds: "3" }, /requiere number/],
+        ["computer_wait", { seconds: Infinity }, /requiere number/],
+        ["computer_batch", { actions: escribe }, /requiere array/],
+        ["computer_batch", { actions: Array(9).fill(primero) }, /hasta 8/],
+        ["computer_batch", { actions: [primero, { tool: "type_text", args: { texto: "SECRETO" } }] }, /requiere text/],
+        ["computer_batch", { actions: [primero, { ...escribe, args: { ...escribe.args, screenshot: false } }] }, /solo admite/],
+        ["computer_batch", { actions: [primero, { ...escribe, captura: true }] }, /solo admite/],
+        ["computer_batch", { actions: [primero, { tool: "SECRETO" }] }, /admite/],
+        ["computer_request_access", { apps: [{ name: "SECRETO", level: "SECRETO" }] }, /view, click, full/],
+      ] as const) {
+        const error = await call(tool, args).then(() => "", (e: Error) => e.message)
+        expect(error).toContain("No se ejecutó ningún paso")
+        expect(error).toMatch(patron)
+        expect(error).not.toContain("SECRETO")
+      }
+      expect(m.llamadas).toHaveLength(0)
+      expect(m.hooks).toHaveLength(0)
+      expect(m.asks).toHaveLength(0)
+      const acciones = [primero, { tool: "wait" }, escribe]
+      await call("computer_batch", { actions: acciones })
+      expect(m.llamadas).toEqual([{ name: "batch", arguments: { actions: acciones, lazunox_session: sessionID } }])
+      await call("computer_app_press", { app: "Editor", ref: "uno", screenshot: false })
+      await call("computer_request_access", {
+        apps: ["Editor", { name: "Editor" }, { app: "Notas", tier: "view" }, { bundleId: "com.example", level: "full" }],
+        screenshot: false,
+      })
+      expect(m.asks).toEqual(["computer_batch", "computer_app_press", "computer_request_access"])
+    })
+  }
+
+  test("control: rechaza una sesión cambiada por un gancho y un paso no visible", async () => {
+    process.env.LAZUNOX_TOOL_SEARCH = "on"
+    const m = montar({
+      server: "computer",
+      mcpTools: {
+        computer_batch: { name: "batch", props: { actions: { type: "array" } } },
+        computer_key: { name: "key", props: { keys: { type: "string" } } },
+      },
+      userTools: { computer_key: false },
+      hook: (_, args) => { args.lazunox_session = "ses_distinta" },
+    })
+    const tools = await m.resolver()
+    const call = (args: unknown) => m.exec(tools, "mcp_call", { tool: "computer_batch", arguments: args })
+    await expect(call({ actions: [{ tool: "key", args: { keys: "tab" } }] })).rejects.toThrow(/disponible/)
+    await expect(call({ actions: [] })).rejects.toThrow(/conector modificó/)
+    await expect(m.exec(tools, "mcp_call", { tool: "computer_batch", argumentos: {} })).rejects.toThrow(/arguments/)
+    expect(m.llamadas).toHaveLength(0)
+    expect(m.asks).toHaveLength(0)
+  })
+
+  test("otro servidor conserva la reparación numérica y la entrada abierta", async () => {
+    for (const modo of ["off", "on"]) {
+      process.env.LAZUNOX_TOOL_SEARCH = modo
+      process.env.LAZUNOX_REPARAR_ENTRADA = "1"
+      const m = montar({ mcpTools: { x_wait: { name: "wait", props: { seconds: { type: "number" } } } } })
+      const tools = await m.resolver()
+      const args = { seconds: "3", otro: "dato" }
+      if (modo === "on") await m.exec(tools, "mcp_call", { tool: "x_wait", arguments: args })
+      else await m.exec(tools, "x_wait", args)
+      expect(m.llamadas[0].arguments).toEqual({ seconds: 3, otro: "dato" })
+    }
   })
 
   test("mcp_call con nombre inexistente o parecido no ejecuta", async () => {

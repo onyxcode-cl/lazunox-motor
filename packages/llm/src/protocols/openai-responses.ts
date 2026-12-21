@@ -136,7 +136,9 @@ const OpenAIResponsesCoreFields = {
   reasoning: Schema.optional(
     Schema.Struct({
       effort: Schema.optional(OpenAIOptions.OpenAIReasoningEffort),
-      summary: Schema.optional(Schema.Literal("auto")),
+      summary: Schema.optional(OpenAIOptions.OpenAIReasoningSummary),
+      mode: Schema.optional(OpenAIOptions.OpenAIReasoningMode),
+      context: Schema.optional(OpenAIOptions.OpenAIReasoningContext),
     }),
   ),
   text: Schema.optional(
@@ -460,6 +462,14 @@ const lowerOptions = Effect.fn("OpenAIResponses.lowerOptions")(function* (reques
   if (effort && !OpenAIOptions.isReasoningEffort(effort))
     return yield* invalid(`OpenAI Responses does not support reasoning effort ${effort}`)
   const summary = OpenAIOptions.reasoningSummary(request)
+  const mode = OpenAIOptions.reasoningMode(request)
+  const context = OpenAIOptions.reasoningContext(request)
+  const reasoning = {
+    ...(effort ? { effort } : {}),
+    ...(summary ? { summary } : {}),
+    ...(mode ? { mode } : {}),
+    ...(context ? { context } : {}),
+  }
   const include = OpenAIOptions.include(request)
   const verbosity = OpenAIOptions.textVerbosity(request)
   const instructions = OpenAIOptions.instructions(request)
@@ -469,7 +479,7 @@ const lowerOptions = Effect.fn("OpenAIResponses.lowerOptions")(function* (reques
     ...(store !== undefined ? { store } : {}),
     ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
     ...(include ? { include } : {}),
-    ...(effort || summary ? { reasoning: { effort, summary } } : {}),
+    ...(Object.keys(reasoning).length ? { reasoning } : {}),
     ...(verbosity ? { text: { verbosity } } : {}),
     ...(serviceTier ? { service_tier: serviceTier } : {}),
   }

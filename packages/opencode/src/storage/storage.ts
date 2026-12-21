@@ -54,7 +54,7 @@ export interface Interface {
   readonly remove: (key: string[]) => Effect.Effect<void, FSUtil.Error>
   readonly read: <T>(key: string[]) => Effect.Effect<T, Error>
   readonly update: <T>(key: string[], fn: (draft: T) => void) => Effect.Effect<T, Error>
-  readonly write: <T>(key: string[], content: T) => Effect.Effect<void, FSUtil.Error>
+  readonly write: <T>(key: string[], content: T, mode?: number) => Effect.Effect<void, FSUtil.Error>
   readonly list: (prefix: string[]) => Effect.Effect<string[][], FSUtil.Error>
 }
 
@@ -248,8 +248,16 @@ const layer = Layer.effect(
     const wrap = <A>(target: string, body: Effect.Effect<A, FSUtil.Error>) =>
       body.pipe(Effect.catchIf(missing, () => fail(target)))
 
-    const writeJson = Effect.fnUntraced(function* (target: string, content: unknown) {
-      yield* fs.writeWithDirs(target, JSON.stringify(content, null, 2))
+    const writeJson = Effect.fnUntraced(function* (target: string, content: unknown, mode?: number) {
+      const json = JSON.stringify(content, null, 2)
+      if (mode === undefined) return yield* fs.writeWithDirs(target, json)
+      // El registro privado nace con el modo pedido y reemplaza al último registro completo de una vez.
+      yield* fs.ensureDir(path.dirname(target))
+      const temp = target + "." + crypto.randomUUID() + ".tmp"
+      yield* fs.writeFileString(temp, json, { flag: "wx", mode }).pipe(
+        Effect.andThen(fs.rename(temp, target)),
+        Effect.onError(() => fs.remove(temp).pipe(Effect.ignore)),
+      )
     })
 
     const withResolved = <A, E>(
@@ -293,9 +301,9 @@ const layer = Layer.effect(
         return value as T
       })
 
-    const write: Interface["write"] = (key: string[], content: unknown) =>
+    const write: Interface["write"] = (key: string[], content: unknown, mode?: number) =>
       Effect.gen(function* () {
-        yield* withResolved(key, (target, rw) => TxReentrantLock.withWriteLock(rw, writeJson(target, content)))
+        yield* withResolved(key, (target, rw) => TxReentrantLock.withWriteLock(rw, writeJson(target, content, mode)))
       })
 
     const list: Interface["list"] = Effect.fn("Storage.list")(function* (prefix: string[]) {

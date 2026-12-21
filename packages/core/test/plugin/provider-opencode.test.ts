@@ -151,6 +151,7 @@ describe("OpencodePlugin", () => {
           authorization,
           release: gate.resolve,
           server: Bun.serve({
+            hostname: "127.0.0.1",
             port: 0,
             fetch: async (request) => {
               await gate.promise

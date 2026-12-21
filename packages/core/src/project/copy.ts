@@ -8,7 +8,7 @@ import { Git } from "../git"
 import { makeLocationNode } from "../effect/app-node"
 import { Project } from "../project"
 import { ProjectDirectories } from "./directories"
-import { makeGitWorktreeStrategy } from "./copy-strategies"
+import { DirectoryUnavailableError, ListEntry, makeGitWorktreeStrategy, type Strategy } from "./copy-strategies"
 import { Slug } from "../util/slug"
 import { EventV2 } from "../event"
 import { Database } from "../database/database"
@@ -39,12 +39,6 @@ export type RefreshResult = typeof RefreshResult.Type
 export const Copy = ProjectCopy.Copy
 export type Copy = typeof Copy.Type
 
-export const ListEntry = Schema.Struct({
-  directory: AbsolutePath,
-  type: Schema.Literals(["root", "copy"]),
-}).annotate({ identifier: "ProjectCopy.ListEntry" })
-export type ListEntry = typeof ListEntry.Type
-
 export class SourceDirectoryNotFoundError extends Schema.TaggedErrorClass<SourceDirectoryNotFoundError>()(
   "ProjectCopy.SourceDirectoryNotFoundError",
   { directory: AbsolutePath },
@@ -52,11 +46,6 @@ export class SourceDirectoryNotFoundError extends Schema.TaggedErrorClass<Source
 
 export class DestinationExistsError extends Schema.TaggedErrorClass<DestinationExistsError>()(
   "ProjectCopy.DestinationExistsError",
-  { directory: AbsolutePath },
-) {}
-
-export class DirectoryUnavailableError extends Schema.TaggedErrorClass<DirectoryUnavailableError>()(
-  "ProjectCopy.DirectoryUnavailableError",
   { directory: AbsolutePath },
 ) {}
 
@@ -83,20 +72,7 @@ export type Error =
   | StrategyUnavailableError
   | Git.WorktreeError
 
-export interface Strategy {
-  readonly id: StrategyID
-  readonly create: (input: {
-    sourceDirectory: AbsolutePath
-    directory: AbsolutePath
-  }) => Effect.Effect<Copy, Git.WorktreeError | DirectoryUnavailableError>
-  readonly remove: (input: {
-    directory: AbsolutePath
-    force: boolean
-  }) => Effect.Effect<void, Git.WorktreeError | DirectoryUnavailableError>
-  readonly list: (directory: AbsolutePath) => Effect.Effect<ListEntry[], Git.WorktreeError | DirectoryUnavailableError>
-}
-
-export { Event }
+export { Event, DirectoryUnavailableError, ListEntry, type Strategy }
 
 export interface Interface {
   readonly register: (strategy: Strategy) => Effect.Effect<void, DuplicateStrategyError>

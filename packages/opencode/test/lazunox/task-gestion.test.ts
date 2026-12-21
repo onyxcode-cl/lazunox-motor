@@ -519,6 +519,35 @@ describe("Reanudar un ayudante perdido", () => {
     }),
   )
 
+  bg.instance("solo gratis protege al ayudante reanudado después de reiniciar", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        sessionID: chat.id,
+        messageID: assistant.parentID,
+        type: "text",
+        text: "Revisa los cambios",
+        metadata: { lazunox_free_only: true },
+      })
+      const child = yield* perdido(chat.id, yield* InstanceState.directory, sessions)
+      const scope = yield* Scope.Scope
+      const called: SessionPrompt.PromptInput[] = []
+      const prompt = {
+        cancel: () => Effect.void,
+        prompt: (input: SessionPrompt.PromptInput) => {
+          called.push(input)
+          return Effect.succeed(reply(input, "ok"))
+        },
+      }
+      const jobs = yield* BackgroundJob.Service
+      expect(yield* reanudarAyudante({ sessionID: chat.id, id: child.id, prompt, scope })).toEqual({ ok: true })
+      yield* jobs.wait({ id: child.id })
+      expect(called[0]?.parts[0]).toMatchObject({ text: MENSAJE_REANUDAR, metadata: { lazunox_free_only: true } })
+    }),
+  )
+
   bg.instance("lanza un turno nuevo en la hija con el mensaje fijo, quita la lápida y avisa al padre", () =>
     Effect.gen(function* () {
       const ses = yield* Session.Service

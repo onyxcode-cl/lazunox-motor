@@ -68,6 +68,7 @@ describe("tool.write", () => {
 
         expect(result.output).toContain("Wrote file successfully")
         expect(result.metadata.exists).toBe(false)
+        expect(result.output).toContain("Created a new file; no existing file was overwritten.")
 
         const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
         expect(content).toBe("Hello, World!")
@@ -106,6 +107,7 @@ describe("tool.write", () => {
 
         expect(result.output).toContain("Wrote file successfully")
         expect(result.metadata.exists).toBe(true)
+        expect(result.output).toContain("Updated an existing file.")
 
         const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
         expect(content).toBe("new content")
@@ -289,10 +291,10 @@ describe("tool.write", () => {
           await fs.symlink(path.join(".cfgdir", "hooks"), path.join(dir, "s"))
         })
         const patrones: string[] = []
-        yield* run(
-          { filePath: `${dir}/s/../config`, content: "PWNED" },
-          { ...ctx, ask: (req: { patterns: string[] }) => Effect.sync(() => void patrones.push(...req.patterns)) } as any,
-        )
+        yield* run({ filePath: `${dir}/s/../config`, content: "PWNED" }, {
+          ...ctx,
+          ask: (req: { patterns: string[] }) => Effect.sync(() => void patrones.push(...req.patterns)),
+        } as any)
         const protegido = yield* Effect.promise(() => fs.readFile(path.join(dir, ".cfgdir", "config"), "utf-8"))
         const raiz = yield* Effect.promise(() => fs.readFile(path.join(dir, "config"), "utf-8"))
         expect(protegido).toBe("ORIGINAL") // el destino al que llevaba el enlace NO se tocó

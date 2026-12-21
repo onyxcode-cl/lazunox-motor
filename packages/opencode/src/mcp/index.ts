@@ -172,6 +172,8 @@ export interface ServerInstructions {
 
 /** An MCP tool in its native shape; consumers adapt it to their own tool format. */
 export interface McpTool {
+  /** Identidad del cliente registrado, antes de normalizar su nombre para construir la clave. */
+  readonly server?: string
   /** Shared cached definition; consumers must copy rather than mutate it. */
   readonly def: MCPToolDef
   readonly client: MCPClient
@@ -829,7 +831,7 @@ const layer = Layer.effect(
         for (const def of listed) {
           const key = McpCatalog.toolName(clientName, def.name)
           if (Politica.herramientaDenegada(key)) continue // Lazunox (7.20): «tools» de la política también vale para las de MCP
-          result[key] = { def, client, timeout }
+          result[key] = { def, client, timeout, server: clientName }
         }
       }
       return result

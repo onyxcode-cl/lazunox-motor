@@ -66,6 +66,7 @@ export const ApplyPatchTool = Tool.define(
         deletions: number
         bom: boolean
         utf16?: boolean
+        renameOnly?: boolean
       }> = []
 
       let totalDiff = ""
@@ -113,6 +114,32 @@ export const ApplyPatchTool = Tool.define(
               )
             }
 
+            const movePath = hunk.move_path ? path.resolve(instance.directory, hunk.move_path) : undefined
+            yield* assertExternalDirectoryEffect(ctx, movePath)
+            if (movePath) {
+              yield* Patch.verifyMoveDestination(movePath).pipe(
+                Effect.provideService(FSUtil.Service, afs),
+                Effect.mapError((error) => new Error(`apply_patch verification failed: ${error.message}`)),
+              )
+            }
+
+            // A pure move must never decode or rewrite the source (including binary files).
+            if (movePath && hunk.chunks.length === 0) {
+              fileChanges.push({
+                filePath,
+                movePath,
+                oldContent: "",
+                newContent: "",
+                type: "move",
+                diff: "",
+                additions: 0,
+                deletions: 0,
+                bom: false,
+                renameOnly: true,
+              })
+              break
+            }
+
             const source = yield* Bom.readFile(afs, filePath)
             const oldContent = source.text
             let newContent = oldContent
@@ -139,9 +166,6 @@ export const ApplyPatchTool = Tool.define(
               if (change.added) additions += change.count || 0
               if (change.removed) deletions += change.count || 0
             }
-
-            const movePath = hunk.move_path ? path.resolve(instance.directory, hunk.move_path) : undefined
-            yield* assertExternalDirectoryEffect(ctx, movePath)
 
             fileChanges.push({
               filePath,
@@ -247,6 +271,12 @@ export const ApplyPatchTool = Tool.define(
 
           case "move":
             if (change.movePath) {
+              if (change.renameOnly) {
+                yield* Patch.moveFile(change.filePath, change.movePath).pipe(Effect.provideService(FSUtil.Service, afs))
+                updates.push({ file: change.filePath, event: "unlink" })
+                updates.push({ file: change.movePath, event: "add" })
+                break
+              }
               // Create parent directories (recursive: true is safe on existing/root dirs)
 
               yield* afs.writeWithDirs(change.movePath!, Bom.salida(change.newContent, change.bom, change.utf16))
@@ -263,7 +293,7 @@ export const ApplyPatchTool = Tool.define(
         }
 
         if (edited) {
-          if ((yield* format.file(edited)) && !change.utf16) {
+          if (!change.renameOnly && (yield* format.file(edited)) && !change.utf16) {
             yield* Bom.syncFile(afs, edited, change.bom)
           }
           yield* events.publish(FileSystem.Event.Edited, { file: edited })
@@ -291,8 +321,11 @@ export const ApplyPatchTool = Tool.define(
         if (change.type === "delete") {
           return `D ${path.relative(instance.worktree, change.filePath).replaceAll("\\", "/")}`
         }
-        const target = change.movePath ?? change.filePath
-        return `M ${path.relative(instance.worktree, target).replaceAll("\\", "/")}`
+        const target = path.relative(instance.worktree, change.movePath ?? change.filePath).replaceAll("\\", "/")
+        if (change.renameOnly) {
+          return `M ${target} (renombrado de ${path.relative(instance.worktree, change.filePath).replaceAll("\\", "/")} a ${target}, sin cambios de contenido)`
+        }
+        return `M ${target}`
       })
       let output = `Success. Updated the following files:\n${summaryLines.join("\n")}`
 

@@ -1,7 +1,7 @@
 import os from "os"
 import { InstallationVersion } from "../../installation/version"
 import { Effect } from "effect"
-import { define } from "../internal"
+import { define } from "../definition"
 import { ProviderV2 } from "../../provider"
 
 export const GitLabPlugin = define({

@@ -147,14 +147,16 @@ const flujoRoot = LayerNode.group([
   LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] }),
 ])
 
-
 const montar = (fondo: boolean) =>
   testEffect(
     LayerNode.compile(flujoRoot, [
       [SessionSummary.node, summary],
       [LSP.node, lsp],
       [MCP.node, mcp],
-      [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: fondo })],
+      [
+        RuntimeFlags.node,
+        RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: fondo }),
+      ],
     ]),
   )
 const conFondo = montar(true)
@@ -204,7 +206,6 @@ const arrancar = Effect.fn("lote.arrancar")(function* () {
 const nombresDeHerramientas = (cuerpo: any): string[] =>
   (cuerpo.tools ?? []).map((t: any) => t?.function?.name ?? t?.name).filter(Boolean)
 
-
 const it = testEffect(
   LayerNode.compile(flujoRoot, [
     [SessionSummary.node, summary],
@@ -226,7 +227,12 @@ const herramientasDelRevisor = (permission: Session.Info["permission"]) =>
     const sessions = yield* Session.Service
     const chat = yield* sessions.create({ title: "review", permission })
     yield* llm.text('{"findings":[],"overall_correctness":"correct","overall_explanation":"nada"}')
-    yield* (yield* SessionPrompt.Service).command({ sessionID: chat.id, command: "review", arguments: "", model: "test/test-model" })
+    yield* (yield* SessionPrompt.Service).command({
+      sessionID: chat.id,
+      command: "review",
+      arguments: "",
+      model: "test/test-model",
+    })
     const entradas = yield* llm.inputs
     const hijas = yield* sessions.children(chat.id)
     return { nombres: nombresDeHerramientas(entradas[0]).sort(), hijas, entradas }
@@ -234,21 +240,111 @@ const herramientasDelRevisor = (permission: Session.Info["permission"]) =>
 
 type R = { permission: string; pattern: string; action: "allow" | "ask" | "deny" }
 const r = (permission: string, pattern: string, action: R["action"]): R => ({ permission, pattern, action })
-const readRules = [r("read", "*", "allow"), r("read", "*.env", "ask"), r("read", "*.env.*", "ask"), r("read", "*.env.example", "allow"), r("read", "mcp:*", "ask")]
-const MARCAS_LECTURA = ["git branch", "git show", "git rev-parse", "git status", "git diff", "git log", "ls", "dir", "pwd", "Get-ChildItem", "Get-Location"]
-const GIT_CFG = [".git/*", "*/.git/*", ".gitattributes", "*/.gitattributes", ".gitmodules", "*/.gitmodules"].flatMap((p) => [r("edit", p, "ask"), r("write", p, "ask")])
+const readRules = [
+  r("read", "*", "allow"),
+  r("read", "*.env", "ask"),
+  r("read", "*.env.*", "ask"),
+  r("read", "*.env.example", "allow"),
+  r("read", "mcp:*", "ask"),
+]
+const MARCAS_LECTURA = [
+  "git branch",
+  "git show",
+  "git rev-parse",
+  "git status",
+  "git diff",
+  "git log",
+  "ls",
+  "dir",
+  "pwd",
+  "Get-ChildItem",
+  "Get-Location",
+]
+const GIT_CFG = [".git/*", "*/.git/*", ".gitattributes", "*/.gitattributes", ".gitmodules", "*/.gitmodules"].flatMap(
+  (p) => [r("edit", p, "ask"), r("write", p, "ask")],
+)
 /** Copia de `rulesetForMode` (app, `src/shared/permission-rules.ts`) para los modos que importan. */
 const MODOS: Record<string, R[]> = {
-  "Preguntar siempre": [r("edit", "*", "ask"), r("write", "*", "ask"), ...readRules, r("bash", "*", "ask"), r("webfetch", "*", "ask"), r("websearch", "*", "ask"), r("external_directory", "*", "ask"), r("task", "*", "ask")],
-  "Editar sin preguntar": [r("edit", "*", "allow"), r("write", "*", "allow"), ...GIT_CFG, ...readRules, r("bash", "*", "ask"), r("webfetch", "*", "ask"), r("websearch", "*", "ask"), r("external_directory", "*", "ask"), r("task", "*", "allow")],
-  "Solo explorar": [r("edit", "*", "deny"), r("edit", ".opencode/plans/*.md", "allow"), r("write", "*", "deny"), r("write", ".opencode/plans/*.md", "allow"), ...readRules, r("bash", "*", "ask"), ...MARCAS_LECTURA.map((c) => r("bash", `${c} *`, "ask")), r("webfetch", "*", "allow"), r("websearch", "*", "allow"), r("external_directory", "*", "ask"), r("task", "*", "ask"), r("task", "general", "deny")],
-  "Automático": [r("edit", "*", "allow"), r("write", "*", "allow"), ...GIT_CFG, ...readRules, r("bash", "*", "ask"), ...[...MARCAS_LECTURA, "npm run", "npm test"].map((c) => r("bash", `${c} *`, "ask")), r("webfetch", "*", "ask"), r("websearch", "*", "ask"), r("external_directory", "*", "ask"), r("task", "*", "allow")],
-  "Todo sin preguntar": [r("edit", "*", "allow"), r("write", "*", "allow"), r("read", "*", "allow"), r("bash", "*", "allow"), r("webfetch", "*", "allow"), r("websearch", "*", "allow"), r("external_directory", "*", "allow"), r("task", "*", "allow")],
+  "Preguntar siempre": [
+    r("edit", "*", "ask"),
+    r("write", "*", "ask"),
+    ...readRules,
+    r("bash", "*", "ask"),
+    r("webfetch", "*", "ask"),
+    r("websearch", "*", "ask"),
+    r("external_directory", "*", "ask"),
+    r("task", "*", "ask"),
+  ],
+  "Editar sin preguntar": [
+    r("edit", "*", "allow"),
+    r("write", "*", "allow"),
+    ...GIT_CFG,
+    ...readRules,
+    r("bash", "*", "ask"),
+    r("webfetch", "*", "ask"),
+    r("websearch", "*", "ask"),
+    r("external_directory", "*", "ask"),
+    r("task", "*", "allow"),
+  ],
+  "Solo explorar": [
+    r("edit", "*", "deny"),
+    r("edit", ".opencode/plans/*.md", "allow"),
+    r("write", "*", "deny"),
+    r("write", ".opencode/plans/*.md", "allow"),
+    ...readRules,
+    r("bash", "*", "ask"),
+    ...MARCAS_LECTURA.map((c) => r("bash", `${c} *`, "ask")),
+    r("webfetch", "*", "allow"),
+    r("websearch", "*", "allow"),
+    r("external_directory", "*", "ask"),
+    r("task", "*", "ask"),
+    r("task", "general", "deny"),
+  ],
+  Automático: [
+    r("edit", "*", "allow"),
+    r("write", "*", "allow"),
+    ...GIT_CFG,
+    ...readRules,
+    r("bash", "*", "ask"),
+    ...[...MARCAS_LECTURA, "npm run", "npm test"].map((c) => r("bash", `${c} *`, "ask")),
+    r("webfetch", "*", "ask"),
+    r("websearch", "*", "ask"),
+    r("external_directory", "*", "ask"),
+    r("task", "*", "allow"),
+  ],
+  "Todo sin preguntar": [
+    r("edit", "*", "allow"),
+    r("write", "*", "allow"),
+    r("read", "*", "allow"),
+    r("bash", "*", "allow"),
+    r("webfetch", "*", "allow"),
+    r("websearch", "*", "allow"),
+    r("external_directory", "*", "allow"),
+    r("task", "*", "allow"),
+  ],
 }
 
 // --- Copia del guardián de subagentes de la app (subagent-guard.ts): mismo comparador, mismas claves base ---
 const BS = String.fromCharCode(92)
-const BASE_KEYS = ["*", "bash", "edit", "write", "read", "glob", "grep", "list", "webfetch", "websearch", "task", "skill", "question", "external_directory", "doom_loop", "computer_*", "browser_*"]
+const BASE_KEYS = [
+  "*",
+  "bash",
+  "edit",
+  "write",
+  "read",
+  "glob",
+  "grep",
+  "list",
+  "webfetch",
+  "websearch",
+  "task",
+  "skill",
+  "question",
+  "external_directory",
+  "doom_loop",
+  "computer_*",
+  "browser_*",
+]
 const RANK: Record<string, number> = { deny: 0, ask: 1, allow: 2 }
 const SPECIAL = ".+^$" + String.fromCharCode(123, 125) + "()|[]" + BS
 function wmatch(str: string, pattern: string) {
@@ -273,7 +369,10 @@ function escalaciones(parent: R[], agentRules: R[], parentSession: R[]) {
   const extra: R[] = []
   if (!agentRules.some((x) => x.permission === "todowrite")) extra.push(r("todowrite", "*", "deny"))
   if (!agentRules.some((x) => x.permission === "task")) extra.push(r("task", "*", "deny"))
-  const child = agentRules.concat(parentSession.filter((x) => x.permission === "external_directory" || x.action === "deny"), extra)
+  const child = agentRules.concat(
+    parentSession.filter((x) => x.permission === "external_directory" || x.action === "deny"),
+    extra,
+  )
   const all = parent.concat(child)
   const keys = new Set(BASE_KEYS)
   for (const x of all) keys.add(x.permission)
@@ -290,7 +389,56 @@ function escalaciones(parent: R[], agentRules: R[], parentSession: R[]) {
   return out
 }
 
-const GITS_LECTURA = ["git status", "git diff", "git diff --no-ext-diff HEAD~1", "git log --oneline -5", "git show HEAD"]
+const GITS_LECTURA = [
+  "git status",
+  "git diff",
+  "git diff --no-ext-diff HEAD~1",
+  "git log --oneline -5",
+  "git show HEAD",
+]
+const soloAgentes = testEffect(LayerNode.compile(AgentSvc.node))
+
+describe("explore para planes: lo declarado y lo efectivo nunca superan al padre", () => {
+  for (const [modo, sesion] of Object.entries(MODOS)) {
+    soloAgentes.instance(`${modo}: el guardián admite explore con shell en ask`, () =>
+      Effect.gen(function* () {
+        const agentes = yield* AgentSvc.Service
+        const explore = yield* agentes.get("explore")
+        const build = yield* agentes.get("build")
+        expect(escalaciones([...build.permission, ...sesion], explore.permission, sesion)).toEqual([])
+        const hija = deriveSubagentSessionPermission({
+          parentSessionPermission: sesion,
+          parentAgentPermission: build.permission,
+          subagent: explore,
+        })
+        for (const permiso of ["bash", "webfetch", "websearch"])
+          expect(Permission.evaluate(permiso, "*", explore.permission).action).toBe("ask")
+        // V31: en su sesión, el shell de explore es el del padre (ni más ni menos); la web sigue preguntando.
+        expect(Permission.evaluate("bash", "ls", explore.permission, hija).action).toBe(
+          Permission.evaluate("bash", "ls", build.permission, sesion).action,
+        )
+        for (const permiso of ["webfetch", "websearch"])
+          expect(Permission.evaluate(permiso, "*", explore.permission, hija).action).toBe("ask")
+        for (const permiso of ["edit", "write", "task"])
+          expect(Permission.evaluate(permiso, "*", explore.permission, hija).action).toBe("deny")
+        expect(Permission.evaluate("read", "mcp:secreto", explore.permission, hija).action).toBe("ask")
+        // Un padre más estricto que los modos habituales también limita a explore.
+        const cerrada = deriveSubagentSessionPermission({
+          parentSessionPermission: Permission.fromConfig({
+            bash: "deny",
+            webfetch: "deny",
+            read: { "privado/*": "deny" },
+          }),
+          parentAgentPermission: build.permission,
+          subagent: explore,
+        })
+        expect(Permission.evaluate("bash", "git status", explore.permission, cerrada).action).toBe("deny")
+        expect(Permission.evaluate("webfetch", "https://example.com", explore.permission, cerrada).action).toBe("deny")
+        expect(Permission.evaluate("read", "privado/clave", explore.permission, cerrada).action).toBe("deny")
+      }),
+    )
+  }
+})
 
 describe("revisor y verificador: git de solo lectura en «preguntar» con los rulesets de cada modo de Code", () => {
   for (const [modo, sesion] of Object.entries(MODOS)) {
@@ -310,7 +458,8 @@ describe("revisor y verificador: git de solo lectura en «preguntar» con los ru
             if (o === "git diff > f") continue
             expect(`${o} => ${ev("bash", o)}`).toBe(`${o} => deny`)
           }
-          for (const p of ["edit", "write", "task", "webfetch", "todowrite"]) expect(`${p} => ${ev(p, "x")}`).toBe(`${p} => deny`)
+          for (const p of ["edit", "write", "task", "webfetch", "todowrite"])
+            expect(`${p} => ${ev(p, "x")}`).toBe(`${p} => deny`)
           // Lo declarado (`GET /agent`) frente al padre (agente + sesión), con el comparador del guardián de la app.
           const padre = [...build.permission, ...sesion] as R[]
           expect(escalaciones(padre, revisor.permission as R[], sesion)).toEqual([])
@@ -346,12 +495,21 @@ describe("revisor y verificador: git de solo lectura en «preguntar» con los ru
           const agentes = yield* AgentSvc.Service
           const ver = (yield* agentes.get("verificador"))!
           const build = (yield* agentes.get("build"))!
-          const sub = deriveSubagentSessionPermission({ parentSessionPermission: sesion as any, parentAgentPermission: build.permission, subagent: ver })
+          const sub = deriveSubagentSessionPermission({
+            parentSessionPermission: sesion as any,
+            parentAgentPermission: build.permission,
+            subagent: ver,
+          })
           const ev = (p: string, pat: string) => Permission.evaluate(p, pat, ver.permission, sub).action
-          for (const g of ["git diff", "bun test src/a.test.ts", "npm run typecheck", "pytest -q"]) expect(`${modo}: ${g} => ${ev("bash", g)}`).toBe(`${modo}: ${g} => ask`)
-          for (const o of ["rm -rf .", "git push", "curl x"]) expect(`${modo}: ${o} => ${ev("bash", o)}`).toBe(`${modo}: ${o} => deny`)
-          for (const p of ["edit", "write", "task", "webfetch"]) expect(`${modo}: ${p} => ${ev(p, "x")}`).toBe(`${modo}: ${p} => deny`)
-          expect(escalaciones([...build.permission, ...sesion] as R[], ver.permission as R[], sesion as R[])).toEqual([])
+          for (const g of ["git diff", "bun test src/a.test.ts", "npm run typecheck", "pytest -q"])
+            expect(`${modo}: ${g} => ${ev("bash", g)}`).toBe(`${modo}: ${g} => ask`)
+          for (const o of ["rm -rf .", "git push", "curl x"])
+            expect(`${modo}: ${o} => ${ev("bash", o)}`).toBe(`${modo}: ${o} => deny`)
+          for (const p of ["edit", "write", "task", "webfetch"])
+            expect(`${modo}: ${p} => ${ev(p, "x")}`).toBe(`${modo}: ${p} => deny`)
+          expect(escalaciones([...build.permission, ...sesion] as R[], ver.permission as R[], sesion as R[])).toEqual(
+            [],
+          )
         }
       }),
     60_000,

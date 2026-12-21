@@ -90,6 +90,29 @@ describe("OpenAI-compatible Chat route", () => {
     }),
   )
 
+  it.effect("reads effort from the current compatible provider's options", () =>
+    Effect.gen(function* () {
+      const provider = OpenAICompatible.configure({
+        provider: "opencode-go",
+        baseURL: "https://go.test/v1/",
+        apiKey: "test",
+      })
+      const input = LLM.request({ model: provider.model("deepseek-v4-flash"), prompt: "think" })
+      for (const effort of ["high", "max"]) {
+        const prepared = yield* LLMClient.prepare(
+          LLM.updateRequest(input, {
+            providerOptions: {
+              "opencode-go": { reasoningEffort: effort },
+              openai: { reasoningEffort: "low" },
+            },
+          }),
+        )
+        expect(prepared.body).toMatchObject({ reasoning_effort: effort })
+        expect(prepared.body).not.toHaveProperty("reasoning")
+      }
+    }),
+  )
+
   it.effect("provides model helpers for compatible provider families", () =>
     Effect.gen(function* () {
       expect(

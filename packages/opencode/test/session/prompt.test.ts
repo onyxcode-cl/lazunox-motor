@@ -6,7 +6,8 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { LLMEvent } from "@opencode-ai/llm"
 import path from "path"
 import { fileURLToPath } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -17,6 +18,7 @@ import { Config } from "@/config/config"
 import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
 import { Permission } from "../../src/permission"
+import { PermissionReview } from "../../src/permission/review"
 import { Plugin } from "../../src/plugin"
 import { Provider as ProviderSvc } from "@/provider/provider"
 import { Env } from "../../src/env"
@@ -31,6 +33,7 @@ import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
+import { PausaCompactacion } from "../../src/session/pausa-compactacion"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
@@ -52,7 +55,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
-import { reply, TestLLMServer } from "../lib/llm-server"
+import { httpError, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -170,6 +173,7 @@ const testLLMServerNode = LayerNode.make({ service: TestLLMServer, layer: TestLL
 
 const promptRoot = LayerNode.group([
   SessionPrompt.node,
+  PausaCompactacion.node,
   Session.node,
   SessionProjector.node,
   MessageV2.node,
@@ -208,7 +212,7 @@ const promptRoot = LayerNode.group([
   RuntimeFlags.node,
 ])
 
-function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking" }) {
+function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; processor?: "blocking"; llm?: LLM.Interface }) {
   const replacements = [
     [SessionSummary.node, summary],
     [LSP.node, lsp],
@@ -218,6 +222,7 @@ function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; proces
   if (input?.processor === "blocking") {
     return LayerNode.compile(promptRoot, [...replacements, [SessionProcessor.node, blockingProcessor]])
   }
+  if (input?.llm) return LayerNode.compile(promptRoot, [...replacements, [LLM.node, Layer.succeed(LLM.Service, input.llm)]])
   return LayerNode.compile(promptRoot, replacements)
 }
 
@@ -298,6 +303,21 @@ function providerCfg(url: string) {
           ...cfg.provider.test.options,
           baseURL: url,
         },
+      },
+    },
+  }
+}
+
+function quotaProviderCfg(url: string) {
+  const config = providerCfg(url)
+  return {
+    ...config,
+    provider: {
+      ...config.provider,
+      otro: {
+        ...config.provider.test,
+        id: "otro",
+        models: { bueno: { ...cfg.provider.test.models["test-model"], id: "bueno" } },
       },
     },
   }
@@ -444,6 +464,73 @@ const boot = Effect.fn("test.boot")(function* (input?: { title?: string }) {
 
 // Loop semantics
 
+it.instance("cambiar_modelo continúa el turno, conserva el agente y publica el evento", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => {
+      const config = providerCfg(url)
+      return {
+        ...config,
+        provider: {
+          test: {
+            ...config.provider.test,
+            models: {
+              ...config.provider.test.models,
+              "fable-5.2": { ...cfg.provider.test.models["test-model"], id: "fable-5.2", name: "Fable 5.2" },
+            },
+          },
+        },
+      }
+    })
+    const { prompt, sessions, chat } = yield* boot()
+    const events = yield* EventV2Bridge.Service
+    const cambios: unknown[] = []
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type === "session.modelo.cambiado") cambios.push(event.data)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "Sigue con FÁBLE" }],
+    })
+    yield* llm.tool("cambiar_modelo", { modelo: "Fable" })
+    yield* llm.text("Sigo con el nuevo modelo")
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role !== "assistant") throw new Error("Expected assistant")
+    expect(result.info.modelID).toBe(ModelV2.ID.make("fable-5.2"))
+    expect(result.info.agent).toBe("build")
+    expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["test-model", "fable-5.2"])
+    expect(JSON.stringify((yield* llm.hits)[1].body)).toContain(
+      "Sigue con el pedido original de la persona. El modelo del chat no cambia al encargar trabajos a otros modelos.",
+    )
+    expect(JSON.stringify((yield* llm.hits)[1].body)).toContain("usa task con modelo: A")
+    expect(JSON.stringify((yield* llm.hits)[1].body)).not.toContain("cámbiate con cambiar_modelo cuando llegues")
+    expect(cambios).toEqual([
+      {
+        sessionID: chat.id,
+        anterior: ref,
+        nuevo: { providerID: ref.providerID, modelID: "fable-5.2" },
+        motivo: "La persona pidió seguir con Fable 5.2",
+      },
+    ])
+    expect((yield* sessions.get(chat.id)).model?.id).toBe(ModelV2.ID.make("fable-5.2"))
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    expect(
+      messages.some(
+        (m) =>
+          m.info.role === "user" &&
+          m.info.model.modelID === "fable-5.2" &&
+          m.parts.some((p) => p.type === "text" && p.synthetic),
+      ),
+    ).toBe(true)
+  }),
+)
+
 noLLMServer.instance(
   "loop exits immediately when last assistant has stop finish",
   () =>
@@ -529,6 +616,22 @@ it.instance("loop exits without an LLM request for interrupted orphan tool calls
   }),
 )
 
+it.instance("a short free request uses one model call including the automatic title", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({})
+    const text = "Revisa mi proyecto"
+    yield* user(chat.id, text)
+    yield* llm.text("Listo")
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.parts.some((part) => part.type === "text" && part.text === "Listo")).toBe(true)
+    expect((yield* sessions.get(chat.id)).title).toBe(text)
+    expect(yield* llm.calls).toBe(1)
+  }),
+)
+
 it.instance("loop calls LLM and returns assistant message", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
@@ -551,6 +654,243 @@ it.instance("loop calls LLM and returns assistant message", () =>
     const parts = result.parts.filter((p) => p.type === "text")
     expect(parts.some((p) => p.type === "text" && p.text === "world")).toBe(true)
     expect(yield* llm.hits).toHaveLength(1)
+  }),
+)
+;[
+  {
+    name: "insufficient_quota",
+    body: {
+      error: { message: "You exceeded your current quota, please check billing details.", type: "insufficient_quota" },
+    },
+  },
+  { name: "generic long retry", body: { error: { message: "Request rejected" } } },
+  {
+    name: "Gemini daily quota",
+    body: { error: { message: "RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier" } },
+  },
+  { name: "FreeUsageLimitError", body: { error: { message: "Free usage exceeded", type: "FreeUsageLimitError" } } },
+  {
+    name: "GoUsageLimitError",
+    body: {
+      error: { message: "Subscription quota exceeded", type: "GoUsageLimitError" },
+      metadata: { workspace: "wrk_test", limitName: "monthly" },
+    },
+  },
+].forEach((scenario) => {
+  it.instance(`quota recovery: ${scenario.name} ends immediately and another provider answers`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(quotaProviderCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const status = yield* SessionStatus.Service
+      const chat = yield* sessions.create({ title: "Pinned" })
+      yield* llm.push(httpError(429, scenario.body, { "retry-after": "3600" }))
+      const failed = yield* prompt
+        .prompt({
+          sessionID: chat.id,
+          model: ref,
+          parts: [{ type: "text", text: "hola" }],
+        })
+        .pipe(Effect.timeout("5 seconds"))
+      expect(failed.info.role).toBe("assistant")
+      if (failed.info.role !== "assistant") throw new Error("expected assistant")
+      expect(failed.info.error?.name).toBe("APIError")
+      if (failed.info.error?.name !== "APIError") throw new Error("expected APIError")
+      expect(failed.info.error.data.isRetryable).toBe(false)
+      if (scenario.name === "generic long retry") {
+        expect(failed.info.error.data.message).toContain("Request rejected")
+        expect(failed.info.error.data.message).toContain("exceeds 60 seconds")
+        expect(failed.info.error.data.message).toContain("Retry after")
+      }
+      if (scenario.name === "FreeUsageLimitError") expect(failed.info.error.data.action?.reason).toBe("free_tier_limit")
+      if (scenario.name === "GoUsageLimitError")
+        expect(failed.info.error.data.action?.reason).toBe("account_rate_limit")
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      expect(yield* llm.calls).toBe(1)
+      const stored = (yield* sessions.messages({ sessionID: chat.id })).find(
+        (message) => message.info.id === failed.info.id,
+      )
+      expect(stored?.info).toEqual(failed.info)
+      yield* llm.text("funciono")
+      const answered = yield* prompt
+        .prompt({
+          sessionID: chat.id,
+          model: { providerID: ProviderV2.ID.make("otro"), modelID: ModelV2.ID.make("bueno") },
+          parts: [{ type: "text", text: "sigue" }],
+        })
+        .pipe(Effect.timeout("5 seconds"))
+      expect(answered.info).toMatchObject({ role: "assistant", providerID: "otro", modelID: "bueno" })
+      expect(answered.parts.some((part) => part.type === "text" && part.text === "funciono")).toBe(true)
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      expect(yield* llm.calls).toBe(2)
+    }),
+  )
+})
+
+it.instance("quota recovery: a 2 second transient limit still retries", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.push(
+      httpError(429, { error: { message: "Too many requests" } }, { "retry-after": "2" }),
+      reply().text("reintentado").stop(),
+    )
+    const started = Date.now()
+    const fiber = yield* prompt
+      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "hola" }] })
+      .pipe(Effect.forkChild)
+    const retry = yield* pollWithTimeout(
+      status.get(chat.id).pipe(Effect.map((value) => (value.type === "retry" ? value : undefined))),
+      "never entered retry",
+      "5 seconds",
+    )
+    expect(retry.attempt).toBe(1)
+    const result = yield* Fiber.join(fiber).pipe(Effect.timeout("5 seconds"))
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900)
+    expect(result.parts.some((part) => part.type === "text" && part.text === "reintentado")).toBe(true)
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+it.instance("quota recovery: a new prompt interrupts retry and uses its own model", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(quotaProviderCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.push(httpError(429, { error: { message: "Too many requests" } }, { "retry-after": "60" }))
+    const first = yield* prompt
+      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "hola" }] })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      status.get(chat.id).pipe(Effect.map((value) => (value.type === "retry" ? true : undefined))),
+      "never entered retry",
+      "5 seconds",
+    )
+    yield* llm.text("nuevo modelo")
+    const result = yield* prompt
+      .prompt({
+        sessionID: chat.id,
+        model: { providerID: ProviderV2.ID.make("otro"), modelID: ModelV2.ID.make("bueno") },
+        parts: [{ type: "text", text: "sigue" }],
+      })
+      .pipe(Effect.timeout("5 seconds"))
+    yield* Fiber.join(first)
+    expect(result.info).toMatchObject({ role: "assistant", providerID: "otro", modelID: "bueno" })
+    expect(result.parts.some((part) => part.type === "text" && part.text === "nuevo modelo")).toBe(true)
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+it.instance("quota recovery: configured free fallback still precedes the terminal quota error", () =>
+  Effect.gen(function* () {
+    const previous = process.env.OPENCODE_CONFIG_CONTENT
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+          respaldo: { modelos: ["otro/bueno"], otro_proveedor: true },
+        })
+      }),
+      () =>
+        Effect.sync(() => {
+          if (previous === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+          else process.env.OPENCODE_CONFIG_CONTENT = previous
+        }),
+    )
+    const { llm } = yield* useServerConfig(quotaProviderCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* llm.push(
+      httpError(
+        429,
+        { error: { message: "You exceeded your current quota", type: "insufficient_quota" } },
+        { "retry-after": "3600" },
+      ),
+      reply().text("respaldo responde").stop(),
+    )
+    const result = yield* prompt
+      .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "hola" }] })
+      .pipe(Effect.timeout("5 seconds"))
+    expect(result.info).toMatchObject({ role: "assistant", providerID: "otro", modelID: "bueno" })
+    if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
+    expect(result.parts.some((part) => part.type === "text" && part.text === "respaldo responde")).toBe(true)
+    expect(result.parts.some((part) => part.type === "text" && part.metadata?.lazunox_respaldo)).toBe(true)
+    expect((yield* llm.inputs).map((input) => input.model)).toEqual(["test-model", "bueno"])
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+noLLMServer.instance("retry interruption releases the session runner without waiting for the provider", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* SessionRunState.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const interrupted = { info: yield* user(chat.id, "hola"), parts: [] }
+    const ready = yield* Deferred.make<void>()
+    const first = yield* run
+      .ensureRunning(
+        chat.id,
+        Effect.succeed(interrupted),
+        Effect.gen(function* () {
+          yield* status.set(chat.id, {
+            type: "retry",
+            attempt: 1,
+            message: "Too many requests",
+            next: Date.now() + 60_000,
+          })
+          yield* Deferred.succeed(ready, undefined)
+          return yield* Effect.never
+        }),
+      )
+      .pipe(Effect.forkChild)
+    yield* Deferred.await(ready)
+    yield* run.interruptRetry(chat.id).pipe(Effect.timeout("1 second"))
+    expect(yield* Fiber.join(first)).toEqual(interrupted)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+    const resumed = { info: yield* user(chat.id, "sigue"), parts: [] }
+    expect(yield* run.ensureRunning(chat.id, Effect.succeed(interrupted), Effect.succeed(resumed))).toEqual(resumed)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+  }),
+)
+
+noLLMServer.instance("retry interruption leaves an active provider turn running and missing sessions idle", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* SessionRunState.Service
+    const status = yield* SessionStatus.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* run.interruptRetry(chat.id)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+    const result = { info: yield* user(chat.id, "hola"), parts: [] }
+    const ready = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const first = yield* run
+      .ensureRunning(
+        chat.id,
+        Effect.die("busy work must not be interrupted"),
+        Effect.gen(function* () {
+          yield* status.set(chat.id, { type: "busy" })
+          yield* Deferred.succeed(ready, undefined)
+          yield* Deferred.await(release)
+          return result
+        }),
+      )
+      .pipe(Effect.forkChild)
+    yield* Deferred.await(ready)
+    yield* run.interruptRetry(chat.id)
+    expect(yield* status.get(chat.id)).toEqual({ type: "busy" })
+    yield* Deferred.succeed(release, undefined)
+    expect(yield* Fiber.join(first)).toEqual(result)
+    expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
   }),
 )
 
@@ -671,6 +1011,213 @@ it.instance("loop surfaces content-filter finishes as session errors", () =>
     expect(result.parts).toEqual(
       expect.arrayContaining([expect.objectContaining({ type: "text", text: "partial response" })]),
     )
+  }),
+)
+
+it.instance("loop preserves the active request through automatic compaction after a tool and a provider overflow", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Long session",
+      permission: [{ permission: "glob", pattern: "*", action: "allow" }],
+    })
+    yield* writeText(path.join(dir, "test-continuity-734.txt"), "probe")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      system: "preserve-instruction-734",
+      noReply: true,
+      parts: [{ type: "text", text: "Find all text files." }],
+    })
+    yield* llm.tool("glob", { pattern: "*.txt" })
+    yield* llm.error(413, { error: { message: "request entity too large" } })
+    yield* llm.text("summary-734: files found, report the result")
+    yield* llm.text("continued-734")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(4)
+    expect(JSON.stringify(hits[2].body)).toContain("test-continuity-734.txt")
+    expect(JSON.stringify(hits[2].body)).not.toContain("preserve-instruction-734")
+    expect(JSON.stringify(hits[3].body)).toContain("preserve-instruction-734")
+    expect(JSON.stringify(hits[3].body)).toContain("summary-734")
+    expect(result.parts.some((p) => p.type === "text" && p.text === "continued-734")).toBe(true)
+    const rows = yield* sessions.messages({ sessionID: chat.id })
+    expect(rows.flatMap((m) => m.parts).filter((p) => p.type === "tool")).toHaveLength(1)
+    expect(rows.flatMap((m) => m.parts).some((p) => p.type === "compaction" && p.auto)).toBe(true)
+  }),
+)
+
+it.instance("a full context after a final answer waits for the next request before compacting", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      compaction: { auto: true, tail_turns: 0 },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Full context at stop" })
+    const send = (text: string) =>
+      prompt.prompt({ sessionID: chat.id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    yield* llm.text("first-final-answer", { usage: { input: 95_000, output: 50 } })
+    yield* llm.text("summary-of-first-turn")
+    yield* llm.text("second-final-answer")
+    const first = yield* send("first-request")
+    expect(yield* llm.hits).toHaveLength(1)
+    expect(first.parts.some((p) => p.type === "text" && p.text === "first-final-answer")).toBe(true)
+    const next = yield* send("next-request")
+    expect(next.parts.some((p) => p.type === "text" && p.text === "second-final-answer")).toBe(true)
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(3)
+    expect(JSON.stringify(hits[2].body.messages)).toContain("summary-of-first-turn")
+    expect(JSON.stringify(hits[2].body.messages)).toContain("next-request")
+    const rows = yield* sessions.messages({ sessionID: chat.id })
+    expect(rows.flatMap((m) => m.parts).filter((p) => p.type === "compaction" && p.auto)).toHaveLength(1)
+  }),
+)
+
+it.instance("a paused compaction finishes before the new prompt without continuing the old task", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      compaction: { auto: true, tail_turns: 0 },
+    }))
+    const pausa = yield* PausaCompactacion.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id } = yield* sessions.create({ title: "Pause and send" })
+    const gate = Promise.withResolvers<void>()
+    yield* llm.error(413, { error: { message: "request entity too large" } })
+    yield* llm.hold("Verified summary 968", gate.promise)
+    yield* prompt.prompt({ sessionID: id, agent: "build", noReply: true, parts: [{ type: "text", text: "First task" }] })
+    const work = yield* prompt.loop({ sessionID: id }).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(llm.wait(2), "the summarizer never started", "10 seconds")
+    const { estado, messageID } = yield* pausa.control(id, { accion: "estado" })
+    expect(estado).toBe("activa")
+    if (!messageID) throw new Error("missing marker")
+    const paused = yield* pausa.control(id, { accion: "pausar", messageID })
+    expect(paused.estado).toBe("pausada")
+    gate.resolve()
+    yield* Effect.sleep("50 millis")
+    expect((yield* pausa.control(id, { accion: "estado" })).estado).toBe("pausada")
+    expect(yield* llm.hits).toHaveLength(2)
+    const next = "Correction 969"
+    const rows = yield* sessions.messages({ sessionID: id })
+    expect(rows.some((m) => m.info.role === "assistant" && m.info.summary && m.info.finish)).toBe(false)
+    expect(JSON.stringify(rows)).not.toContain(next)
+    const ready = yield* pausa.control(id, { accion: "enviar", messageID })
+    expect(ready.estado).toBe("finalizada")
+    yield* Fiber.join(work)
+    expect((yield* pausa.control(id, { accion: "enviar", messageID })).estado).toBe("error")
+    expect(yield* llm.hits).toHaveLength(2)
+    yield* llm.text("Correction applied")
+    yield* prompt.prompt({ sessionID: id, agent: "build", parts: [{ type: "text", text: next }] })
+    const requests = yield* llm.hits
+    expect(requests).toHaveLength(3)
+    expect(JSON.stringify(requests[1]?.body)).not.toContain(next)
+    expect(JSON.stringify(requests[2]?.body)).toContain("Verified summary 968")
+    expect(JSON.stringify(requests[2]?.body).split(next)).toHaveLength(2)
+    const after = yield* sessions.messages({ sessionID: id })
+    expect(after.flatMap((m) => m.parts).filter((p) => p.type === "compaction")).toHaveLength(1)
+    expect(after.flatMap((m) => m.parts).some((p) => p.type === "text" && p.metadata?.compaction_continue)).toBe(false)
+  }),
+)
+
+it.instance("automatic compaction stops when the same actions refill the context after a summary", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      compaction: { auto: true, tail_turns: 0 },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Compaction without progress",
+      permission: [{ permission: "glob", pattern: "*", action: "allow" }],
+    })
+    yield* writeText(path.join(dir, "loop-guard-881.txt"), "probe")
+    yield* prompt.prompt({ sessionID: chat.id, model: ref, agent: "build", noReply: true, parts: [{ type: "text", text: "List the text files." }] })
+    // Each step repeats the same call and the provider reports a full context: summarizing again cannot help.
+    for (let i = 0; i < 6; i++) {
+      yield* llm.push(reply().tool("glob", { pattern: "*.txt" }).usage({ input: 95_000, output: 50 }))
+      yield* llm.text(`summary-881-${i}`)
+    }
+    yield* llm.text("never-882")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(3)
+    const rows = yield* sessions.messages({ sessionID: chat.id })
+    const parts = rows.flatMap((m) => m.parts)
+    expect(parts.filter((p) => p.type === "compaction")).toHaveLength(1)
+    expect(parts.filter((p) => p.type === "tool")).toHaveLength(2)
+    expect(result.info.role === "assistant" ? JSON.stringify(result.info.error) : "").toContain("no avanza")
+  }),
+)
+
+it.instance("the first request survives repeated compactions with poor summaries without being stored again", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      compaction: { auto: true, tail_turns: 0 },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Goal across compactions" })
+    const send = (text: string) =>
+      prompt.prompt({ sessionID: chat.id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    const goal = "GOAL-991: build report.md; DECISION-992: amounts in EUR"
+    yield* llm.text("answer-1", { usage: { input: 95_000, output: 50 } })
+    for (const n of [2, 3, 4]) {
+      // The summaries keep nothing of the goal on purpose.
+      yield* llm.text(`poor-summary-${n}`)
+      yield* llm.text(`answer-${n}`, { usage: { input: 95_000, output: 50 } })
+    }
+    yield* send(goal)
+    for (const n of [2, 3, 4]) yield* send(`next-step-${n}`)
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(7)
+    for (const i of [2, 4, 6]) {
+      const body = JSON.stringify(hits[i]!.body.messages)
+      expect(body).toContain("GOAL-991")
+      expect(body).toContain("DECISION-992")
+      expect(body).toContain(`next-step-${i / 2 + 1}`)
+    }
+    // Summary requests get the history, not the reminder.
+    expect(JSON.stringify(hits[3]!.body.messages)).not.toContain("pedido_inicial")
+    const rows = yield* sessions.messages({ sessionID: chat.id })
+    expect(JSON.stringify(rows).split("GOAL-991")).toHaveLength(2)
+    expect(rows.flatMap((m) => m.parts).filter((p) => p.type === "compaction")).toHaveLength(3)
+  }),
+)
+
+it.instance("automatic compaction keeps going while each step after a summary does new work", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig((url) => ({
+      ...providerCfg(url),
+      compaction: { auto: true, tail_turns: 0 },
+    }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Compaction with progress",
+      permission: [{ permission: "glob", pattern: "*", action: "allow" }],
+    })
+    yield* writeText(path.join(dir, "progress-883.txt"), "probe")
+    yield* prompt.prompt({ sessionID: chat.id, model: ref, agent: "build", noReply: true, parts: [{ type: "text", text: "List files by pattern." }] })
+    for (let i = 0; i < 4; i++) {
+      yield* llm.push(reply().tool("glob", { pattern: `*${i}*.txt` }).usage({ input: 95_000, output: 50 }))
+      yield* llm.text(`summary-883-${i}`)
+    }
+    yield* llm.text("done-883")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(yield* llm.hits).toHaveLength(9)
+    expect(result.parts.some((p) => p.type === "text" && p.text === "done-883")).toBe(true)
+    const rows = yield* sessions.messages({ sessionID: chat.id })
+    expect(rows.flatMap((m) => m.parts).filter((p) => p.type === "compaction")).toHaveLength(4)
   }),
 )
 
@@ -947,14 +1494,15 @@ it.instance("loop continues when finish is stop but assistant has tool parts", (
 
 it.instance("failed subtask preserves metadata on error tool state", () =>
   Effect.gen(function* () {
-    const { llm } = yield* useServerConfig((url) => ({
-      ...providerCfg(url),
-      agent: {
-        general: {
-          model: "test/missing-model",
-        },
-      },
-    }))
+    const { llm } = yield* useServerConfig((url) => {
+      // A free parent would keep its own model when the configured delegate is unavailable.
+      const test = providerCfg(url).provider.test
+      const model = { ...test.models["test-model"], cost: { input: 1, output: 2 } }
+      return {
+        provider: { test: { ...test, models: { "test-model": model } } },
+        agent: { general: { model: "test/missing-model" } },
+      }
+    })
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const chat = yield* sessions.create({ title: "Pinned" })
@@ -2245,6 +2793,18 @@ noLLMServer.instance(
   { git: true, config: cfg },
 )
 
+noLLMServer.instance("outside a Git checkout, relative mentions start in the open folder", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    yield* writeText(path.join(directory, "nota.txt"), "hola")
+    const prompt = yield* SessionPrompt.Service
+    const parts = yield* prompt.resolvePromptParts("Lee @nota.txt")
+    const file = parts.find((p) => p.type === "file")
+    if (file?.type !== "file") throw new Error("missing local file")
+    expect(fileURLToPath(file.url)).toBe(path.join(directory, "nota.txt"))
+  }),
+)
+
 // Regression: empty assistant turn loop
 
 it.instance("does not loop empty assistant turns for a simple reply", () =>
@@ -2311,6 +2871,236 @@ it.instance("records aborted errors when prompt is cancelled mid-stream", () =>
 )
 
 // Agent variant
+
+function freeConfig(url: string) {
+  const test = providerCfg(url).provider.test
+  const model = test.models["test-model"]
+  return {
+    model: "test/test-model",
+    provider: {
+      test: {
+        ...test,
+        models: {
+          ...test.models,
+          "test-model": { ...model, variants: { low: {} } },
+          paid: { ...model, id: "paid", cost: { input: 1, output: 2 } },
+          other: { ...model, id: "other" },
+        },
+      },
+    },
+  }
+}
+
+{
+  const requests: LLM.StreamInput[] = []
+  const isolated = testEffect(makePrompt({
+    llm: {
+      stream: (input) => {
+        requests.push(input)
+        return Stream.make(
+          LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.textStart({ id: "txt" }),
+          LLMEvent.textDelta({ id: "txt", text: "Listo" }),
+          LLMEvent.textEnd({ id: "txt" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+          LLMEvent.finish({ reason: "stop" }),
+        )
+      },
+    },
+  }))
+  isolated.instance(
+    "solo gratis protege título, comando, ayudante y continuación sin afectar una selección manual de pago",
+    () =>
+      Effect.gen(function* () {
+        const { prompt, chat } = yield* boot({})
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          model: ref,
+          parts: [{ type: "text", text: "Analiza\nel video", metadata: { lazunox_free_only: true } }],
+        })
+        yield* prompt.command({ sessionID: chat.id, command: "review", arguments: "", model: "test/test-model" })
+        expect(requests.some((call) => call.agent.name === "title")).toBe(true)
+        expect(requests.some((call) => call.parentSessionID === chat.id)).toBe(true)
+        expect(requests.at(-1)?.sessionID).toBe(chat.id)
+        for (const call of requests) {
+          expect(call.model.id).toBe(ref.modelID)
+          expect(call.freeOnly).toBe(true)
+        }
+        yield* prompt.command({ sessionID: chat.id, command: "manual", arguments: "", model: "test/paid" })
+        expect(requests.at(-1)?.model.id).toBe(ModelV2.ID.make("paid"))
+        expect(requests.at(-1)?.freeOnly).toBe(false)
+      }),
+    {
+      config: {
+        ...freeConfig("invalid-no-network"),
+        agent: { title: { model: "test/paid" }, general: { model: "test/paid" } },
+        command: {
+          review: { template: "Revisa", model: "test/paid", agent: "general", subtask: true },
+          manual: { template: "Continúa" },
+        },
+      },
+    },
+  )
+}
+
+for (const synthetic of [true, false]) {
+  noLLMServer.instance(
+    `solo gratis detiene el modelo de pago antes de enviar (marca sintética ${synthetic})`,
+    () =>
+      Effect.gen(function* () {
+        const { prompt, chat } = yield* boot({})
+        const result = yield* prompt.prompt({
+          sessionID: chat.id,
+          model: { ...ref, modelID: ModelV2.ID.make("paid") },
+          parts: [
+            ...(synthetic ? [{ type: "text" as const, text: "Genera un video" }] : []),
+            {
+              type: "text",
+              text: synthetic ? "" : "Genera un video",
+              synthetic,
+              ignored: synthetic,
+              metadata: { lazunox_free_only: true },
+            },
+          ],
+        })
+        if (result.info.role !== "assistant") throw new Error("expected assistant message")
+        expect(JSON.stringify(result.info.error)).toContain("siga siendo gratuito")
+      }),
+    { config: freeConfig("invalid-no-network") },
+  )
+}
+
+it.instance("keeps free turns free for commands, including agent defaults, while honoring a paid selection", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...freeConfig(url),
+      agent: { custom: { model: "test/paid" } },
+      command: {
+        report: { template: "report", model: "test/paid" },
+        custom: { template: "custom", agent: "custom" },
+        other: { template: "other", model: "test/other" },
+      },
+    }))
+    const { prompt, chat } = yield* boot()
+    for (const [command, model] of [
+      ["report", "test/test-model"],
+      ["custom", "test/test-model"],
+      ["other", "test/test-model"],
+      ["report", "test/paid"],
+    ] as const) {
+      yield* llm.text("done")
+      yield* prompt.command({ sessionID: chat.id, model, command, arguments: "" })
+    }
+    expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["test-model", "test-model", "other", "paid"])
+  }),
+)
+
+noLLMServer.instance(
+  "automatic notifications preserve a free conversation and its effort even with a paid build default",
+  () =>
+    Effect.gen(function* () {
+      const { prompt, chat, sessions } = yield* boot()
+      const input = { sessionID: chat.id, noReply: true, agent: "build" }
+      yield* prompt.prompt({ ...input, model: ref, variant: "low", parts: [{ type: "text", text: "start" }] })
+      const auto = yield* prompt.prompt({ ...input, parts: [{ type: "text", text: "wake", synthetic: true }] })
+      if (auto.info.role !== "user") throw new Error("expected user message")
+      expect(auto.info.model).toEqual({ ...ref, variant: "low" })
+      const fork = yield* sessions.fork({ sessionID: chat.id })
+      const resumed = yield* prompt.prompt({
+        ...input,
+        sessionID: fork.id,
+        parts: [{ type: "text", text: "wake", synthetic: true }],
+      })
+      if (resumed.info.role !== "user") throw new Error("expected fork user message")
+      expect(resumed.info.model).toEqual({ ...ref, variant: "low" })
+      const shell = yield* prompt.shell({ sessionID: fork.id, agent: "build", command: "echo hello" })
+      if (shell.info.role !== "assistant") throw new Error("expected shell result")
+      expect(shell.info.modelID).toBe(ref.modelID)
+      const paid = { ...ref, modelID: ModelV2.ID.make("paid") }
+      const chosen = yield* prompt.prompt({ ...input, model: paid, parts: [{ type: "text", text: "switch" }] })
+      if (chosen.info.role !== "user") throw new Error("expected user message")
+      expect(chosen.info.model).toMatchObject(paid)
+    }),
+  {
+    config: {
+      ...freeConfig("http://localhost:1/v1"),
+      agent: { build: { model: "test/paid" } },
+    },
+  },
+)
+
+it.instance("a configured title model cannot charge a free session", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({
+      ...freeConfig(url),
+      agent: { title: { model: "test/paid" } },
+    }))
+    const { prompt, sessions, chat } = yield* boot({})
+    yield* llm.textMatch((hit) => JSON.stringify(hit.body).includes("Return it inside <title>"), "<title>Resumen</title>")
+    yield* llm.textMatch((hit) => !JSON.stringify(hit.body).includes("Return it inside <title>"), "done")
+    yield* prompt.prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "analiza\nlos datos" }] })
+    for (let i = 0; i < 50 && (yield* sessions.get(chat.id)).title !== "Resumen"; i++) yield* Effect.sleep("10 millis")
+    expect((yield* sessions.get(chat.id)).title).toBe("Resumen")
+    expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["test-model", "test-model"])
+  }),
+)
+
+noLLMServer.instance(
+  "does not restore a variant removed from the model catalog",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({})
+      const turn = { sessionID: session.id, parts: [{ type: "text" as const, text: "hello" }], noReply: true }
+      yield* prompt.prompt({ ...turn, model: ref, variant: "retired" })
+      const next = yield* prompt.prompt(turn)
+      if (next.info.role !== "user") throw new Error("expected user message")
+      expect(next.info.model).toMatchObject(ref)
+      expect(next.info.model.variant).toBeUndefined()
+      expect((yield* sessions.get(session.id)).model?.variant).toBe("default")
+    }),
+  { config: cfg },
+)
+
+it.instance("keeps the session variant on implicit prompts and commands, but respects an explicit reset", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => {
+      const test = providerCfg(url).provider.test
+      return {
+        command: { probe: { template: "ping" } },
+        provider: {
+          test: {
+            ...test,
+            models: {
+              "test-model": {
+                ...test.models["test-model"],
+                reasoning: true,
+                variants: { high: { reasoningEffort: "high" }, low: { reasoningEffort: "low" } },
+              },
+            },
+          },
+        },
+      }
+    })
+    const { prompt, chat } = yield* boot()
+    const turn = { sessionID: chat.id, parts: [{ type: "text" as const, text: "hello" }] }
+    yield* prompt.prompt({ ...turn, model: ref, variant: "high", noReply: true })
+    yield* llm.text("follow-up")
+    yield* prompt.prompt(turn)
+    yield* llm.text("command")
+    yield* prompt.command({ sessionID: chat.id, command: "probe", arguments: "" })
+    yield* llm.text("override")
+    yield* prompt.prompt({ ...turn, variant: "low" })
+    yield* llm.text("reset")
+    yield* prompt.prompt({ ...turn, model: ref })
+    yield* llm.text("after reset")
+    yield* prompt.prompt(turn)
+    const hits = yield* llm.hits
+    expect(hits.map((hit) => hit.body.model)).toEqual(Array(5).fill(ref.modelID))
+    expect(hits.map((hit) => hit.body.reasoning_effort)).toEqual(["high", "high", "low", undefined, undefined])
+  }),
+)
 
 noLLMServer.instance(
   "applies agent variant only when using agent model",
@@ -2491,4 +3281,119 @@ it.instance("nota de rebobinar solo código: llega al modelo con el siguiente me
     expect(cuenta(inputs[1])).toBe(1) // sigue en el historial, pero no se volvió a añadir
     expect(yield* revert.consumirNota(chat.id)).toBeUndefined()
   }),
+)
+
+raceNoLLMServer.instance(
+  "V29 R2 shell-expanded templates are excluded from reviewer human text",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({})
+      const started = defer<void>()
+      processorCreateStarted.push(started.resolve)
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          processorCreateStarted.length = 0
+        }),
+      )
+      const fiber = yield* prompt
+        .command({ sessionID: chat.id, command: "probe", arguments: "" })
+        .pipe(Effect.forkScoped)
+      yield* Effect.promise(() => started.promise)
+      const messages = yield* sessions.messages({ sessionID: chat.id })
+      expect(JSON.stringify(messages)).toContain("TEMPLATE_SHELL_OUTPUT")
+      expect(PermissionReview.userTexts(messages)).toEqual([])
+      yield* prompt.cancel(chat.id)
+      yield* Fiber.await(fiber)
+    }),
+  { config: { ...cfg, command: { probe: { template: "Probe: !`printf TEMPLATE_SHELL_OUTPUT`" } } } },
+)
+
+it.instance(
+  "loop carries file evidence through repeated preventive compactions and writes the result exactly once",
+  () =>
+    Effect.gen(function* () {
+      const cycles = Number(process.env.LAZUNOX_TEST_COMPACTIONS ?? 3)
+      expect(Number.isInteger(cycles) && cycles >= 3 && cycles <= 100).toBe(true)
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        // No retained tail: the next read must depend on the latest summary.
+        compaction: { auto: true, tail_turns: 0 },
+      }))
+      const fs = yield* FSUtil.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "File evidence across compactions",
+        permission: [
+          { permission: "read", pattern: "*", action: "allow" },
+          { permission: "edit", pattern: "result.txt", action: "allow" },
+        ],
+      })
+      const system = `keep-order-${crypto.randomUUID()}`
+      const goal = `Join the codes from files 1 through ${cycles} with / in result.txt, in numerical order.`
+      const output = path.join(dir, "result.txt")
+      const files = Array.from({ length: cycles }, (_, i) => path.join(dir, `${i + 1}.txt`))
+      const codes = files.map(() => crypto.randomUUID())
+      // The summaries lose the ordering decision on purpose. Only the original request can restore it.
+      const checkpoint = (n: number) => n === 0 ? goal : `Read ${n} files. Codes: ${codes.slice(0, n).join("/")}.`
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        model: ref,
+        agent: "build",
+        system,
+        noReply: true,
+        parts: [{ type: "text", text: goal }],
+      })
+
+      // Simulate provider token accounting only. Never advance if the model lost
+      // the previous checkpoint or the summarizer did not see the new tool result.
+      for (const [i, filePath] of files.entries()) {
+        const code = codes[i]!
+        yield* writeText(filePath, code)
+        yield* llm.pushMatch(
+          ({ body }) => {
+            const request = JSON.stringify(body.messages)
+            return request.includes(system) && request.includes(goal) && request.includes(checkpoint(i))
+          },
+          reply().tool("read", { filePath }).usage({ input: 95_000, output: 50 }),
+        )
+        yield* llm.textMatch(({ body }) => {
+          const request = JSON.stringify(body.messages)
+          return request.includes(checkpoint(i)) && request.includes(code) && request.includes("[Tool result]")
+        }, checkpoint(i + 1))
+      }
+
+      const expected = codes.join("/")
+      yield* llm.toolMatch(
+        ({ body }) => {
+          const request = JSON.stringify(body.messages)
+          return request.includes(system) && request.includes(goal) && request.includes(checkpoint(cycles))
+        },
+        "write",
+        { filePath: output, content: expected },
+      )
+      yield* llm.textMatch(
+        ({ body }) => JSON.stringify(body.messages).includes(checkpoint(cycles)) && JSON.stringify(body.messages).includes('"role":"tool"'),
+        "order verified",
+      )
+      const result = yield* prompt.loop({ sessionID: chat.id })
+      expect(yield* llm.pending).toBe(0)
+      expect(yield* llm.hits).toHaveLength(cycles * 2 + 2)
+      expect(result.parts.some((p) => p.type === "text" && p.text === "order verified")).toBe(true)
+      const rows = yield* sessions.messages({ sessionID: chat.id })
+      const parts = rows.flatMap((m) => m.parts)
+      expect(parts.filter((p) => p.type === "text" && p.text.includes(goal))).toHaveLength(1)
+      const markers = parts.filter((p) => p.type === "compaction")
+      expect(markers).toHaveLength(cycles)
+      expect(markers.every((p) => p.auto && !p.overflow && !p.tail_start_id)).toBe(true)
+      expect(rows.filter((m) => m.info.role === "assistant" && m.info.summary && !m.info.error)).toHaveLength(cycles)
+      const tools = parts.filter((p) => p.type === "tool")
+      expect(tools.map((p) => p.tool)).toEqual([...files.map(() => "read"), "write"])
+      expect(tools.every((p) => p.state.status === "completed")).toBe(true)
+      expect(yield* fs.readFileString(output)).toBe(expected)
+      for (const [i, filePath] of files.entries()) expect(yield* fs.readFileString(filePath)).toBe(codes[i])
+    }),
+  120_000,
 )

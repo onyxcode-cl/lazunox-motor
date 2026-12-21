@@ -3,6 +3,7 @@ import { SinCodigo } from "@/config/sin-codigo"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { PlanEnterTool, PlanExitTool } from "./plan"
+import { CambiarModeloTool } from "./cambiar-modelo"
 import { Session } from "@/session/session"
 import { QuestionTool } from "./question"
 import { ShellTool, ShellWaitTool } from "./shell"
@@ -119,6 +120,7 @@ const layer = Layer.effect(
     const lsptool = yield* LspTool
     const plan = yield* PlanExitTool
     const planEnter = yield* PlanEnterTool
+    const cambiarModelo = yield* CambiarModeloTool
     const webfetch = yield* WebFetchTool
     const websearch = yield* WebSearchTool
     const shell = yield* ShellTool
@@ -255,6 +257,7 @@ const layer = Layer.effect(
           lsp: Tool.init(lsptool),
           plan: Tool.init(plan),
           plan_enter: Tool.init(planEnter),
+          cambiar_modelo: Tool.init(cambiarModelo),
           ...(codeModeTool ? { execute: Tool.init(codeModeTool) } : {}),
           ...(codeModeWaitTool ? { execute_wait: Tool.init(codeModeWaitTool) } : {}),
         })
@@ -288,6 +291,7 @@ const layer = Layer.effect(
             tool.edit,
             tool.write,
             tool.task,
+            tool.cambiar_modelo,
             // Lazunox (2B): esperar y gestionar ayudantes de fondo; solo tienen sentido con los ayudantes de fondo encendidos.
             ...(flags.experimentalBackgroundSubagents ? [tool.task_wait, tool.task_list, tool.task_cancel] : []),
             tool.fetch,

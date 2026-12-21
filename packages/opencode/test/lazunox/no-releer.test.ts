@@ -97,7 +97,7 @@ let n = 0
 const sesion = () => SessionID.make(`ses_norel_${++n}_${Date.now()}`)
 
 // Mensajes tal como los vería el modelo: una parte `read` completada por cada llamada dada.
-const mensajes = (calls: string[], extra: { compacted?: boolean } = {}) =>
+const mensajes = (calls: string[], extra: { compacted?: boolean; output?: string } = {}) =>
   [
     {
       info: { id: "msg_a", role: "assistant" },
@@ -108,7 +108,7 @@ const mensajes = (calls: string[], extra: { compacted?: boolean } = {}) =>
         state: {
           status: "completed",
           input: {},
-          output: "x",
+          output: extra.output ?? "x",
           title: "",
           metadata: {},
           time: { start: 0, end: 1, ...(extra.compacted ? { compacted: 2 } : {}) },
@@ -170,7 +170,7 @@ describe("lazunox no-releer", () => {
     }),
   )
 
-  it.live("tras LecturasSesion.vaciar -> completo", () =>
+  it.live("vaciar sin una salida completa recuperable -> completo", () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped()
       const f = path.join(dir, "a.txt")
@@ -180,6 +180,64 @@ describe("lazunox no-releer", () => {
       LecturasSesion.vaciar(sid)
       const r = yield* leer(dir, { filePath: f }, sid, "c2", ["c1", "c2"])
       expect(r.output).toContain("1: uno")
+    }),
+  )
+
+  it.live("reanudar sin memoria recupera la lectura completa del historial visible", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const f = path.join(dir, "config.js")
+      yield* put(f, "module.exports = { moneda: 'EUR', importe: 250 }\n")
+      const sid = sesion()
+      const primera = yield* leer(dir, { filePath: f }, sid, "c1", [])
+      LecturasSesion.vaciar(sid)
+      const reanudada = yield* exec(dir, { filePath: f }, {
+        ...ctx,
+        sessionID: sid,
+        messageID: MessageID.make("msg_otro_pedido"),
+        callID: "c2",
+        messages: mensajes(["c1"], { output: primera.output }),
+      })
+      expect(reanudada.output).toContain("Sin cambios")
+      expect(reanudada.output).not.toContain("1: module.exports")
+      // Una segunda reanudación tampoco depende de haber conservado el mapa del proceso.
+      LecturasSesion.vaciar(sid)
+      const repetida = yield* exec(dir, { filePath: f }, {
+        ...ctx,
+        sessionID: sid,
+        callID: "c3",
+        messages: mensajes(["c1"], { output: primera.output }),
+      })
+      expect(repetida.output).toContain("Sin cambios")
+      LecturasSesion.vaciar(sid)
+      yield* put(f, "module.exports = { moneda: 'EUR', importe: 251 }\n")
+      const cambiada = yield* exec(dir, { filePath: f }, {
+        ...ctx,
+        sessionID: sid,
+        callID: "c4",
+        messages: mensajes(["c1"], { output: primera.output }),
+      })
+      expect(cambiada.output).toContain("importe: 251")
+      expect(cambiada.output).not.toContain("Sin cambios")
+    }),
+  )
+
+  it.live("reanudar con la salida podada no recupera una referencia sin contenido visible", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const f = path.join(dir, "a.txt")
+      yield* put(f, "uno\ndos\n")
+      const sid = sesion()
+      const primera = yield* leer(dir, { filePath: f }, sid, "c1", [])
+      LecturasSesion.vaciar(sid)
+      const r = yield* exec(dir, { filePath: f }, {
+        ...ctx,
+        sessionID: sid,
+        callID: "c2",
+        messages: mensajes(["c1"], { output: primera.output, compacted: true }),
+      })
+      expect(r.output).toContain("1: uno")
+      expect(r.output).not.toContain("Sin cambios")
     }),
   )
 
@@ -196,6 +254,26 @@ describe("lazunox no-releer", () => {
       expect(r3.output).toContain("2: dos")
       const r4 = yield* leer(dir, { filePath: f, limit: 2 }, sid, "c4", ["c1", "c4"])
       expect(r4.output).toContain("1: uno")
+    }),
+  )
+
+  it.live("una línea recortada no permite ocultar cambios fuera del texto mostrado", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const f = path.join(dir, "larga.txt")
+      yield* put(f, "x".repeat(2100) + "antes\n")
+      const sid = sesion()
+      const primera = yield* leer(dir, { filePath: f }, sid, "c1", [])
+      expect(primera.output).toContain("line truncated")
+      yield* put(f, "x".repeat(2100) + "después\n")
+      const r = yield* exec(dir, { filePath: f }, {
+        ...ctx,
+        sessionID: sid,
+        callID: "c2",
+        messages: mensajes(["c1"], { output: primera.output }),
+      })
+      expect(r.output).toContain("line truncated")
+      expect(r.output).not.toContain("Sin cambios")
     }),
   )
 

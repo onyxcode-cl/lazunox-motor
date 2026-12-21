@@ -1,0 +1,196 @@
+import { describe, expect, test } from "bun:test"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Effect } from "effect"
+import { Bucles } from "@/session/bucles"
+import { MessageID, PartID, SessionID } from "@/session/schema"
+import { it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
+
+const sessionID = SessionID.make("ses_ciclos")
+const model = { providerID: ProviderV2.ID.make("local"), modelID: ModelV2.ID.make("prueba") }
+const padre = MessageID.ascending()
+
+function paso(
+  tool = "computer_left_click",
+  input: Record<string, unknown> = { x: 10, y: 42 },
+  output = "sin cambios",
+  metadata: Record<string, unknown> = {},
+) {
+  const messageID = MessageID.ascending()
+  const id = PartID.ascending()
+  return {
+    id,
+    messageID,
+    sessionID,
+    type: "tool",
+    tool,
+    callID: id,
+    state: { status: "completed", input, output, title: tool, metadata, time: { start: 1, end: 2 } },
+  } satisfies SessionV1.ToolPart
+}
+
+function respuesta(...parts: SessionV1.Part[]) {
+  const id = MessageID.ascending()
+  return {
+    info: {
+      role: "assistant",
+      id,
+      sessionID,
+      parentID: padre,
+      ...model,
+      mode: "build",
+      agent: "build",
+      path: { cwd: "/", root: "/" },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 1, completed: 2 },
+    },
+    parts: parts.map((p) => ({ ...p, messageID: id })),
+  } satisfies SessionV1.WithParts
+}
+
+const aviso = (...pasos: SessionV1.ToolPart[]) => Bucles.avisoSinCambios(pasos.map((p) => respuesta(p)))
+const ver = () => paso("computer_app_state", { app: "Demo" })
+const alternar = (n: number) => Array.from({ length: n }, () => [paso(), ver()]).flat()
+
+describe("aviso entre respuestas del modelo", () => {
+  test("exige el ciclo completo al final y funciona con varios resultados en un mismo paso", () => {
+    expect(aviso(...alternar(3))).toBeUndefined()
+    expect(aviso(...alternar(4))).toContain("Cambia de estrategia")
+    expect(aviso(...alternar(4), paso("computer_app_state", { app: "Demo" }, "listo"))).toBeUndefined()
+    expect(Bucles.avisoSinCambios(Array.from({ length: 4 }, () => respuesta(paso(), ver())))).toBeDefined()
+    expect(Bucles.avisoSinCambios([respuesta(...alternar(4))])).toBeUndefined()
+    const cinco = Array.from({ length: 5 }, (_, i) => paso("computer_app_press", { ref: i }))
+    expect(aviso(...cinco, ...cinco, ...cinco)).toBeDefined()
+  })
+
+  test("el aviso no contiene los datos y distingue identidad de campo, argumentos, salida y código", () => {
+    const args = { text: "valor privado" }
+    const escribir = (id: string) =>
+      paso("computer_type_text", args, "resultado privado", {
+        lazunoxControl: { version: 2, campo: true, id: id.repeat(32) },
+      })
+    const a = escribir("a")
+    const diferida = { ...a, tool: "mcp_call", state: { ...a.state, input: { tool: a.tool, arguments: args } } }
+    const nota = aviso(a, diferida, a)
+    expect(nota).toContain("comprueba su efecto")
+    expect(nota).not.toContain("privado")
+    expect(aviso(a, a, escribir("b"))).toBeUndefined()
+    expect(aviso(paso(), paso(), paso(undefined, { x: 42, y: 10 }))).toBeUndefined()
+    expect(aviso(paso(), paso(), paso(undefined, { y: 42, x: 10 }))).toBeDefined()
+    expect(aviso(paso(), paso(), paso(undefined, undefined, "listo"))).toBeUndefined()
+    const ejecutar = (exit: number) => paso("bash", { command: "bun test" }, "", { exit })
+    expect(aviso(ejecutar(1), ejecutar(1), ejecutar(0))).toBeUndefined()
+  })
+
+  test("un cambio de archivo, una imagen distinta o un resultado no comparable cortan la serie", () => {
+    const a = paso()
+    const parche = {
+      id: PartID.ascending(),
+      sessionID,
+      messageID: a.messageID,
+      type: "patch",
+      hash: "a",
+      files: ["a"],
+    } satisfies SessionV1.PatchPart
+    expect(Bucles.avisoSinCambios([respuesta(a), respuesta(a, parche), respuesta(a)])).toBeUndefined()
+    const imagen = (data: string): SessionV1.ToolPart => ({
+      ...a,
+      state: {
+        ...a.state,
+        attachments: [
+          {
+            type: "file",
+            id: PartID.ascending(),
+            sessionID,
+            messageID: a.messageID,
+            mime: "image/png",
+            url: "data:image/png;base64," + data,
+          },
+        ],
+      },
+    })
+    expect(aviso(imagen("YA=="), imagen("YA=="), imagen("YQ=="))).toBeUndefined()
+    const fallido: SessionV1.ToolPart = {
+      ...a,
+      state: { status: "error", input: a.state.input, error: a.state.output, time: a.state.time },
+    }
+    expect(aviso(fallido, fallido, fallido)).toBeDefined()
+    expect(aviso(a, a, fallido)).toBeUndefined()
+    const inciertos: SessionV1.ToolPart[] = [
+      { ...a, state: { ...a.state, time: { ...a.state.time, compacted: 2 } } },
+      { ...a, state: { status: "running", input: a.state.input, time: { start: 1 } } },
+      { ...a, metadata: { providerExecuted: true } },
+      paso(undefined, undefined, undefined, { interrupted: true }),
+      paso(undefined, undefined, undefined, { truncated: true }),
+      paso(undefined, undefined, "a".repeat(100000)),
+      paso(undefined, { campos: Array(1000).fill("a") }),
+    ]
+    for (const p of inciertos) expect(aviso(p, p, p)).toBeUndefined()
+  })
+
+  test("no arrastra el ciclo a otro pedido o resumen, sí a la continuación del mismo objetivo", () => {
+    const user = (synthetic: boolean) =>
+      ({
+        info: { role: "user", id: padre, sessionID, model, agent: "build", time: { created: 0 } },
+        parts: [
+          {
+            type: "text",
+            text: "Sigue",
+            id: PartID.ascending(),
+            messageID: padre,
+            sessionID,
+            synthetic,
+            metadata: { lazunox_objetivo: "continuar" },
+          },
+        ],
+      }) satisfies SessionV1.WithParts
+    const anterior = respuesta(paso())
+    anterior.info.parentID = MessageID.ascending()
+    const serie = (medio: SessionV1.WithParts) =>
+      Bucles.avisoSinCambios([anterior, medio, respuesta(paso()), respuesta(paso())])
+    expect(serie(user(false))).toBeUndefined()
+    expect(serie(user(true))).toBeDefined()
+    const resumen = respuesta(paso())
+    expect(serie({ ...resumen, info: { ...resumen.info, summary: true } })).toBeUndefined()
+    expect(serie({ ...resumen, info: { ...resumen.info, sessionID: SessionID.make("ses_otra") } })).toBeUndefined()
+  })
+
+  test("esperas y consultas de estado por sí solas no disparan avisos", () => {
+    for (const espera of [
+      paso("task_wait"),
+      paso("shell_wait"),
+      paso("computer_batch", { actions: [{ tool: "wait", args: { seconds: 2 } }] }),
+      paso("bash", { command: "sleep 5" }),
+      paso("mcp_call", { tool: "computer_wait_for", arguments: { timeout: 10 } }),
+    ]) {
+      expect(aviso(...Array.from({ length: 4 }, () => [paso(), espera]).flat())).toBeUndefined()
+    }
+    const diferida = paso("mcp_call", { tool: "computer_app_state" })
+    expect(aviso(...Array.from({ length: 4 }, () => [paso(), diferida]).flat())).toBeDefined()
+    const estado = paso("mcp_call", { tool: "computer_batch", arguments: { status: true } })
+    expect(aviso(...Array.from({ length: 4 }, () => [ver(), estado]).flat())).toBeUndefined()
+  })
+
+  it.instance("el proveedor local recibe la nota solo mientras persiste el ciclo y la sesión no la guarda", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { session, prompt } = yield* sesionConPeticion("Busca el archivo")
+      for (const pattern of ["a.txt", "a.txt", "a.txt", "b.txt"]) yield* llm.tool("glob", { pattern })
+      yield* llm.text("Fin")
+      yield* prompt.loop({ sessionID: session.id })
+      const marca = "Se repiten las mismas acciones"
+      const entradas = (yield* llm.inputs).filter((i) => ((i as { tools?: unknown[] }).tools ?? []).length)
+      expect(entradas.map((i) => JSON.stringify(i.messages).includes(marca))).toEqual([
+        false,
+        false,
+        false,
+        true,
+        false,
+      ])
+      const { msgs } = yield* todasLasPartes(session.id)
+      expect(JSON.stringify(msgs)).not.toContain(marca)
+    }),
+  )
+})

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
 import { APICallError, generateText } from "ai"
+import { Effect } from "effect"
 import { MessageV2 } from "../../src/session/message-v2"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
@@ -112,7 +113,256 @@ function basePart(messageID: string, id: string) {
   }
 }
 
+describe("cuadros de video por capacidad del modelo", () => {
+  const frame = "data:image/png;base64,Zm9v"
+  const report = JSON.stringify({ composicion: "index.html", cobertura: [0, 2], avisos: ["Contraste bajo"] })
+  const history = (tool: string, input: Record<string, unknown> = {}): SessionV1.WithParts[] => [
+    {
+      info: assistantInfo("a1", "u1"),
+      parts: [
+        {
+          ...basePart("a1", "preview"),
+          type: "tool",
+          tool,
+          callID: "preview",
+          state: {
+            status: "completed",
+            input,
+            output: report,
+            title: "Video",
+            metadata: {},
+            time: { start: 0, end: 1 },
+            attachments: [{ ...basePart("a1", "f1"), type: "file", mime: "image/png", url: frame }],
+          },
+        },
+      ],
+    },
+  ]
+
+  for (const npm of ["@ai-sdk/openai-compatible", "@ai-sdk/anthropic"]) {
+    const text = { ...model, api: { ...model.api, npm } }
+    const vision = {
+      ...text,
+      capabilities: { ...text.capabilities, input: { ...text.capabilities.input, image: true } },
+    }
+    for (const tool of ["video_cuadros", "mcp_call"]) {
+      test(`${npm} · ${tool} conserva datos sin simular visión ni perder el cierre`, async () => {
+        const parts = tool === "mcp_call" ? history(tool, { tool: "video_render", arguments: {} }) : history(tool)
+        const initial = await MessageV2.toModelMessages(parts, vision)
+        const suffix = [{ role: "user" as const, content: "Continúa" }]
+        const messages = [...initial, ...suffix]
+        const saved = { messages: parts, convertedLength: initial.length }
+        const fallback = await Effect.runPromise(MessageV2.mensajesConRespaldo(text, messages, saved))
+        const direct = await MessageV2.toModelMessages(parts, text)
+        expect(fallback).toEqual([...direct, ...suffix])
+        const sent = JSON.stringify(ProviderTransform.message(fallback, text, {}))
+        expect(sent).not.toContain("Cannot read")
+        expect(sent).not.toContain("Zm9v")
+        expect(sent).toContain("Contraste bajo")
+        expect(sent).toContain("no recibe los cuadros")
+        expect(await Effect.runPromise(MessageV2.mensajesConRespaldo(vision, messages, saved))).toBe(messages)
+        expect(JSON.stringify(initial)).toContain("Zm9v")
+        expect(JSON.stringify(initial)).not.toContain("no recibe los cuadros")
+        expect(await MessageV2.toModelMessages(parts, vision)).toEqual(initial)
+      })
+    }
+  }
+
+  test("la foto del usuario y las imágenes de otra herramienta conservan su tratamiento", async () => {
+    const parts = [
+      ...history("video_render"),
+      {
+        info: userInfo("u2"),
+        parts: [{ ...basePart("u2", "upload"), type: "file" as const, mime: "image/png", url: frame }],
+      },
+    ]
+    const messages = await MessageV2.toModelMessages(parts, model)
+    expect(messages.at(-1)?.role).toBe("user")
+    expect(JSON.stringify(messages.at(-1))).toContain("Zm9v")
+    expect(JSON.stringify(ProviderTransform.message(messages, model, {}))).toContain("Cannot read")
+    const other = await MessageV2.toModelMessages(history("mcp_call", { tool: "otro_video_render" }), model)
+    expect(JSON.stringify(other)).toContain("Zm9v")
+    expect(JSON.stringify(other)).not.toContain("no recibe los cuadros")
+  })
+
+  test("un resultado compactado no recupera cuadros ni instrucciones", async () => {
+    const parts = history("video_cuadros")
+    const preview = parts[0]!.parts[0]!
+    if (preview.type !== "tool" || preview.state.status !== "completed") throw new Error("Falta la vista previa")
+    preview.state.time.compacted = 1
+    const messages = await MessageV2.toModelMessages(parts, model)
+    expect(JSON.stringify(messages)).not.toContain("no recibe los cuadros")
+    expect(JSON.stringify(messages)).not.toContain("Zm9v")
+    const saved = { messages: parts, convertedLength: messages.length }
+    expect(await Effect.runPromise(MessageV2.mensajesConRespaldo(model, messages, saved))).toBe(messages)
+  })
+})
+
+describe("presupuesto conjunto de imágenes", () => {
+  const vision = {
+    ...model,
+    capabilities: { ...model.capabilities, input: { ...model.capabilities.input, image: true } },
+  }
+  const compatible = { ...vision, api: { ...vision.api, npm: "@ai-sdk/openai-compatible" } }
+  const imagen = (id: string, datos: string, mime = "image/png") =>
+    ({
+      ...basePart(id, `archivo-${id}`),
+      type: "file",
+      mime,
+      url: `data:${mime};base64,${datos}`,
+    }) satisfies SessionV1.FilePart
+  const usuario = (datos: string) => ({
+    info: userInfo("u0"),
+    parts: [imagen("u0", datos)],
+  })
+  const resultado = (id: string, tool: string, datos: string, mime?: string): SessionV1.WithParts => ({
+    info: assistantInfo(id, "u0"),
+    parts: [
+      {
+        ...basePart(id, `tool-${id}`),
+        type: "tool",
+        tool,
+        callID: id,
+        state: {
+          status: "completed",
+          input: tool === "mcp_call" ? { tool: "computer_screenshot", arguments: {} } : {},
+          output: `Resultado ${id}`,
+          title: id,
+          metadata: {},
+          time: { start: 1, end: 2 },
+          attachments: [imagen(id, datos, mime)],
+        },
+      },
+    ],
+  })
+
+  for (const base of [vision, compatible]) {
+    test(`${base.api.npm} conserva adjunto de usuario, pantalla y resultado reciente aunque excedan juntos el tope`, async () => {
+      const modelo = { ...base, limit: { ...base.limit, context: 8_192 } }
+      const history = [
+        usuario("dXN1YXJpbw=="),
+        resultado("a1", "computer_screenshot", "YW50aWd1YQ=="),
+        resultado("a2", "mcp_call", "cGFudGFsbGE="),
+        resultado("a3", "generar_imagen", "cmVjaWVudGU="),
+        resultado("a4", "un_pdf", "ZG9jdW1lbnRv", "application/pdf"),
+      ]
+      const original = structuredClone(history)
+      const salida = await MessageV2.toModelMessages(history, modelo)
+      const peticion = JSON.stringify(salida)
+      for (const datos of ["dXN1YXJpbw==", "cGFudGFsbGE=", "cmVjaWVudGU=", "ZG9jdW1lbnRv"]) {
+        expect(peticion).toContain(datos)
+      }
+      expect(peticion).not.toContain("YW50aWd1YQ==")
+      expect(peticion).toContain("El límite de imágenes de esta petición dejó fuera 1 del resultado")
+      expect(peticion).toContain("Resultado a1")
+      expect(history).toEqual(original)
+      if (base === compatible) {
+        const sinteticos = salida.filter((msg) => msg.role === "user" && JSON.stringify(msg.content).includes(MessageV2.SYNTHETIC_ATTACHMENT_PROMPT))
+        expect(sinteticos).toHaveLength(3)
+      }
+    })
+  }
+
+  test("recorta por bytes inline aunque quede sitio para más imágenes", async () => {
+    const vieja = "aaaa".repeat(786_432)
+    const nueva = "bbbb".repeat(786_432)
+    const salida = await MessageV2.toModelMessages(
+      [usuario("dXN1YXJpbw=="), resultado("a1", "imagen", vieja), resultado("a2", "imagen", nueva)],
+      compatible,
+    )
+    const peticion = JSON.stringify(salida)
+    expect(peticion.includes(vieja)).toBe(false)
+    expect(peticion.includes(nueva)).toBe(true)
+    expect(peticion).toContain("dXN1YXJpbw==")
+    expect(peticion.length).toBeLessThan(4 * 1024 * 1024)
+  })
+
+  test("prioriza una pantalla admitida si la última excede el límite por imagen de Converse", async () => {
+    const bedrock = { ...vision, api: { ...vision.api, npm: "@ai-sdk/amazon-bedrock", id: "amazon.nova-pro" } }
+    const grande = "xxxx".repeat(1_250_001)
+    const salida = await MessageV2.toModelMessages(
+      [resultado("a1", "computer_screenshot", "cGFudGFsbGE="), resultado("a2", "computer_screenshot", grande)],
+      bedrock,
+    )
+    const peticion = JSON.stringify(salida)
+    expect(peticion).toContain("cGFudGFsbGE=")
+    expect(peticion.includes(grande)).toBe(false)
+    expect(peticion).toContain("El límite de imágenes de esta petición dejó fuera 1 del resultado")
+  })
+
+  test("un respaldo más estricto recorta la cola antigua y conserva el cierre; uno más amplio no la repone", async () => {
+    const history = [
+      usuario("dXN1YXJpbw=="),
+      ...Array.from({ length: 10 }, (_, i) => resultado(`a${i}`, "imagen", Buffer.from(`imagen ${i}`).toString("base64"))),
+    ]
+    const original = await MessageV2.toModelMessages(history, vision)
+    const cierre = { role: "user" as const, content: "Continúa" }
+    const mensajes = [...original, cierre]
+    const respaldo = await Effect.runPromise(
+      MessageV2.mensajesConRespaldo(compatible, mensajes, {
+        messages: history,
+        convertedLength: original.length,
+        model: vision,
+      }),
+    )
+    const destinoDirecto = await MessageV2.toModelMessages(history, compatible)
+    expect(respaldo).toEqual([...destinoDirecto, cierre])
+    expect(JSON.stringify(respaldo)).not.toContain(Buffer.from("imagen 2").toString("base64"))
+    expect(JSON.stringify(respaldo)).toContain(Buffer.from("imagen 3").toString("base64"))
+    const reverso = await Effect.runPromise(
+      MessageV2.mensajesConRespaldo(vision, respaldo, {
+        messages: history,
+        convertedLength: destinoDirecto.length,
+        model: compatible,
+      }),
+    )
+    expect(reverso).toBe(respaldo)
+
+    const corta = history.slice(-1)
+    const cortaOriginal = await MessageV2.toModelMessages(corta, vision)
+    expect(
+      await Effect.runPromise(
+        MessageV2.mensajesConRespaldo(compatible, cortaOriginal, {
+          messages: corta,
+          convertedLength: cortaOriginal.length,
+          model: vision,
+        }),
+      ),
+    ).toBe(cortaOriginal)
+  })
+})
+
 describe("session.message-v2.toModelMessage", () => {
+  test("an old unknown file recovers on the next turn without changing the stored history", async () => {
+    const input: SessionV1.WithParts[] = [
+      {
+        info: userInfo("m-old"),
+        parts: [
+          {
+            ...basePart("m-old", "p-old-file"),
+            type: "file",
+            mime: "application/octet-stream",
+            filename: "datos.gld",
+            url: `data:application/octet-stream;base64,${Buffer.from("contenido legible del gld").toString("base64")}`,
+          },
+        ],
+      },
+      {
+        info: userInfo("m-next"),
+        parts: [{ ...basePart("m-next", "p-next-text"), type: "text", text: "continúa" }],
+      },
+    ]
+    const snapshot = structuredClone(input)
+    const history = await MessageV2.toModelMessages(input, model)
+    expect(history[0].content).toMatchObject([{ type: "file", mediaType: "application/octet-stream" }])
+    const result = ProviderTransform.message(history, model, {})
+    expect(result[0].content).toEqual([
+      { type: "text", text: 'Archivo adjunto "datos.gld" (application/octet-stream):\ncontenido legible del gld' },
+    ])
+    expect(result[1].content).toEqual([{ type: "text", text: "continúa" }])
+    expect(input).toEqual(snapshot)
+  })
+
   test("filters out messages with no parts", async () => {
     const input: SessionV1.WithParts[] = [
       {
@@ -1916,4 +2166,38 @@ describe("session.message-v2.latest", () => {
     expect(state.tasks).toHaveLength(1)
     expect(state.tasks[0]).toMatchObject({ type: "subtask", prompt: "inspect" })
   })
+})
+
+describe("V28: argumentos de sesión inyectados en bgshell", () => {
+  test.each(["bgshell_start", "bgshell_stop", "mcp_call"])(
+    "%s conserva la llamada real sin presentar el argumento interno al modelo",
+    async (tool) => {
+      const args = {
+        id: "bg_test",
+        command: "python -m http.server 8133",
+        cwd: "/project",
+        lazunox_session: "ses_injected",
+      }
+      const input = tool === "mcp_call" ? { tool: "bgshell_start", arguments: args } : args
+      const messages: SessionV1.WithParts[] = [
+        {
+          info: assistantInfo("m-assistant", "m-user"),
+          parts: [
+            {
+              ...basePart("m-assistant", "p"),
+              type: "tool",
+              tool,
+              callID: "call-bg",
+              state: { status: "completed", input, output: "ok", title: "", metadata: {}, time: { start: 0, end: 1 } },
+            },
+          ] as SessionV1.Part[],
+        },
+      ]
+      const result = JSON.stringify(await MessageV2.toModelMessages(messages, model))
+      expect(result).not.toContain("lazunox_session")
+      expect(result).not.toContain("ses_injected")
+      expect(result).toContain("python -m http.server 8133")
+      expect(args.lazunox_session).toBe("ses_injected")
+    },
+  )
 })

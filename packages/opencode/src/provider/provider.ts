@@ -26,14 +26,18 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { isRecord } from "@/util/record"
 import { optional } from "@opencode-ai/core/schema"
 import { ProviderTransform } from "./transform"
+import { NombresReservados } from "./nombres-reservados"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ModelStatus } from "./model-status"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
+import { admiteAuxiliar, destinoGratis, isFree } from "./free"
+import { cabecerasOpenRouter, rutaProveedorGratis } from "./proxy-overdrive"
 import { Politica } from "@/permission/politica"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
+const validarRutaGratis = rutaProveedorGratis(process.env)
 
 function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   if (typeof ms !== "number" || ms <= 0) return res
@@ -115,6 +119,13 @@ function timeoutFetch(options: Record<string, any>) {
 
     const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
     if (combined) opts.signal = combined
+
+    // Lazunox: última revisión del historial que va a OpenAI Responses (ver nombres-reservados.ts).
+    if (opts.body !== undefined) {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "")
+      const revisado = NombresReservados.repararPeticion(url, opts.body)
+      if (revisado.problemas.length > 0) opts.body = revisado.body as BodyInit
+    }
 
     const res = await fetchFn(input, {
       ...opts,
@@ -231,7 +242,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
 
       if (!ok) {
         for (const [key, value] of Object.entries(input.models)) {
-          if (value.cost.input === 0) continue
+          if (isFree(value.cost)) continue
           delete input.models[key]
         }
       }
@@ -515,10 +526,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       Effect.succeed({
         autoload: false,
         options: {
-          headers: {
-            "HTTP-Referer": "https://github.com/onyxcode-cl/lazunox-motor",
-            "X-Title": "opencode",
-          },
+          headers: { ...cabecerasOpenRouter },
         },
       }),
     nvidia: (provider) =>
@@ -736,7 +744,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
                   status: "active",
                   headers: {},
                   options: { workflowRef: m.ref },
-                  cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+                  cost: { input: 0, output: 0, cache: { read: 0, write: 0 }, unverified: true },
                   limit: { context: m.context, output: m.output },
                   capabilities: {
                     temperature: false,
@@ -1108,6 +1116,8 @@ const ProviderCostTier = Schema.Struct({
 })
 
 const ProviderCost = Schema.Struct({
+  // Los ceros por defecto sirven para estimar el uso, pero no acreditan una tarifa gratuita.
+  unverified: optional(Schema.Literal(true)),
   input: Schema.Finite,
   output: Schema.Finite,
   cache: ProviderCacheCost,
@@ -1241,19 +1251,25 @@ export class NoModelsError extends Schema.TaggedErrorClass<NoModelsError>()("Pro
   }
 }
 
+export class CostNotFreeError extends Schema.TaggedErrorClass<CostNotFreeError>()("ProviderCostNotFreeError", {}) {
+  override get message() {
+    return "Lazunox detuvo la solicitud antes de enviarla porque no pudo verificar que el modelo siga siendo gratuito. Elige otro modelo gratuito o selecciona uno de pago manualmente."
+  }
+}
+
 export type DefaultModelError = ModelNotFoundError | NoProvidersError | NoModelsError
-export type Error = ModelNotFoundError | InitError | NoProvidersError | NoModelsError
+export type Error = ModelNotFoundError | InitError | NoProvidersError | NoModelsError | CostNotFreeError
 
 export interface Interface {
   readonly list: () => Effect.Effect<Record<ProviderV2.ID, Info>>
   readonly getProvider: (providerID: ProviderV2.ID) => Effect.Effect<Info>
   readonly getModel: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => Effect.Effect<Model, ModelNotFoundError>
-  readonly getLanguage: (model: Model) => Effect.Effect<LanguageModelV3, ModelNotFoundError>
+  readonly getLanguage: (model: Model, freeOnly?: boolean) => Effect.Effect<LanguageModelV3, ModelNotFoundError | CostNotFreeError>
   readonly closest: (
     providerID: ProviderV2.ID,
     query: string[],
   ) => Effect.Effect<{ providerID: ProviderV2.ID; modelID: string } | undefined>
-  readonly getSmallModel: (providerID: ProviderV2.ID) => Effect.Effect<Model | undefined>
+  readonly getSmallModel: (providerID: ProviderV2.ID, parentID?: ModelV2.ID) => Effect.Effect<Model | undefined>
   readonly defaultModel: () => Effect.Effect<{ providerID: ProviderV2.ID; modelID: ModelV2.ID }, DefaultModelError>
 }
 
@@ -1272,6 +1288,7 @@ export const use = serviceUse(Service)
 
 function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
   const result: Model["cost"] = {
+    ...(!c ? { unverified: true as const } : {}),
     input: c?.input ?? 0,
     output: c?.output ?? 0,
     cache: {
@@ -1301,6 +1318,22 @@ function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
     }
   }
   return result
+}
+
+function configuredCost(override: ModelsDev.Model["cost"], catalog?: Model["cost"]): Model["cost"] {
+  if (!catalog) return cost(override)
+  if (!override) return catalog
+  const merged = {
+    ...catalog,
+    ...cost(override),
+    cache: {
+      read: override.cache_read ?? catalog.cache.read,
+      write: override.cache_write ?? catalog.cache.write,
+    },
+  }
+  // Se respeta el precio configurado para las estimaciones. Un cero local no autoriza usar un modelo de pago.
+  if (isFree(merged) && !isFree(catalog)) merged.unverified = true
+  return merged
 }
 
 // Cloudflare AI Gateway routes OpenAI and Anthropic models through their native
@@ -1382,7 +1415,7 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
         ...base,
         id: ModelV2.ID.make(id),
         name: `${model.name} ${mode[0].toUpperCase()}${mode.slice(1)}`,
-        cost: opts.cost ? mergeDeep(base.cost, cost(opts.cost)) : base.cost,
+        cost: !opts.cost ? base.cost : base.cost.unverified ? cost(opts.cost) : mergeDeep(base.cost, cost(opts.cost)),
         options: modeOptions(base, opts.provider?.body),
         headers: opts.provider?.headers ?? base.headers,
       }
@@ -1403,10 +1436,32 @@ function modeOptions(model: Model, body: Record<string, unknown> | undefined) {
   const options = Object.fromEntries(
     Object.entries(body).map(([key, value]) => [key.replace(/_([a-z])/g, (_, char) => char.toUpperCase()), value]),
   )
-  const reasoning = body.reasoning
-  if (model.api.npm !== "@ai-sdk/openai" || !isRecord(reasoning) || typeof reasoning.mode !== "string") return options
-  const { reasoning: _, ...rest } = options
-  return { ...rest, reasoningMode: reasoning.mode }
+  if (model.api.npm !== "@ai-sdk/openai") return options
+
+  // Catalog modes use the Responses wire format. The SDK reads these settings
+  // as flat options, which a later model or variant selection can override.
+  const fields = {
+    reasoning: {
+      mode: "reasoningMode",
+      effort: "reasoningEffort",
+      summary: "reasoningSummary",
+      context: "reasoningContext",
+    },
+    text: { verbosity: "textVerbosity" },
+  }
+  for (const [group, keys] of Object.entries(fields)) {
+    const nested = options[group]
+    if (!isRecord(nested)) continue
+    const rest = { ...nested }
+    for (const [name, key] of Object.entries(keys)) {
+      if (typeof nested[name] !== "string") continue
+      options[key] ??= nested[name]
+      delete rest[name]
+    }
+    if (Object.keys(rest).length) options[group] = rest
+    else delete options[group]
+  }
+  return options
 }
 
 function modelSuggestions(provider: Info | undefined, modelID: ModelV2.ID, enableExperimentalModels: boolean) {
@@ -1612,14 +1667,7 @@ const layer = Layer.effect(
                     ? { field: "reasoning_content" }
                     : false),
               },
-              cost: {
-                input: model?.cost?.input ?? existingModel?.cost?.input ?? 0,
-                output: model?.cost?.output ?? existingModel?.cost?.output ?? 0,
-                cache: {
-                  read: model?.cost?.cache_read ?? existingModel?.cost?.cache.read ?? 0,
-                  write: model?.cost?.cache_write ?? existingModel?.cost?.cache.write ?? 0,
-                },
-              },
+              cost: configuredCost(model.cost, existingModel?.cost),
               options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
               limit: {
                 context: model.limit?.context ?? existingModel?.limit?.context ?? 0,
@@ -1931,8 +1979,18 @@ const layer = Layer.effect(
       return info
     })
 
-    const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model) {
+    const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model, freeOnly = false) {
       const s = yield* InstanceState.get(state)
+      // También si el SDK ya está en caché por una selección manual de pago anterior.
+      if (freeOnly) {
+        const current = s.providers[model.providerID]
+        if (
+          !current ||
+          !destinoGratis(model, current.models[model.id], s.catalog[model.providerID]?.models) ||
+          !validarRutaGratis(model, current)
+        )
+          return yield* new CostNotFreeError()
+      }
       const envs = yield* env.all()
       const key = `${model.providerID}/${model.id}`
       if (s.models.has(key)) return s.models.get(key)!
@@ -1974,18 +2032,24 @@ const layer = Layer.effect(
       return undefined
     })
 
-    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (providerID: ProviderV2.ID) {
+    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (providerID: ProviderV2.ID, parentID?: ModelV2.ID) {
       const cfg = yield* config.get()
+      const s = yield* InstanceState.get(state)
+      const provider = s.providers[providerID]
+      // Si el turno es gratuito, ninguna selección automática auxiliar debe salir del proveedor ni consumir saldo.
+      const parent = parentID !== undefined ? provider?.models[parentID] : undefined
+      // Si el catálogo perdió el modelo de la sesión, su tarifa anterior ya no se puede confirmar.
+      if (parentID !== undefined && !parent) return undefined
+      const allowed = (model: Model) => !parent || admiteAuxiliar(parent, model)
 
       if (cfg.small_model) {
         const parsed = parseModel(cfg.small_model)
         return yield* getModel(parsed.providerID, parsed.modelID).pipe(
+          Effect.map((model) => allowed(model) ? model : undefined),
           Effect.catchTag("ProviderModelNotFoundError", () => Effect.succeed(undefined)),
         )
       }
 
-      const s = yield* InstanceState.get(state)
-      const provider = s.providers[providerID]
       if (!provider) return undefined
 
       const experimental = yield* plugin.trigger<"experimental.provider.small_model">(
@@ -1994,11 +2058,12 @@ const layer = Layer.effect(
         { model: undefined },
       )
       if (experimental.model) {
-        return {
+        const model = {
           ...experimental.model,
           id: ModelV2.ID.make(experimental.model.id),
           providerID: ProviderV2.ID.make(experimental.model.providerID),
         }
+        if (allowed(model)) return model
       }
 
       // TODO: Remove these provider-specific assumptions once model syncing reliably reports available deployments.
@@ -2012,7 +2077,7 @@ const layer = Layer.effect(
           ? ["gpt-mini", ...smallModelFamilyPriority]
           : smallModelFamilyPriority
       const models = sortBy(
-        Object.values(provider.models),
+        Object.values(provider.models).filter(allowed),
         [(model) => model.release_date, "desc"],
         [(model) => model.id, "desc"],
       )
@@ -2047,7 +2112,7 @@ const layer = Layer.effect(
         const parsed = parseModel(porServicio)
         if (parsed.providerID === providerID) {
           const model = provider.models[parsed.modelID]
-          if (model && model.capabilities.toolcall) return model
+          if (model && model.capabilities.toolcall && allowed(model)) return model
         }
       }
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { Effect, Fiber, Layer } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer } from "effect"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -115,26 +115,35 @@ const esperarPendiente = Effect.gen(function* () {
 })
 
 describe("sugerencia de permisos en Permission.ask", () => {
-  it.instance(
-    "sugiere permitir y AUN ASÍ pregunta: la sugerencia es solo un dato",
-    () =>
-      Effect.gen(function* () {
-        process.env.LAZUNOX_SUGERENCIA_PERMISOS = "1"
-        Sugerencia.sustituirConsulta(() => Effect.succeed(buena))
-        const fiber = yield* pedir().pipe(Effect.forkChild)
-        const [req] = yield* esperarPendiente
-        expect(req!.metadata?.[Sugerencia.CLAVE_METADATA]).toEqual({ sugerencia: "permitir", motivo: "Es un ls de solo lectura." })
-        // Sigue pendiente: nada la aprobó.
-        yield* Effect.sleep("150 millis")
-        expect(fiber.pollUnsafe()).toBeUndefined()
-        expect(req!.always).toEqual(["rm *"])
-        const permission = yield* Permission.Service
-        yield* permission.reply({ requestID: req!.id, reply: "reject" })
-        const exit = yield* Fiber.await(fiber)
-        expect(exit._tag).toBe("Failure")
-      }),
-    { git: true },
-  )
+  for (const [command, rule, expected] of [
+    ["rm -rf build", "rm *", []],
+    ["npm test", "npm test *", ["npm test *"]],
+  ] as const)
+    it.instance(
+      `sugiere permitir y AUN ASÍ pregunta: la sugerencia es solo un dato (${command})`,
+      () =>
+        Effect.gen(function* () {
+          process.env.LAZUNOX_SUGERENCIA_PERMISOS = "1"
+          Sugerencia.sustituirConsulta(() => Effect.succeed(buena))
+          const fiber = yield* pedir({ patterns: [command], always: [rule] }).pipe(Effect.forkChild)
+          const [req] = yield* esperarPendiente
+          expect(req!.metadata?.[Sugerencia.CLAVE_METADATA]).toEqual({
+            sugerencia: "permitir",
+            motivo: "Es un ls de solo lectura.",
+          })
+          // Sigue pendiente: nada la aprobó.
+          yield* Effect.sleep("150 millis")
+          expect(fiber.pollUnsafe()).toBeUndefined()
+          expect(req!.always).toEqual([...expected]) // `rm` está vetado; una regla válida conserva su alcance.
+          const permission = yield* Permission.Service
+          yield* permission.reply({ requestID: req!.id, reply: "reject" })
+          const exit = yield* Fiber.await(fiber)
+          expect(Exit.isFailure(exit)).toBe(true)
+          if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(PermissionV1.CorrectedError)
+        }),
+      { git: true },
+    )
+
   it.instance(
     "sugiere negar: tampoco niega por su cuenta",
     () =>

@@ -7,10 +7,13 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { MCP } from "@/mcp"
 import { Project } from "@/project/project"
 import { Session } from "@/session/session"
+import { PausaCompactacion } from "@/session/pausa-compactacion"
+import { SessionRunState } from "@/session/run-state"
 import type { Snapshot } from "@/snapshot"
 import { SessionRebobinar } from "@/session/rebobinar"
 import { SessionTurnos } from "@/session/turnos"
 import { Objetivo } from "@/session/objetivo"
+import { ObjetivoLocal } from "@/session/objetivo-local"
 import { SessionContextoFijo } from "@/session/contexto-fijo"
 import * as ApiError from "../errors"
 import { SessionID } from "@/session/schema"
@@ -20,11 +23,12 @@ import { Worktree } from "@/worktree"
 import { Trabajos } from "@/tool/trabajos"
 import { TaskGestion } from "@/tool/task-gestion"
 import { SessionPrompt } from "@/session/prompt"
-import { Effect, Option, Scope } from "effect"
+import { Effect, Option, Schedule, Scope } from "effect"
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import {
+  CompactacionPayload,
   ConsoleSwitchPayload,
   RebobinarConflictoError,
   RebobinarDeshacerPayload,
@@ -57,6 +61,8 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const background = yield* BackgroundJob.Service
     const flags = yield* RuntimeFlags.Service
     const promptSvc = yield* SessionPrompt.Service
+    const pausas = yield* PausaCompactacion.Service
+    const runState = yield* SessionRunState.Service
     const scope = yield* Scope.Scope
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
@@ -224,29 +230,56 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const existe = (sessionID: SessionID) =>
       sessions.get(sessionID).pipe(Effect.catch((error) => Effect.fail(ApiError.notFound(error.message))))
 
+    const sessionCompactacion = Effect.fn("ExperimentalHttpApi.sessionCompactacion")(function* (ctx: {
+      params: { sessionID: SessionID }
+      payload: typeof CompactacionPayload.Type
+    }) {
+      const { sessionID } = ctx.params
+      yield* existe(sessionID)
+      if (ctx.payload.accion !== "estado" && !ctx.payload.messageID) {
+        return yield* new ApiError.InvalidRequestError({ message: "Indica el marcador de la compactación.", field: "messageID" })
+      }
+      // Al quedar guardado el resumen, el runner anterior aún puede estar devolviendo su último mensaje.
+      // ensureRunning se uniría a ese turno en vez de procesar el nuevo.
+      const libre = runState.assertNotBusy(sessionID).pipe(
+        Effect.retry({ schedule: Schedule.spaced("10 millis"), times: 500 }),
+        Effect.isSuccess,
+      )
+      return yield* pausas.control(sessionID, ctx.payload, libre)
+    })
+
     const sessionObjetivo = Effect.fn("ExperimentalHttpApi.sessionObjetivo")(function* (ctx: {
       params: { sessionID: SessionID }
     }) {
-      yield* existe(ctx.params.sessionID)
-      return { objetivo: Objetivo.obtener(String(ctx.params.sessionID)) ?? null }
+      const session = yield* existe(ctx.params.sessionID)
+      return { objetivo: (yield* ObjetivoLocal.leer(session)) ?? null }
     })
 
     const sessionObjetivoCrear = Effect.fn("ExperimentalHttpApi.sessionObjetivoCrear")(function* (ctx: {
       params: { sessionID: SessionID }
       payload: typeof ObjetivoPayload.Type
     }) {
-      yield* existe(ctx.params.sessionID)
+      const session = yield* existe(ctx.params.sessionID)
       const id = String(ctx.params.sessionID)
       const invalida = (message: string) => Effect.fail(new ApiError.InvalidRequestError({ message, kind: "objetivo" }))
+      const guardar = (info: Objetivo.Info) =>
+        ObjetivoLocal.guardar(session, info).pipe(
+          Effect.onError(() => Effect.sync(() => {
+            if (Objetivo.obtener(id) === info) Objetivo.quitar(id)
+          })),
+          Effect.orDie,
+        )
       if (ctx.payload.reanudar === true) {
-        const info = Objetivo.reanudar(id, MessageID.ascending())
+        const info = Objetivo.reanudar(id, MessageID.ascending(), Date.now(), yield* ObjetivoLocal.leer(session))
         if (!info) return yield* invalida("No hay un objetivo que reanudar (no existe o ya terminó)")
+        yield* guardar(info)
         return { objetivo: info }
       }
       return yield* Effect.try({
         try: () => Objetivo.crear(id, ctx.payload, MessageID.ascending()),
         catch: (error) => (error instanceof Objetivo.EntradaInvalida ? error.message : String(error)),
       }).pipe(
+        Effect.tap(guardar),
         Effect.map((info) => ({ objetivo: info })),
         Effect.catch((message) => invalida(message)),
       )
@@ -255,8 +288,10 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const sessionObjetivoQuitar = Effect.fn("ExperimentalHttpApi.sessionObjetivoQuitar")(function* (ctx: {
       params: { sessionID: SessionID }
     }) {
-      yield* existe(ctx.params.sessionID)
-      return { ok: Objetivo.quitar(String(ctx.params.sessionID)) }
+      const session = yield* existe(ctx.params.sessionID)
+      const ok = !!(yield* ObjetivoLocal.leer(session))
+      yield* ObjetivoLocal.quitar(session).pipe(Effect.orDie)
+      return { ok }
     })
 
     const turnosSvc = yield* SessionTurnos.Service
@@ -380,6 +415,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       .handle("sessionTrabajoTerminar", sessionTrabajoTerminar)
       .handle("sessionTrabajoReanudar", sessionTrabajoReanudar)
       .handle("sessionObjetivo", sessionObjetivo)
+      .handle("sessionCompactacion", sessionCompactacion)
       .handle("sessionObjetivoCrear", sessionObjetivoCrear)
       .handle("sessionObjetivoQuitar", sessionObjetivoQuitar)
       .handle("sessionContextoFijo", sessionContextoFijo)

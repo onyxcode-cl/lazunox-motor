@@ -1,13 +1,16 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { PermissionReview } from "@/permission/review"
+import { Provider } from "@/provider/provider"
 import { Permission } from "@/permission"
 import { Effect } from "effect"
-import { HttpApiBuilder } from "effect/unstable/httpapi"
+import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import { PermissionNotFoundError } from "../errors"
 
 export const permissionHandlers = HttpApiBuilder.group(InstanceHttpApi, "permission", (handlers) =>
   Effect.gen(function* () {
     const svc = yield* Permission.Service
+    const provider = yield* Provider.Service
 
     const list = Effect.fn("PermissionHttpApi.list")(function* () {
       return yield* svc.list()
@@ -22,8 +25,10 @@ export const permissionHandlers = HttpApiBuilder.group(InstanceHttpApi, "permiss
           requestID: ctx.params.requestID,
           reply: ctx.payload.reply,
           message: ctx.payload.message,
+          rules: ctx.payload.rules,
         })
         .pipe(
+          Effect.catchTag("Permission.InvalidRulesError", () => Effect.fail(new HttpApiError.BadRequest())),
           Effect.catchTag("Permission.NotFoundError", (error) =>
             Effect.fail(
               new PermissionNotFoundError({
@@ -56,6 +61,11 @@ export const permissionHandlers = HttpApiBuilder.group(InstanceHttpApi, "permiss
     return handlers
       .handle("list", list)
       .handle("reply", reply)
+      .handle("review", Effect.fn(function* (ctx) {
+        const request = (yield* svc.list()).find((request) => request.id === ctx.params.requestID)
+        if (!request) return yield* new PermissionNotFoundError({ requestID: ctx.params.requestID, message: "Permission request not found" })
+        return yield* PermissionReview.review(request, provider)
+      }))
       .handle("siempreList", siempreList)
       .handle("siempreRemoveAll", siempreRemoveAll)
       .handle("siempreRemove", siempreRemove)

@@ -1,3 +1,4 @@
+import { ENGINE_NAME } from "@opencode-ai/core/installation/brand"
 import { isRecord } from "./record"
 
 type ConfigIssue = { message: string; path: string[] }
@@ -81,7 +82,7 @@ export function cliErrorMessage(input: unknown): string | undefined {
   if (tagged(input, "UICancelledError") || named(input, "UICancelledError")) return ""
   if (isRecord(input) && named(input, "MCPFailed")) {
     const name = isRecord(input.data) ? field(input.data, "name") : undefined
-    return `MCP server "${name}" failed. Note, opencode does not support MCP authentication yet.`
+    return `Could not connect to MCP server "${name}" in ${ENGINE_NAME}. Check the server configuration and authentication.`
   }
   return undefined
 }

@@ -66,6 +66,11 @@ describe("McpOAuthProvider.redirectToAuthorization", () => {
 })
 
 describe("McpOAuthProvider.clientMetadata", () => {
+  test("identifies Lazunox Motor on the authorization screen", () => {
+    const provider = makeProvider({})
+    expect(provider.clientMetadata.client_name).toBe("Lazunox Motor")
+  })
+
   test("includes redirect_uris from redirectUrl", () => {
     const provider = makeProvider({ callbackPort: 6620 })
     expect(provider.clientMetadata.redirect_uris).toEqual([`http://127.0.0.1:6620${OAUTH_CALLBACK_PATH}`])

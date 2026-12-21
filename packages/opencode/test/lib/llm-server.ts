@@ -46,6 +46,7 @@ type HttpError = {
   type: "http-error"
   status: number
   body: unknown
+  headers?: Record<string, string>
 }
 
 export type Item = Sse | HttpError
@@ -446,6 +447,7 @@ function fail(item: HttpError) {
   return HttpServerResponse.text(JSON.stringify(item.body), {
     status: item.status,
     contentType: "application/json",
+    headers: item.headers,
   })
 }
 
@@ -572,11 +574,12 @@ export function reply() {
   return new Reply()
 }
 
-export function httpError(status: number, body: unknown): Item {
+export function httpError(status: number, body: unknown, headers?: Record<string, string>): Item {
   return {
     type: "http-error",
     status,
     body,
+    headers,
   }
 }
 
@@ -613,7 +616,9 @@ function hit(url: string, body: unknown) {
 
 function isTitleRequest(body: unknown): boolean {
   if (!body || typeof body !== "object") return false
-  return JSON.stringify(body).includes("Generate a title for this conversation")
+  const texto = JSON.stringify(body)
+  // Lazunox: el fork cambió la instrucción del título (3de12f5, 14-nov-2026); se reconocen las dos.
+  return texto.includes("Generate a title for this conversation") || texto.includes("Generate only the final conversation title")
 }
 
 namespace TestLLMServer {
@@ -681,6 +686,17 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         const body = yield* req.json.pipe(Effect.orElseSucceed(() => ({})))
         const current = hit(req.originalUrl, body)
         if (isTitleRequest(body)) {
+          // Lazunox: un emparejador guionado explícito que coincide con la petición de título tiene prioridad
+          // sobre la respuesta automática; una respuesta sin emparejador nunca se consume por un título.
+          const index = list.findIndex((entry) => entry.match?.(current))
+          if (index !== -1) {
+            const first = list[index]
+            list = [...list.slice(0, index), ...list.slice(index + 1)]
+            hits = [...hits, current]
+            yield* notify()
+            if (first.item.type !== "sse") return fail(first.item)
+            return send(mode === "responses" ? responses(first.item, modelFrom(body)) : first.item)
+          }
           hits = [...hits, current]
           yield* notify()
           const auto: Sse = { type: "sse", head: [role()], tail: [textLine("E2E Title"), finishLine("stop")] }

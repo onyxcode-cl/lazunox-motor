@@ -1,3 +1,5 @@
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Permission } from "@/permission"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -1167,5 +1169,147 @@ itFragmentFailure.live("session.processor effect tests retain partial legacy par
         expect(seen.filter((type) => type.startsWith("session.next."))).toEqual([])
       }),
     { config: cfg },
+  ),
+)
+
+const repetitionLLM = Layer.succeed(
+  LLM.Service,
+  LLM.Service.of({
+    stream: () =>
+      Stream.make(
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id: "text-1" }),
+        LLMEvent.textDelta({
+          id: "text-1",
+          text: "Voy a revisar el archivo de configuración para entender el problema. ".repeat(12),
+        }),
+        LLMEvent.textEnd({ id: "text-1" }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+        LLMEvent.finish({ reason: "stop" }),
+      ),
+  }),
+)
+const itRepetition = testEffect(LayerNode.compile(root, [...replacements, [LLM.node, repetitionLLM]]))
+
+itRepetition.live("V28: un bucle real se corta con un mensaje español, sin reglas internas", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const services = yield* boot()
+        const chat = yield* services.session.create({})
+        const parent = yield* user(chat.id, "continúa")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* services.provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* services.processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+        expect(
+          yield* handle.process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: ref,
+            },
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "continúa" }],
+            tools: {},
+          }),
+        ).toBe("stop")
+        expect(JSON.stringify(msg.error)).toContain("repitiendo lo mismo sin avanzar")
+        expect(JSON.stringify(msg.error)).not.toMatch(/specified a rule|doom_loop|ruleset/)
+      }),
+    { config: { ...cfg, permission: { doom_loop: "deny" } } },
+  ),
+)
+
+const correctionLLM = Layer.mock(LLM.Service, {
+  stream: () => Stream.make(
+    LLMEvent.stepStart({ index: 0 }),
+    LLMEvent.toolInputStart({ id: "call-denied", name: "bash" }),
+    LLMEvent.toolInputEnd({ id: "call-denied", name: "bash" }),
+    LLMEvent.toolCall({ id: "call-denied", name: "bash", input: { command: "npm test" }, providerExecuted: true }),
+    LLMEvent.toolError({ id: "call-denied", name: "bash", message: "rejected", error: new PermissionV1.CorrectedError({ feedback: "La persona no aprobó este comando." }) }),
+    LLMEvent.stepFinish({ index: 0, reason: "tool-calls" }),
+    LLMEvent.finish({ reason: "tool-calls" }),
+  ),
+})
+const itCorrection = testEffect(LayerNode.compile(root, [...replacements, [LLM.node, correctionLLM]]))
+itCorrection.live("V29 permission feedback continues even with continue_loop_on_deny disabled", () =>
+  provideTmpdirInstance((dir) => Effect.gen(function* () {
+    const processors = yield* SessionProcessor.Service
+    const session = yield* Session.Service
+    const provider = yield* Provider.Service
+    const chat = yield* session.create({})
+    const parent = yield* user(chat.id, "Run tests")
+    const msg = yield* assistant(chat.id, parent.id, dir)
+    const model = yield* provider.getModel(ref.providerID, ref.modelID)
+    const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model })
+    expect(yield* handle.process({ user: parent, sessionID: chat.id, model, agent: agent(), system: [], messages: [{ role: "user", content: "Run tests" }], tools: {} })).toBe("continue")
+    const part = (yield* MessageV2.parts(msg.id)).find((part) => part.type === "tool")
+    expect(part?.state.status).toBe("error")
+    if (part?.state.status === "error") expect(part.state.error).toContain("La persona no aprobó este comando.")
+  }), { config: { ...cfg, experimental: { continue_loop_on_deny: false } } }),
+)
+
+const repeatedToolsLLM = Layer.mock(LLM.Service, {
+  stream: () =>
+    Stream.fromIterable([
+      LLMEvent.stepStart({ index: 0 }),
+      ...[1, 2, 3].flatMap((index) => [
+        LLMEvent.toolInputStart({ id: `repeated-${index}`, name: "bash" }),
+        LLMEvent.toolCall({
+          id: `repeated-${index}`,
+          name: "bash",
+          input: { command: "git status" },
+          providerExecuted: true,
+        }),
+      ]),
+      LLMEvent.textStart({ id: "after-loop" }),
+      LLMEvent.textDelta({ id: "after-loop", text: "SHOULD_NOT_CONTINUE" }),
+      LLMEvent.finish({ reason: "stop" }),
+    ]),
+})
+const itRepeatedTools = testEffect(
+  LayerNode.compile(LayerNode.group([root, Permission.node]), [...replacements, [LLM.node, repeatedToolsLLM]]),
+)
+itRepeatedTools.live("V29 R2 rejecting the repeated-tool doom_loop stops the response", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const processors = yield* SessionProcessor.Service
+        const session = yield* Session.Service
+        const provider = yield* Provider.Service
+        const permission = yield* Permission.Service
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "Revisa el estado")
+        const msg = yield* assistant(chat.id, parent.id, dir)
+        const model = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model })
+        const processing = yield* handle
+          .process({
+            user: parent,
+            sessionID: chat.id,
+            model,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "Revisa el estado" }],
+            tools: {},
+          })
+          .pipe(Effect.forkScoped)
+        const request = yield* waitFor(
+          permission
+            .list()
+            .pipe(Effect.map((requests) => requests.find((request) => request.permission === "doom_loop"))),
+          "doom_loop never asked",
+        )
+        yield* permission.reply({ requestID: request.id, reply: "reject" })
+        expect(yield* Fiber.join(processing)).toBe("stop")
+        expect(JSON.stringify(yield* MessageV2.parts(msg.id))).not.toContain("SHOULD_NOT_CONTINUE")
+      }),
+    { config: { ...cfg, permission: { doom_loop: "ask" }, experimental: { continue_loop_on_deny: true } } },
   ),
 )

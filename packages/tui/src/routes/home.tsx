@@ -135,12 +135,12 @@ function UpdateNotification(props: { width: number }) {
           <text fg={theme.textMuted}>
             <span style={{ fg: theme.primary }}>{state.type === "installed" ? "/exit" : "/update"}</span>
             {state.type === "available"
-              ? ` to install v${state.version}`
+              ? ` to review upstream OpenCode v${state.version}`
               : state.type === "major"
-                ? " to upgrade to OpenCode 2.0"
+                ? " to view the upstream OpenCode 2.0 release"
                 : state.target.type === "major"
-                  ? " restart to use OpenCode 2.0"
-                  : ` restart to use v${state.target.version}`}
+                  ? " to restart the upstream OpenCode 2.0 session"
+                  : ` to restart the upstream OpenCode v${state.target.version} session`}
           </text>
         </box>
       )}

@@ -1,5 +1,6 @@
 import { OpenApi } from "effect/unstable/httpapi"
 import { OpenCodeHttpApi } from "./api"
+import { ENGINE_NAME } from "@opencode-ai/core/installation/brand"
 import { QueryBooleanOpenApi } from "./groups/query"
 
 type OpenApiParameter = {
@@ -529,9 +530,9 @@ function normalizeParameter(param: OpenApiParameter, route: string) {
 
 export const PublicApi = OpenCodeHttpApi.annotateMerge(
   OpenApi.annotations({
-    title: "opencode",
+    title: ENGINE_NAME,
     version: "1.0.0",
-    description: "opencode api",
+    description: `HTTP API for ${ENGINE_NAME}`,
     transform: matchLegacyOpenApi,
   }),
 )

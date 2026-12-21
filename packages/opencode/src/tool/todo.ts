@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect"
-import * as Tool from "./tool"
+import { Tool } from "./tool"
 import DESCRIPTION_WRITE from "./todowrite.txt"
 import DESCRIPTION_WRITE_CORTA from "./todowrite-corto.txt"
 import { recorteActivo } from "./ahorro-tokens"
@@ -12,6 +12,7 @@ export const Parameters = Schema.Struct({
 
 type Metadata = {
   todos: Todo.Info[]
+  verificacionesFallidas?: number[]
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -50,7 +51,19 @@ export function normalizarEnCurso(todos: ReadonlyArray<Todo.Info>): { todos: Tod
 /** Salida corta de una lista sin cambios: no se repite al modelo lo que acaba de enviar. */
 export function resumenLista(todos: ReadonlyArray<Todo.Info>): string {
   const n = (s: string) => todos.filter((t) => t.status === s).length
-  return `Lista guardada: ${todos.length} tareas (${n("completed")} completed, ${n("in_progress")} in_progress, ${n("pending")} pending).`
+  return `Lista guardada: ${todos.length} tareas (${n("completed")} completed, ${n("in_progress")} in_progress, ${n("pending")} pending).${avanceLista(todos)}`
+}
+
+function avanceLista(todos: ReadonlyArray<Todo.Info>, huboFallo = false) {
+  const actual = todos.find((todo) => todo.status === "in_progress")
+  if (!actual) return ""
+  const posterior = todos.slice(todos.indexOf(actual) + 1).find((todo) => todo.status === "completed")
+  if (huboFallo)
+    return `\nEn curso: «${actual.content}». Corrige la verificación fallida antes de marcarla completed.`
+  if (posterior)
+    return `\nPlan: marcaste «${posterior.content.slice(0, 120)}» como lista pero «${actual.content.slice(0, 120)}» sigue en curso; si ya está, márcala completed.`
+  const siguiente = todos.find((todo) => todo.status === "pending")
+  return `\nEn curso: «${actual.content}». ${siguiente ? `Al terminarla, márcala completed junto con la llamada que empiece «${siguiente.content}».` : "Es la última: ciérrala al terminar."}`
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -64,12 +77,20 @@ const ID_VALIDO = /^[A-Za-z0-9_.-]{1,40}$/
 
 /** `undefined` si las dependencias son válidas; si no, el motivo (siempre dice qué corregir). */
 export function validarDependencias(todos: ReadonlyArray<Todo.Info>): string | undefined {
+  const plan = ordenarDependencias(todos)
+  return typeof plan === "string" ? plan : undefined
+}
+
+/** El recorrido que descarta ciclos también deja cada requisito antes que sus dependientes. */
+function ordenarDependencias(todos: ReadonlyArray<Todo.Info>) {
   const porId = new Map<string, number>()
   for (let i = 0; i < todos.length; i++) {
     const id = todos[i]!.id
     if (id === undefined) continue
-    if (!ID_VALIDO.test(id)) return `El id «${id.slice(0, 60)}» no es válido: usa letras, números, «-», «_» o «.» (máximo 40). Corrige y vuelve a llamar a todowrite.`
-    if (porId.has(id)) return `El id «${id}» está repetido en la lista: cada id debe ser único. Corrige y vuelve a llamar a todowrite.`
+    if (!ID_VALIDO.test(id))
+      return `El id «${id.slice(0, 60)}» no es válido: usa letras, números, «-», «_» o «.» (máximo 40). Corrige y vuelve a llamar a todowrite.`
+    if (porId.has(id))
+      return `El id «${id}» está repetido en la lista: cada id debe ser único. Corrige y vuelve a llamar a todowrite.`
     porId.set(id, i)
   }
   const nombre = (i: number) => `«${todos[i]!.content}»`
@@ -85,6 +106,7 @@ export function validarDependencias(todos: ReadonlyArray<Todo.Info>): string | u
   // Ciclos (incluye la dependencia de una tarea consigo misma): búsqueda en profundidad con tres colores.
   const color = new Array<0 | 1 | 2>(todos.length).fill(0)
   const pila: number[] = []
+  const orden: number[] = []
   const visitar = (i: number): number[] | undefined => {
     color[i] = 1
     pila.push(i)
@@ -98,12 +120,14 @@ export function validarDependencias(todos: ReadonlyArray<Todo.Info>): string | u
     }
     pila.pop()
     color[i] = 2
+    orden.push(i)
     return undefined
   }
   for (let i = 0; i < todos.length; i++) {
     if (color[i] !== 0) continue
     const ciclo = visitar(i)
-    if (ciclo) return `Hay un ciclo de dependencias: ${ciclo.map(nombre).join(" -> ")}. Rompe el ciclo y vuelve a llamar a todowrite.`
+    if (ciclo)
+      return `Hay un ciclo de dependencias: ${ciclo.map(nombre).join(" -> ")}. Rompe el ciclo y vuelve a llamar a todowrite.`
   }
   // Orden: no se empieza ni se termina una tarea antes que sus dependencias.
   for (let i = 0; i < todos.length; i++) {
@@ -113,7 +137,7 @@ export function validarDependencias(todos: ReadonlyArray<Todo.Info>): string | u
     if (faltan.length > 0)
       return `La tarea ${nombre(i)} está ${t.status} pero depende de tareas que aún no están completed: ${faltan.map((d) => `«${todos[porId.get(d)!]!.content}» (${d}, ${todos[porId.get(d)!]!.status})`).join(", ")}. Completa primero esas tareas (o quita la dependencia) y vuelve a llamar a todowrite.`
   }
-  return undefined
+  return orden
 }
 
 export interface PorVerificar {
@@ -122,7 +146,7 @@ export interface PorVerificar {
 }
 
 /**
- * Las tareas que pasan a `completed` con un comando por verificar. Una tarea que YA estaba `completed` con el mismo texto y el
+ * Las tareas que pasan a `completed` con un comando por verificar. Una tarea que YA estaba `completed` con la misma identidad y el
  * mismo `verificar` no se vuelve a verificar al reescribir la lista (sería correr el comando en cada actualización).
  */
 export function porVerificar(previas: ReadonlyArray<Todo.Info>, nuevas: ReadonlyArray<Todo.Info>): PorVerificar[] {
@@ -132,7 +156,7 @@ export function porVerificar(previas: ReadonlyArray<Todo.Info>, nuevas: Readonly
     const comando = comandoDeVerificar(todo.verificar)
     if (!comando) return
     const yaHecha = previas.some(
-      (p) => p.status === "completed" && p.content === todo.content && p.verificar === todo.verificar,
+      (p) => p.status === "completed" && Todo.mismaTarea(p, todo) && p.verificar === todo.verificar,
     )
     if (!yaHecha) out.push({ indice, comando })
   })
@@ -143,19 +167,36 @@ export function porVerificar(previas: ReadonlyArray<Todo.Info>, nuevas: Readonly
  * Las tareas cuya verificación falló vuelven a `in_progress`. Como solo puede haber una, queda la primera que falló y las otras
  * `in_progress` (las que fallaron y las que el modelo ya tenía así) pasan a `pending`.
  */
-export function aplicarFallos(todos: ReadonlyArray<Todo.Info>, fallos: ReadonlySet<number>): Todo.Info[] {
+export function aplicarFallos(
+  todos: ReadonlyArray<Todo.Info>,
+  fallos: ReadonlySet<number>,
+  plan = ordenarDependencias(todos),
+): Todo.Info[] {
   if (fallos.size === 0) return todos.map((t) => ({ ...t }))
-  const primero = Math.min(...fallos)
-  return todos.map((t, i) => {
-    if (i === primero) return { ...t, status: "in_progress" }
-    if (fallos.has(i) || t.status === "in_progress") return { ...t, status: "pending" }
-    return { ...t }
-  })
+  if (typeof plan === "string") throw new Error(plan)
+  const final = todos.map((t) => ({ ...t }))
+  const completas = new Set<string>()
+  let enCurso = false
+  for (const i of plan) {
+    const tarea = final[i]!
+    if (tarea.status !== "completed" && tarea.status !== "in_progress") continue
+    const bloqueada = tarea.depende_de?.some((id) => !completas.has(id))
+    if (bloqueada || tarea.status === "in_progress") tarea.status = "pending"
+    else if (fallos.has(i)) {
+      tarea.status = enCurso ? "pending" : "in_progress"
+      enCurso = true
+    } else if (tarea.id) completas.add(tarea.id)
+  }
+  return final
 }
 
-/** Las tareas con comando que quedan `in_progress` hasta comprobarlas (estado provisional que se guarda antes de correr nada). */
-export function provisional(todos: ReadonlyArray<Todo.Info>, pendientes: ReadonlyArray<PorVerificar>): Todo.Info[] {
-  return aplicarFallos(todos, new Set(pendientes.map((p) => p.indice)))
+/** Antes de ejecutar, solo el primer requisito verificable queda en curso. Sus dependientes quedan pendientes. */
+export function provisional(
+  todos: ReadonlyArray<Todo.Info>,
+  pendientes: ReadonlyArray<PorVerificar>,
+  plan = ordenarDependencias(todos),
+): Todo.Info[] {
+  return aplicarFallos(todos, new Set(pendientes.map((p) => p.indice)), plan)
 }
 
 const recortar = (texto: string) => (texto.length <= SALIDA_MAX ? texto : `…${texto.slice(texto.length - SALIDA_MAX)}`)
@@ -169,13 +210,25 @@ export interface ResultadoVerificacion {
 }
 
 /** El texto que se agrega a la salida de la herramienta con el resultado de cada verificación. */
-export function informe(todos: ReadonlyArray<Todo.Info>, resultados: ReadonlyArray<ResultadoVerificacion>): string {
+export function informe(
+  todos: ReadonlyArray<Todo.Info>,
+  resultados: ReadonlyArray<ResultadoVerificacion>,
+  final = aplicarFallos(todos, new Set(resultados.filter((r) => !r.ok).map((r) => r.indice))),
+): string {
   if (resultados.length === 0) return ""
   const lineas = resultados.map((r) => {
     const tarea = todos[r.indice]?.content ?? `#${r.indice + 1}`
     if (r.ok) return `- «${tarea}»: verificación OK (\`${r.comando}\`, código 0). Queda completed.`
     const codigo = r.exit === null ? "sin código (tiempo agotado o cancelado)" : `código ${r.exit}`
-    return `- «${tarea}»: verificación FALLÓ (\`${r.comando}\`, ${codigo}). Queda in_progress; corrige y vuelve a marcarla.\n${recortar(r.salida)}`
+    return `- «${tarea}»: verificación FALLÓ (\`${r.comando}\`, ${codigo}). Queda ${final[r.indice]!.status}; corrige y vuelve a marcarla.\n${recortar(r.salida)}`
+  })
+  const completos = new Set(final.filter((t) => t.status === "completed").map((t) => t.id))
+  todos.forEach((tarea, i) => {
+    if (tarea.status !== "completed" || final[i]!.status !== "pending") return
+    const falta = tarea.depende_de?.find((id) => !completos.has(id))
+    if (!falta) return
+    const omitida = comandoDeVerificar(tarea.verificar) ? "verificación omitida; " : ""
+    lineas.push(`- «${tarea.content}»: ${omitida}queda pending porque falta completar «${falta}».`)
   })
   return `\n\nVerificación:\n${lineas.join("\n")}`
 }
@@ -201,28 +254,43 @@ export const TodoWriteTool = Tool.define(
                 metadata: {},
               })
 
-              const { todos: entrantes, aviso } = normalizarEnCurso(params.todos)
-              const dependencias = validarDependencias(entrantes)
-              if (dependencias) throw new Error(dependencias)
-
               const previas = yield* todo.get(ctx.sessionID)
+              const { todos: entrantes, aviso } = normalizarEnCurso(Todo.conservarVerificar(previas, params.todos))
+              const plan = ordenarDependencias(entrantes)
+              if (typeof plan === "string") throw new Error(plan)
+
               const pendientes = porVerificar(previas, entrantes)
               let final: Todo.Info[] = entrantes
               const resultados: ResultadoVerificacion[] = []
+              const fallos = new Set<number>()
 
               if (pendientes.length > 0) {
                 // Estado provisional guardado ANTES de correr nada: si el permiso se niega o la llamada se cancela, la tarea
                 // ya quedó en curso (nunca «hecha» sin comprobar).
-                yield* todo.update({ sessionID: ctx.sessionID, todos: provisional(entrantes, pendientes) })
+                yield* todo.update({ sessionID: ctx.sessionID, todos: provisional(entrantes, pendientes, plan) })
                 // El shell recibe el contexto de ESTA llamada: mismas reglas de permiso, mismos topes y `soloLectura`. Su
                 // `metadata` se anula para que su salida no pise la de la lista.
                 const shellCtx = { ...ctx, metadata: () => Effect.void } as unknown as Tool.Context
-                for (const p of pendientes) {
-                  const r = yield* shell.execute({ command: p.comando }, shellCtx)
-                  const exit = (r.metadata as { exit?: number | null }).exit ?? null
-                  resultados.push({ indice: p.indice, comando: p.comando, ok: exit === 0, salida: r.output, exit })
+                const comandos = new Map(pendientes.map((p) => [p.indice, p.comando]))
+                const completas = new Set<string>()
+                for (const indice of plan) {
+                  const tarea = entrantes[indice]!
+                  if (tarea.status !== "completed") continue
+                  if (tarea.depende_de?.some((id) => !completas.has(id))) continue
+                  const comando = comandos.get(indice)
+                  if (comando) {
+                    const r = yield* shell.execute({ command: comando }, shellCtx)
+                    const exit = (r.metadata as { exit?: number | null }).exit ?? null
+                    resultados.push({ indice, comando, ok: exit === 0, salida: r.output, exit })
+                    if (exit !== 0) {
+                      fallos.add(indice)
+                      continue
+                    }
+                  }
+                  // También se desbloquean aquí las tareas intermedias sin comando.
+                  if (tarea.id) completas.add(tarea.id)
                 }
-                final = aplicarFallos(entrantes, new Set(resultados.filter((r) => !r.ok).map((r) => r.indice)))
+                final = aplicarFallos(entrantes, fallos, plan)
               }
 
               yield* todo.update({ sessionID: ctx.sessionID, todos: final })
@@ -231,11 +299,14 @@ export const TodoWriteTool = Tool.define(
                 title: `${final.filter((x) => x.status !== "completed").length} todos`,
                 // Sin cambios respecto a lo enviado (ni aviso ni verificación): solo un resumen; si no, la lista final en JSON compacto.
                 output:
-                  (aviso === undefined && resultados.length === 0 ? resumenLista(final) : JSON.stringify(final)) +
+                  (aviso === undefined && resultados.length === 0
+                    ? resumenLista(final)
+                    : JSON.stringify(final) + avanceLista(final, fallos.size > 0)) +
                   (aviso ? `\n${aviso}` : "") +
-                  informe(entrantes, resultados),
+                  informe(entrantes, resultados, final),
                 metadata: {
                   todos: final,
+                  ...(fallos.size > 0 ? { verificacionesFallidas: [...fallos] } : {}),
                 },
               }
             }),

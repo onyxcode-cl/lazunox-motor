@@ -9,7 +9,7 @@ import { Link } from "../ui/link"
 import { useTheme } from "../context/theme"
 import { TextAttributes } from "@opentui/core"
 import type { ProviderAuthAuthorization, ProviderAuthMethod } from "@opencode-ai/sdk/v2"
-import { DialogModel } from "./dialog-model"
+import { ModelPicker } from "./model-picker"
 import { useToast } from "../ui/toast"
 import { isConsoleManagedProvider } from "../util/provider-origin"
 import { useConnected } from "./use-connected"
@@ -230,6 +230,41 @@ export function DialogProvider() {
   return <DialogSelect title="Connect a provider" options={options()} />
 }
 
+export function DialogModel(props: { providerID?: string }) {
+  const dialog = useDialog()
+  const providers = createDialogProviderOptions()
+  return (
+    <ModelPicker
+      providerID={props.providerID}
+      providers={providers()}
+      onConnect={() => dialog.replace(() => <DialogProvider />)}
+    />
+  )
+}
+
+function useProviderConnection() {
+  const dialog = useDialog()
+  const sdk = useSDK()
+  const sync = useSync()
+  const toast = useToast()
+
+  async function finish(providerID: string, custom?: boolean) {
+    await sdk.client.instance.dispose()
+    await sync.bootstrap()
+    if (custom && !sync.data.provider_next.all.some((provider) => provider.id === providerID)) {
+      toast.show({
+        variant: "info",
+        message: `Saved credential for ${providerID}. Configure it in opencode.json to use it.`,
+      })
+      dialog.clear()
+      return
+    }
+    dialog.replace(() => <DialogModel providerID={providerID} />)
+  }
+
+  return { dialog, sdk, toast, finish }
+}
+
 interface AutoMethodProps {
   index: number
   providerID: string
@@ -238,10 +273,7 @@ interface AutoMethodProps {
 }
 function AutoMethod(props: AutoMethodProps) {
   const { theme } = useTheme()
-  const sdk = useSDK()
-  const dialog = useDialog()
-  const sync = useSync()
-  const toast = useToast()
+  const { sdk, dialog, toast, finish } = useProviderConnection()
   const clipboard = useClipboard()
 
   useBindings(() => ({
@@ -278,9 +310,7 @@ function AutoMethod(props: AutoMethodProps) {
       dialog.clear()
       return
     }
-    await sdk.client.instance.dispose()
-    await sync.bootstrap()
-    dialog.replace(() => <DialogModel providerID={props.providerID} />)
+    await finish(props.providerID)
   })
 
   return (
@@ -313,9 +343,7 @@ interface CodeMethodProps {
 }
 function CodeMethod(props: CodeMethodProps) {
   const { theme } = useTheme()
-  const sdk = useSDK()
-  const sync = useSync()
-  const dialog = useDialog()
+  const { sdk, finish } = useProviderConnection()
   const [error, setError] = createSignal(false)
 
   return (
@@ -328,12 +356,7 @@ function CodeMethod(props: CodeMethodProps) {
           method: props.index,
           code: value,
         })
-        if (!error) {
-          await sdk.client.instance.dispose()
-          await sync.bootstrap()
-          dialog.replace(() => <DialogModel providerID={props.providerID} />)
-          return
-        }
+        if (!error) return finish(props.providerID)
         setError(true)
       }}
       description={() => (
@@ -356,10 +379,7 @@ interface ApiMethodProps {
   custom?: boolean
 }
 function ApiMethod(props: ApiMethodProps) {
-  const dialog = useDialog()
-  const sdk = useSDK()
-  const sync = useSync()
-  const toast = useToast()
+  const { sdk, finish } = useProviderConnection()
   const { theme } = useTheme()
 
   return (
@@ -402,17 +422,7 @@ function ApiMethod(props: ApiMethodProps) {
             ...(props.metadata ? { metadata: props.metadata } : {}),
           },
         })
-        await sdk.client.instance.dispose()
-        await sync.bootstrap()
-        if (props.custom && !sync.data.provider_next.all.some((provider) => provider.id === props.providerID)) {
-          toast.show({
-            variant: "info",
-            message: `Saved credential for ${props.providerID}. Configure it in opencode.json to use it.`,
-          })
-          dialog.clear()
-          return
-        }
-        dialog.replace(() => <DialogModel providerID={props.providerID} />)
+        await finish(props.providerID, props.custom)
       }}
     />
   )

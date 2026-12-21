@@ -2,6 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { llmClient } from "@opencode-ai/core/effect/app-node-platform"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Provider } from "@/provider/provider"
+import { rutaGratis } from "@/provider/free"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Context, Effect, Layer } from "effect"
@@ -14,10 +15,12 @@ import { GitLabWorkflowLanguageModel } from "gitlab-ai-provider"
 import { ProviderTransform } from "@/provider/transform"
 import { Config } from "@/config/config"
 import type { Agent } from "@/agent/agent"
-import type { MessageV2 } from "./message-v2"
+import { MessageV2 } from "./message-v2"
 import { Plugin } from "@/plugin"
 import { Permission } from "@/permission"
 import { ToolSearch } from "@/tool/tool-search"
+import { NombresReservados } from "@/provider/nombres-reservados"
+import { HistorialSeguro } from "./historial-seguro"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Wildcard } from "@/util/wildcard"
@@ -42,6 +45,8 @@ export type StreamInput = {
   permission?: PermissionV1.Ruleset
   system: string[]
   messages: ModelMessage[]
+  visualHistory?: MessageV2.VisualHistory
+  freeOnly?: boolean
   small?: boolean
   tools: Record<string, Tool>
   retries?: number
@@ -95,7 +100,7 @@ const live: Layer.Layer<
 
       const [language, cfg, item, info] = yield* Effect.all(
         [
-          provider.getLanguage(input.model),
+          provider.getLanguage(input.model, input.freeOnly),
           config.get(),
           provider.getProvider(input.model.providerID),
           auth.get(input.model.providerID),
@@ -104,14 +109,20 @@ const live: Layer.Layer<
       )
 
       const isWorkflow = language instanceof GitLabWorkflowLanguageModel
+      const messages = input.visualHistory
+        ? yield* MessageV2.mensajesConRespaldo(input.model, input.messages, input.visualHistory)
+        : input.messages
       const prepared = yield* LLMRequestPrep.prepare({
         ...input,
+        messages,
         provider: item,
         auth: info,
         plugin,
         flags,
         isWorkflow,
       })
+      if (input.freeOnly && !rutaGratis(input.model, prepared.params.options))
+        return yield* new Provider.CostNotFreeError()
 
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system
@@ -133,7 +144,7 @@ const live: Layer.Layer<
           try {
             const result = await t.execute!(JSON.parse(argsJson), {
               toolCallId: _requestID,
-              messages: input.messages,
+              messages,
               abortSignal: input.abort,
             })
             const output = typeof result === "string" ? result : (result?.output ?? JSON.stringify(result))
@@ -222,6 +233,16 @@ const live: Layer.Layer<
           })
         : undefined
 
+      // Lazunox: capa común de historial (session/historial-seguro.ts) ANTES de cualquier camino: el AI SDK rechaza por su
+      // cuenta llamadas sin resultado (MissingToolResultsError) antes de que llegue el middleware de abajo.
+      const corregidos = HistorialSeguro.normalizar(prepared.messages)
+      if (corregidos.cambios.length > 0)
+        yield* Effect.logWarning("historial corregido antes de enviar", {
+          "session.id": input.sessionID,
+          providerID: input.model.providerID,
+          cambios: JSON.stringify(corregidos.cambios.slice(0, 10)),
+        })
+
       // Runtime seam: native is an opt-in adapter over @opencode-ai/llm. It
       // either returns a ready LLMEvent stream or a concrete fallback reason.
       if (flags.experimentalNativeLlm) {
@@ -230,7 +251,7 @@ const live: Layer.Layer<
           provider: item,
           auth: info,
           llmClient,
-          messages: prepared.messages,
+          messages: corregidos.prompt,
           tools: prepared.tools,
           toolChoice: input.toolChoice,
           temperature: prepared.params.temperature,
@@ -330,7 +351,7 @@ const live: Layer.Layer<
           abortSignal: input.abort,
           headers: prepared.headers,
           maxRetries: input.retries ?? 0,
-          messages: prepared.messages,
+          messages: corregidos.prompt,
           model: wrapLanguageModel({
             model: language,
             middleware: [
@@ -348,6 +369,30 @@ const live: Layer.Layer<
                   return args.params
                 },
               },
+              // Lazunox: capa común que valida y corrige el historial para cualquier proveedor y, ante un 400 de formato,
+              // reintenta una vez con las llamadas viejas como texto (session/historial-seguro.ts).
+              HistorialSeguro.middleware({
+                sessionID: input.sessionID,
+                alCorregir: (cambios) =>
+                  bridge.fork(
+                    Effect.logWarning("historial corregido antes de enviar", {
+                      "session.id": input.sessionID,
+                      providerID: input.model.providerID,
+                      cambios: JSON.stringify(cambios.slice(0, 10)),
+                    }),
+                  ),
+                alRecuperar: (info) =>
+                  bridge.fork(
+                    Effect.logWarning("historial rechazado por el proveedor; reintento con herramientas como texto", {
+                      "session.id": input.sessionID,
+                      providerID: input.model.providerID,
+                      partes: info.partes,
+                      error: info.error,
+                    }),
+                  ),
+              }),
+              // Lazunox: nombres que un SDK reserva (p. ej. "tool_search" en OpenAI Responses) viajan con otro nombre.
+              NombresReservados.middleware,
             ],
           }),
           experimental_telemetry: {

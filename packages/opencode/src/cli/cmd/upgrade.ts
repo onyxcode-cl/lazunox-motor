@@ -6,7 +6,7 @@ import { InstallationVersion } from "@opencode-ai/core/installation/version"
 
 export const UpgradeCommand = {
   command: "upgrade [target]",
-  describe: "upgrade opencode to the latest or a specific version",
+  describe: "show how to update Lazunox Motor",
   builder: (yargs: Argv) => {
     return yargs
       .positional("target", {
@@ -20,7 +20,7 @@ export const UpgradeCommand = {
         choices: ["curl", "npm", "pnpm", "bun", "brew", "choco", "scoop"],
       })
       .option("major", {
-        describe: "upgrade to OpenCode 2 and remove OpenCode 1",
+        describe: "show guidance for a major engine update",
         type: "boolean",
       })
   },
@@ -32,7 +32,7 @@ export const UpgradeCommand = {
     const detectedMethod = await Installation.method()
     const method = (args.method as Installation.Method) ?? detectedMethod
     if (method === "unknown") {
-      prompts.log.error(`opencode is installed to ${process.execPath} and may be managed by a package manager`)
+      prompts.log.error(`Lazunox Motor is installed at ${process.execPath} and may be managed by a package manager`)
       const install = await prompts.select({
         message: "Install anyways?",
         options: [
@@ -49,18 +49,17 @@ export const UpgradeCommand = {
     prompts.log.info("Using method: " + method)
 
     if (args.major) {
-      prompts.log.info(`From ${InstallationVersion} → OpenCode 2`)
       const spinner = prompts.spinner()
-      spinner.start("Installing OpenCode 2...")
+      spinner.start("Checking engine update...")
       const err = await Installation.upgradeMajor(method).catch((err) => err)
       if (err) {
         spinner.stop("Upgrade failed", 1)
         if (err instanceof Error) prompts.log.error(err.message)
-        prompts.log.info(`To install OpenCode 2 manually, see ${Installation.MAJOR_INSTRUCTIONS}`)
+        prompts.log.info(Installation.LAZUNOX_NO_UPGRADE)
         prompts.outro("Done")
         return
       }
-      spinner.stop("OpenCode 2 installed")
+      spinner.stop("Lazunox Motor updated")
       prompts.outro("Done")
       return
     }
@@ -68,8 +67,8 @@ export const UpgradeCommand = {
     const target = args.target ? args.target.replace(/^v/, "") : await Installation.latest()
 
     if (InstallationVersion === target) {
-      prompts.log.warn(`opencode upgrade skipped: ${target} is already installed`)
-      prompts.log.info("OpenCode 2 is available. Upgrade with `opencode upgrade --major`")
+      prompts.log.warn(`Lazunox Motor ${target} is already installed`)
+      prompts.log.info(Installation.LAZUNOX_NO_UPGRADE)
       prompts.outro("Done")
       return
     }
@@ -92,7 +91,6 @@ export const UpgradeCommand = {
       return
     }
     spinner.stop("Upgrade complete")
-    prompts.log.info("OpenCode 2 is available. Upgrade with `opencode upgrade --major`")
     prompts.outro("Done")
   },
 }

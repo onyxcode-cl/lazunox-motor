@@ -11,6 +11,7 @@ import { ascending } from "../identifier"
 import { SessionID } from "../session-id"
 import { WorkspaceID } from "../workspace-id"
 import { PermissionV1 } from "./permission"
+import { SessionStatusEvent } from "../session-status-event"
 
 const Timestamp = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
 
@@ -47,6 +48,7 @@ export const StructuredOutputError = namedError("StructuredOutputError", {
 })
 export const APIError = namedError("APIError", {
   message: Schema.String,
+  action: optional(SessionStatusEvent.Action),
   statusCode: Schema.optional(NonNegativeInt),
   isRetryable: Schema.Boolean,
   responseHeaders: Schema.optional(Schema.Record(Schema.String, Schema.String)),

@@ -6,6 +6,16 @@ import { Event } from "./event"
 import { NonNegativeInt } from "./schema"
 import { SessionID } from "./session-id"
 
+export interface Action extends Schema.Schema.Type<typeof Action> {}
+export const Action = Schema.Struct({
+  reason: Schema.String,
+  provider: Schema.String,
+  title: Schema.String,
+  message: Schema.String,
+  label: Schema.String,
+  link: optional(Schema.String),
+}).annotate({ identifier: "SessionStatus.Action" })
+
 export const Info = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("idle"),
@@ -14,16 +24,7 @@ export const Info = Schema.Union([
     type: Schema.Literal("retry"),
     attempt: NonNegativeInt,
     message: Schema.String,
-    action: optional(
-      Schema.Struct({
-        reason: Schema.String,
-        provider: Schema.String,
-        title: Schema.String,
-        message: Schema.String,
-        label: Schema.String,
-        link: optional(Schema.String),
-      }),
-    ),
+    action: optional(Action),
     next: NonNegativeInt,
   }),
   Schema.Struct({

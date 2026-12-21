@@ -1,6 +1,7 @@
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
+import { ENGINE_NAME } from "@opencode-ai/core/installation/brand"
 import { onCleanup } from "solid-js"
 
 export function DialogThemeList() {
@@ -8,7 +9,7 @@ export function DialogThemeList() {
   const options = Object.keys(theme.all())
     .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }))
     .map((value) => ({
-      title: value,
+      title: value === "opencode" ? ENGINE_NAME : value,
       value: value,
     }))
   const dialog = useDialog()

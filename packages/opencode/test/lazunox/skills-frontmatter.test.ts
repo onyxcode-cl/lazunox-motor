@@ -339,7 +339,7 @@ const escribirSkill = (dir: string, name: string, frontmatter: string, cuerpo = 
     fs.writeFileSync(path.join(d, "SKILL.md"), `---\nname: ${name}\n${frontmatter}\n---\n\n${cuerpo}\n`)
   })
 
-const seed = Effect.fn("SkillsTest.seed")(function* (permission: Regla[] = []) {
+const seed = Effect.fn("SkillsTest.seed")(function* (permission: Regla[] = [], variant?: string) {
   const session = yield* Session.Service
   const chat = yield* session.create({ title: "Padre", permission })
   const user = yield* session.updateMessage({
@@ -347,7 +347,7 @@ const seed = Effect.fn("SkillsTest.seed")(function* (permission: Regla[] = []) {
     role: "user",
     sessionID: chat.id,
     agent: "build",
-    model: ref,
+    model: { ...ref, variant },
     time: { created: Date.now() },
   })
   const assistant: SessionV1.Assistant = {
@@ -362,6 +362,7 @@ const seed = Effect.fn("SkillsTest.seed")(function* (permission: Regla[] = []) {
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     modelID: ref.modelID,
     providerID: ref.providerID,
+    variant,
     time: { created: Date.now() },
   }
   yield* session.updateMessage(assistant)
@@ -610,4 +611,48 @@ describe("skills con el motor", () => {
       expect(r.output).toContain("no existe")
     }),
   )
+
+  for (const [padre, pedido, esperado] of [
+    ["gratis", "test/pago", "test-model"],
+    ["gratis", "con-cache", "test-model"],
+    ["gratis", "test/desconocido", "test-model"],
+    ["gratis", "test/gratis", "gratis"],
+    ["gratis", "small", "test-model"],
+    ["pago", "test/pago", "pago"],
+  ] as const) {
+    it.instance(
+      `fork con padre ${padre} y model ${pedido} usa ${esperado}`,
+      Effect.gen(function* () {
+        const dir = (yield* TestInstance).directory
+        yield* escribirSkill(dir, "fork-coste", `description: fork.\ncontext: fork\nmodel: ${pedido}`)
+        const def = yield* (yield* SkillTool).init()
+        const calls: SessionPrompt.PromptInput[] = []
+        const { chat, assistant } = yield* seed([], "alto")
+        const result = yield* def.execute({ name: "fork-coste" }, ctxDe(chat, assistant, "build", fakeOps(calls)))
+        expect(calls).toHaveLength(1)
+        expect(calls[0].model).toEqual({ ...ref, modelID: ModelV2.ID.make(esperado) })
+        const hereda = esperado === "test-model"
+        expect(calls[0].variant).toBe(hereda ? "alto" : undefined)
+        if (pedido !== "small") expect(result.output.includes("tarifa gratuita")).toBe(hereda)
+      }),
+      {
+        config: {
+          small_model: "test/pago",
+          provider: {
+            test: {
+              npm: "@ai-sdk/openai-compatible",
+              models: {
+                "test-model": { cost: { input: padre === "gratis" ? 0 : 1, output: 0 } },
+                pago: { cost: { input: 1, output: 2 } },
+                "con-cache": { cost: { input: 0, output: 0, cache_write: 1 } },
+                desconocido: {},
+                gratis: { cost: { input: 0, output: 0 } },
+              },
+              options: { apiKey: "test-key" },
+            },
+          },
+        },
+      },
+    )
+  }
 })

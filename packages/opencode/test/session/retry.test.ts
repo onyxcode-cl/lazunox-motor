@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { APIError } from "@opencode-ai/schema/session-v1"
 import type { NamedError } from "@opencode-ai/core/util/error"
 import { APICallError } from "ai"
-import { setTimeout as sleep } from "node:timers/promises"
+import { createServer } from "node:net"
+import { once } from "node:events"
 import { Effect, Schedule, Schema } from "effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { SessionRetry } from "../../src/session/retry"
@@ -75,13 +77,22 @@ describe("session.retry.delay", () => {
     expect(SessionRetry.delay(1, error, 0)).toBe(2000)
   })
 
+  test("accepts mixed-case headers and ignores partial numbers", () => {
+    expect(SessionRetry.delay(1, apiError({ "Retry-After": "4.25" }), 0)).toBe(4250)
+    expect(SessionRetry.delay(1, apiError({ "Retry-After-Ms": "1h", "retry-after": "61" }), 0)).toBe(61_000)
+    expect(SessionRetry.delay(1, apiError({ "retry-after": "0oops" }), 0)).toBe(2000)
+    expect(SessionRetry.delay(1, apiError({ "retry-after": "Wed, 21 Oct 2015 07:28:00 GMT" }), 0, 1445412479000)).toBe(
+      1000,
+    )
+  })
+
   test("ignores past date retry hints", () => {
     const pastDate = new Date(Date.now() - 5000).toUTCString()
     const error = apiError({ "retry-after": pastDate })
     expect(SessionRetry.delay(1, error, 0)).toBe(2000)
   })
 
-  test("uses retry-after values even when exceeding 10 minutes with headers", () => {
+  test("calculates long retry-after hints so policy can reject them", () => {
     const error = apiError({ "retry-after": "50" })
     expect(SessionRetry.delay(1, error)).toBe(50000)
 
@@ -89,13 +100,13 @@ describe("session.retry.delay", () => {
     expect(SessionRetry.delay(1, longError)).toBe(700000)
   })
 
-  test("caps oversized header delays to 15 minutes (7.2)", () => {
+  test("bounds oversized calculations to the timer limit; policy rejects long waits", () => {
     const error = apiError({ "retry-after-ms": "999999999999" })
-    expect(SessionRetry.delay(1, error)).toBe(SessionRetry.RETRY_AFTER_TOPE)
-    expect(SessionRetry.RETRY_AFTER_TOPE).toBe(900_000)
+    expect(SessionRetry.delay(1, error)).toBe(SessionRetry.RETRY_MAX_DELAY)
+    expect(SessionRetry.RETRY_MAX_WAIT).toBe(60_000)
   })
 
-  test("LAZUNOX_RETRY_TOPE=0 vuelve al tope del temporizador", () => {
+  test("the old LAZUNOX_RETRY_TOPE override cannot enable long waits", () => {
     process.env.LAZUNOX_RETRY_TOPE = "0"
     try {
       expect(SessionRetry.delay(1, apiError({ "retry-after-ms": "999999999999" }))).toBe(SessionRetry.RETRY_MAX_DELAY)
@@ -103,6 +114,184 @@ describe("session.retry.delay", () => {
       delete process.env.LAZUNOX_RETRY_TOPE
     }
   })
+
+  it.instance("policy terminates quota errors and preserves message, action and wire fields", () =>
+    Effect.gen(function* () {
+      const error = new SessionV1.APIError({
+        message: "Free usage exceeded",
+        isRetryable: true,
+        statusCode: 429,
+        responseHeaders: { "retry-after": "3600" },
+        responseBody: JSON.stringify({ error: { type: "FreeUsageLimitError" } }),
+      }).toObject()
+      const result = yield* Effect.fail(error).pipe(
+        Effect.retry(
+          SessionRetry.policy({
+            provider: "opencode",
+            parse: Schema.decodeUnknownSync(SessionV1.APIError.Schema),
+            set: () => Effect.die("quota must never enter retry"),
+          }),
+        ),
+        Effect.flip,
+      )
+      expect(result.data).toMatchObject({
+        ...error.data,
+        ...SessionRetry.retryable(error, "opencode"),
+        isRetryable: false,
+      })
+      expect(Schema.decodeUnknownSync(SessionV1.APIError.Schema)(result).data.action?.reason).toBe("free_tier_limit")
+      expect(Schema.decodeUnknownSync(APIError.Schema)(result).data.action?.reason).toBe("free_tier_limit")
+    }),
+  )
+
+  it.instance("policy rejects long headers and computed waits without setting retry status", () =>
+    Effect.gen(function* () {
+      const cases = [
+        apiError({ "retry-after": "3600" }),
+        apiError({ "retry-after-ms": "60001" }),
+        apiError({ "retry-after": new Date(Date.now() + 3_600_000).toUTCString() }),
+        new SessionV1.APIError({
+          message: "boom",
+          statusCode: 429,
+          isRetryable: false,
+          responseHeaders: { "retry-after": "3600" },
+        }).toObject(),
+      ]
+      yield* Effect.forEach(cases, (error) =>
+        Effect.gen(function* () {
+          const result = yield* Effect.fail(error).pipe(
+            Effect.retry(
+              SessionRetry.policy({
+                provider: "test",
+                parse: Schema.decodeUnknownSync(SessionV1.APIError.Schema),
+                set: () => Effect.die("long wait must never enter retry"),
+              }),
+            ),
+            Effect.flip,
+          )
+          expect(result.data.message).toContain("boom")
+          expect(result.data.message).toContain("exceeds 60 seconds")
+          expect(result.data.message).toContain("Retry after")
+          expect(result.data.isRetryable).toBe(false)
+        }),
+      )
+      const step = yield* Schedule.toStep(
+        SessionRetry.policy({
+          provider: "test",
+          parse: Schema.decodeUnknownSync(SessionV1.APIError.Schema),
+          set: () => Effect.void,
+        }),
+      )
+      // The shortest first five backoffs already add up to 62 s. The fifth must not be scheduled.
+      yield* Effect.forEach(Array.from({ length: 4 }), () => step(Date.now(), apiError({})))
+      const result = yield* step(Date.now(), apiError({})).pipe(Effect.flip)
+      expect(SessionV1.APIError.isInstance(result)).toBe(true)
+      if (SessionV1.APIError.isInstance(result)) {
+        expect(result.data.message).toContain("exceeds 60 seconds")
+        expect(result.data.message).not.toContain("Retry after")
+      }
+    }),
+  )
+
+  it.instance("policy still admits an exact 60 second wait", () =>
+    Effect.gen(function* () {
+      const waits: number[] = []
+      const step = yield* Schedule.toStep(
+        SessionRetry.policy({
+          provider: "test",
+          parse: Schema.decodeUnknownSync(SessionV1.APIError.Schema),
+          set: (info) =>
+            Effect.sync(() => {
+              waits.push(info.attempt)
+            }),
+        }),
+      )
+      yield* step(Date.now(), apiError({ "retry-after": "60" }))
+      expect(waits).toEqual([1])
+    }),
+  )
+
+  it.instance("fallback shares the 60 second budget, without shortening a provider's delay", () =>
+    Effect.gen(function* () {
+      const budget = SessionRetry.budget()
+      const attempts: number[] = []
+      const schedule = (provider: string) =>
+        Schedule.toStep(
+          SessionRetry.policy({
+            provider,
+            budget,
+            parse: Schema.decodeUnknownSync(SessionV1.APIError.Schema),
+            set: (info) =>
+              Effect.sync(() => {
+                attempts.push(info.attempt)
+              }),
+          }),
+        )
+      const main = yield* schedule("main")
+      const fallback = yield* schedule("fallback")
+      yield* main(Date.now(), apiError({ "retry-after": "35" }))
+      yield* fallback(Date.now(), apiError({ "retry-after": "25" }))
+      const failure = yield* fallback(Date.now(), apiError({ "retry-after-ms": "1" })).pipe(Effect.flip)
+      expect(failure).toMatchObject({ data: { isRetryable: false } })
+      expect(attempts).toEqual([1, 2])
+      expect(budget.wait).toBe(60_000)
+    }),
+  )
+
+  it.instance("policy stop gives configured fallback the original quota failure first", () =>
+    Effect.gen(function* () {
+      const error = new SessionV1.APIError({
+        message: "insufficient_quota",
+        isRetryable: true,
+        statusCode: 429,
+      }).toObject()
+      const result = yield* Effect.fail(error).pipe(
+        Effect.retry(
+          SessionRetry.policy({
+            provider: "test",
+            parse: Schema.decodeUnknownSync(SessionV1.APIError.Schema),
+            stop: SessionRetry.isQuota,
+            set: () => Effect.die("fallback must precede retry"),
+          }),
+        ),
+        Effect.flip,
+      )
+      expect(result).toBe(error)
+    }),
+  )
+
+  it.instance("policy retries a transient 429 after the provider's 2 second delay", () =>
+    Effect.gen(function* () {
+      const attempts: number[] = []
+      const error = new SessionV1.APIError({
+        message: "Request rejected",
+        statusCode: 429,
+        isRetryable: false,
+        responseHeaders: { "retry-after": "2" },
+      }).toObject()
+      const started = Date.now()
+      const result = yield* Effect.suspend(() => {
+        attempts.push(Date.now())
+        return attempts.length === 1 ? Effect.fail(error) : Effect.succeed("recovered")
+      }).pipe(
+        Effect.retry(
+          SessionRetry.policy({
+            provider: "test",
+            parse: Schema.decodeUnknownSync(SessionV1.APIError.Schema),
+            set: (info) =>
+              Effect.sync(() => {
+                expect(info.attempt).toBe(1)
+                expect(info.message).toBe("Request rejected")
+                expect(info.next - started).toBeGreaterThanOrEqual(2000)
+              }),
+          }),
+        ),
+      )
+      expect(result).toBe("recovered")
+      expect(attempts).toHaveLength(2)
+      expect(attempts[1] - attempts[0]).toBeGreaterThanOrEqual(1900)
+    }),
+  )
 
   it.instance("policy updates retry status and increments attempts", () =>
     Effect.gen(function* () {
@@ -158,7 +347,60 @@ describe("session.retry.delay", () => {
   )
 })
 
+describe("session.retry.isQuota", () => {
+  test.each([
+    "insufficient_quota",
+    "You exceeded your current quota",
+    "Check billing details",
+    "credit balance is too low",
+    "Out of credits",
+    "Insufficient credits",
+    "GoUsageLimitError",
+    "FreeUsageLimitError",
+    "Free usage exceeded",
+    "Subscription quota exceeded",
+    "RESOURCE_EXHAUSTED: daily quota",
+    "RESOURCE_EXHAUSTED: monthly quota",
+    "RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+    "RESOURCE_EXHAUSTED: tokens per month",
+  ])("recognizes exhausted quota: %s", (message) => {
+    expect(SessionRetry.isQuota(wrap(message))).toBe(true)
+    expect(
+      SessionRetry.isQuota(
+        new SessionV1.APIError({
+          message: "Request failed",
+          isRetryable: true,
+          statusCode: 429,
+          responseBody: JSON.stringify({ error: { message } }),
+        }).toObject(),
+      ),
+    ).toBe(true)
+  })
+
+  test.each([
+    "Too many requests",
+    "RESOURCE_EXHAUSTED: per minute rate limit",
+    "RESOURCE_EXHAUSTED",
+    "Service unavailable",
+  ])("keeps transient limits retryable: %s", (message) => {
+    expect(SessionRetry.isQuota(wrap(message))).toBe(false)
+    expect(SessionRetry.retryable(wrap(message), retryProvider)).toBeDefined()
+  })
+})
+
 describe("session.retry.retryable", () => {
+  test("ignores misleading transient text and SDK flags on authentication failures and explicit vetoes", () => {
+    for (const statusCode of [401, 403, 503]) {
+      const error = new SessionV1.APIError({
+        statusCode,
+        message: "Unauthorized, try again later",
+        responseHeaders: statusCode === 503 ? { "X-Should-Retry": "false" } : undefined,
+        isRetryable: true,
+      }).toObject()
+      expect(SessionRetry.retryable(error, retryProvider)).toBeUndefined()
+    }
+    expect(SessionRetry.retryable(wrap("request 15000 rejected"), retryProvider)).toBeUndefined()
+  })
   test("retries serialized too_many_requests messages", () => {
     const error = wrap(JSON.stringify({ type: "error", error: { type: "too_many_requests" } }))
     expect(SessionRetry.retryable(error, retryProvider)).toEqual({ message: "Too Many Requests" })
@@ -441,25 +683,15 @@ describe("session.message-v2.fromError", () => {
   test.concurrent(
     "converts ECONNRESET socket errors to retryable APIError",
     async () => {
-      using server = Bun.serve({
-        port: 0,
-        idleTimeout: 8,
-        async fetch(_req) {
-          return new Response(
-            new ReadableStream({
-              async pull(controller) {
-                controller.enqueue("Hello,")
-                await sleep(10000)
-                controller.enqueue(" World!")
-                controller.close()
-              },
-            }),
-            { headers: { "Content-Type": "text/plain" } },
-          )
-        },
+      // Truncate a real HTTP response instead of racing the runtime's idle timer.
+      await using server = createServer((socket) => {
+        socket.once("data", () => socket.end("HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nHello,"))
       })
-
-      const error = await fetch(new URL("/", server.url.origin))
+      server.listen(0, "127.0.0.1")
+      await once(server, "listening")
+      const address = server.address()
+      if (!address || typeof address === "string") throw new Error("expected a local TCP port")
+      const error = await fetch(`http://127.0.0.1:${address.port}/`, { signal: AbortSignal.timeout(5000) })
         .then((res) => res.text())
         .catch((e) => e)
 

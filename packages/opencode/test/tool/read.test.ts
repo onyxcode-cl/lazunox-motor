@@ -479,6 +479,37 @@ describe("tool.read truncation", () => {
       const result = yield* exec(dir, { filePath: path.join(dir, "long-line.txt") })
       expect(result.output).toContain("(line truncated to 2000 chars)")
       expect(result.output.length).toBeLessThan(3000)
+      expect(result.metadata.truncated).toBe(true)
+      expect(result.metadata.display).toMatchObject({ truncated: true })
+      expect(result.output).not.toContain("End of file")
+      expect(result.output).toContain("Use the shell to extract the required character range or parse the file")
+      expect(result.output).toContain("read offset/limit selects lines, not characters")
+    }),
+  )
+
+  it.live("reports line truncation alongside pagination and byte caps", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* put(path.join(dir, "long-lines.txt"), Array.from({ length: 40 }, () => "x".repeat(3000)).join("\n"))
+      const page = yield* exec(dir, { filePath: path.join(dir, "long-lines.txt"), limit: 1 })
+      expect(page.metadata.truncated).toBe(true)
+      expect(page.output).toContain("Use offset=2 to continue")
+      expect(page.output).toContain("read offset/limit selects lines, not characters")
+      const capped = yield* exec(dir, { filePath: path.join(dir, "long-lines.txt") })
+      expect(capped.output).toContain("Output capped at 50 KB")
+      expect(capped.output).toContain("read offset/limit selects lines, not characters")
+      expect(capped.metadata.truncated).toBe(true)
+    }),
+  )
+
+  it.live("does not mark a complete 2000-character line as truncated", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* put(path.join(dir, "boundary.txt"), "x".repeat(2000))
+      const result = yield* exec(dir, { filePath: path.join(dir, "boundary.txt") })
+      expect(result.metadata.truncated).toBe(false)
+      expect(result.output).toContain("End of file - total 1 lines")
+      expect(result.output).not.toContain("line truncated")
     }),
   )
 
@@ -596,13 +627,72 @@ describe("tool.read binary detection", () => {
     }),
   )
 
-  it.live("rejects known binary extensions", () =>
+  it.live("reads text and empty files regardless of binary-looking extensions", () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped()
-      yield* put(path.join(dir, "module.wasm"), "not really wasm")
+      yield* Effect.forEach(
+        ["~$x.docx", "report.doc", "data.xlsx", "slides.pptx", "module.wasm", "file.zip", "empty.bin"],
+        (name) =>
+          Effect.gen(function* () {
+            const text = name === "empty.bin" ? "" : "temporal"
+            yield* put(path.join(dir, name), text)
+            const result = yield* exec(dir, { filePath: path.join(dir, name) })
+            expect(result.metadata.truncated).toBe(false)
+            expect(result.attachments).toBeUndefined()
+            expect(result.output).toContain(text || "End of file - total 0 lines")
+          }),
+      )
+    }),
+  )
 
-      const err = yield* fail(dir, { filePath: path.join(dir, "module.wasm") })
-      expect(err.message).toContain("Cannot read binary file")
+  it.live("rejects ZIP and OLE signatures even without null bytes or with misleading extensions", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      yield* Effect.forEach(
+        [
+          [0x50, 0x4b, 0x03, 0x04],
+          [0x50, 0x4b, 0x05, 0x06],
+          [0x50, 0x4b, 0x07, 0x08],
+          [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1],
+        ],
+        (signature) =>
+          Effect.forEach(["archive.txt", "archive.png", "archive.pdf"], (name) =>
+            Effect.gen(function* () {
+              yield* put(path.join(dir, name), Buffer.concat([Buffer.from(signature), Buffer.from("x".repeat(4096))]))
+              const err = yield* fail(dir, { filePath: path.join(dir, name) })
+              expect(err.message).toBe(`Cannot read binary file: ${path.join(dir, name)}`)
+            }),
+          ),
+      )
+    }),
+  )
+
+  it.live("guides binary Office reads to a format skill or program", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const bytes = yield* Effect.promise(async () => {
+        const { ZipWriter, Uint8ArrayWriter, TextReader } = await import("@zip.js/zip.js")
+        const zip = new ZipWriter(new Uint8ArrayWriter())
+        await zip.add(
+          "[Content_Types].xml",
+          new TextReader('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'),
+        )
+        return zip.close()
+      })
+      yield* Effect.forEach(
+        ["report.docx", "data.xlsx", "slides.pptx", "REPORT.DOCX", "legacy.doc", "legacy.xls", "legacy.ppt"],
+        (name) =>
+          Effect.gen(function* () {
+            yield* put(
+              path.join(dir, name),
+              /\.(doc|xls|ppt)$/.test(name) ? Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) : bytes,
+            )
+            const err = yield* fail(dir, { filePath: path.join(dir, name) })
+            expect(err.message).toBe(
+              `Cannot read binary file: ${path.join(dir, name)}. For Office documents, use the matching format skill if available, or extract the text with a program via the shell.`,
+            )
+          }),
+      )
     }),
   )
 })

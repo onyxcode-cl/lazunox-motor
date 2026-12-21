@@ -83,7 +83,7 @@ export interface Interface {
 // OpenCode 2 ships under different package names but the same `opencode` binary, so package
 // manager installs remove V1 first and restore it if the V2 install fails.
 export const MAJOR_INSTRUCTIONS = "https://github.com/onyxcode-cl/lazunox-motor"
-export const LAZUNOX_NO_UPGRADE = "El motor de Lazunox se actualiza junto con la aplicación; no se actualiza por su cuenta."
+export const LAZUNOX_NO_UPGRADE = "Lazunox Motor se actualiza junto con la aplicación Lazunox."
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Installation") {}
 

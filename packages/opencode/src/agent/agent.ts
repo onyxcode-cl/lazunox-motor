@@ -59,7 +59,7 @@ export const Info = Schema.Struct({
   prompt: Schema.optional(Schema.String),
   options: Schema.Record(Schema.String, Schema.Unknown),
   steps: Schema.optional(Schema.Finite),
-  // Lazunox (2A, P06): agente definido por el usuario en una carpeta (no nativo). Sus permisos NUNCA superan los del padre
+  // Lazunox (2A, P06): aplica el tope del padre a agentes de carpeta y nativos restringidos. Sus permisos NUNCA superan los del padre
   // (ver `restringir-permisos.ts`); `estricto` son sus negaciones propias, que se vuelven a imponer al final.
   usuario: Schema.optional(Schema.Boolean),
   estricto: Schema.optional(PermissionV1.Ruleset),
@@ -90,7 +90,7 @@ export interface Interface {
       whenToUse: string
       systemPrompt: string
     },
-    Provider.DefaultModelError
+    Provider.DefaultModelError | Provider.CostNotFreeError
   >
 }
 
@@ -160,10 +160,27 @@ const layer = Layer.effect(
         // (`GET /agent`) lo compara el guardián de subagentes de la app con el padre, y un `allow` supera a un padre que pregunta
         // (bug «el revisor no puede ejecutar git diff»). Con `bash * : deny` ANTES, lo que no está en la lista sigue denegado.
         const parDeOrden = (...ordenes: string[]) =>
-          Object.fromEntries(ordenes.flatMap((o) => [[o, "ask"], [`${o} *`, "ask"], [`${o}:*`, "ask"]] as const)) as Record<string, "ask">
+          Object.fromEntries(
+            ordenes.flatMap(
+              (o) =>
+                [
+                  [o, "ask"],
+                  [`${o} *`, "ask"],
+                  [`${o}:*`, "ask"],
+                ] as const,
+            ),
+          ) as Record<string, "ask">
         // `read mcp:*` (recursos de un conector MCP) pregunta en las sesiones de la app; si el agente lo declarara en allow (por el
         // `read: allow`) el guardián lo vería como más libertad que el padre.
-        const soloLectura = { "*": "deny", read: { "*": "allow", "mcp:*": "ask" }, grep: "allow", glob: "allow", list: "allow", task: "deny", todowrite: "deny" } as const
+        const soloLectura = {
+          "*": "deny",
+          read: { "*": "allow", "mcp:*": "ask" },
+          grep: "allow",
+          glob: "allow",
+          list: "allow",
+          task: "deny",
+          todowrite: "deny",
+        } as const
         const baseNativa = Permission.merge(defaults, user)
         const nativoRestringido = (declarado: ReturnType<typeof Permission.fromConfig>) => {
           const r = restringir(baseNativa, declarado)
@@ -231,20 +248,20 @@ const layer = Layer.effect(
           },
           explore: {
             name: "explore",
-            permission: Permission.merge(
-              defaults,
+            // El guardián compara lo declarado antes de crear la hija: ask evita superar al padre en los modos de Code.
+            // La sesión hija impone además el tope efectivo del padre, como en revisor y verificador.
+            ...nativoRestringido(
               Permission.fromConfig({
                 "*": "deny",
                 grep: "allow",
                 glob: "allow",
                 list: "allow",
-                bash: "allow",
-                webfetch: "allow",
-                websearch: "allow",
-                read: "allow",
+                bash: "ask",
+                webfetch: "ask",
+                websearch: "ask",
+                read: { "*": "allow", "mcp:*": "ask" },
                 external_directory: readonlyExternalDirectory,
               }),
-              user,
             ),
             description: `Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. "src/components/**/*.tsx"), search code for keywords (eg. "API endpoints"), or answer questions about the codebase (eg. "how do API endpoints work?"). When calling this agent, specify the desired thoroughness level: "quick" for basic searches, "medium" for moderate exploration, or "very thorough" for comprehensive analysis across multiple locations and naming conventions.`,
             prompt: PROMPT_EXPLORE,
@@ -265,15 +282,49 @@ const layer = Layer.effect(
                 bash: {
                   "*": "deny",
                   ...parDeOrden(
-                    "git status", "git diff", "git log", "git show",
-                    "bun test", "bun run test", "bun run typecheck", "bun run lint", "bun run check",
-                    "npm test", "npm run test", "npm run typecheck", "npm run lint", "npm run check",
-                    "pnpm test", "pnpm run test", "pnpm run typecheck", "pnpm run lint", "pnpm run check",
-                    "yarn test", "yarn run test", "yarn typecheck", "yarn lint",
-                    "npx vitest", "npx jest", "npx tsc", "vitest", "jest", "tsc",
-                    "pytest", "python -m pytest", "python3 -m pytest",
-                    "go test", "go vet", "cargo test", "cargo check", "cargo clippy",
-                    "make test", "make check", "dotnet test", "mvn test", "gradle test", "./gradlew test",
+                    "git status",
+                    "git diff",
+                    "git log",
+                    "git show",
+                    "bun test",
+                    "bun run test",
+                    "bun run typecheck",
+                    "bun run lint",
+                    "bun run check",
+                    "npm test",
+                    "npm run test",
+                    "npm run typecheck",
+                    "npm run lint",
+                    "npm run check",
+                    "pnpm test",
+                    "pnpm run test",
+                    "pnpm run typecheck",
+                    "pnpm run lint",
+                    "pnpm run check",
+                    "yarn test",
+                    "yarn run test",
+                    "yarn typecheck",
+                    "yarn lint",
+                    "npx vitest",
+                    "npx jest",
+                    "npx tsc",
+                    "vitest",
+                    "jest",
+                    "tsc",
+                    "pytest",
+                    "python -m pytest",
+                    "python3 -m pytest",
+                    "go test",
+                    "go vet",
+                    "cargo test",
+                    "cargo check",
+                    "cargo clippy",
+                    "make test",
+                    "make check",
+                    "dotnet test",
+                    "mvn test",
+                    "gradle test",
+                    "./gradlew test",
                   ),
                 },
                 external_directory: readonlyExternalDirectory,
@@ -295,7 +346,17 @@ const layer = Layer.effect(
                 ...soloLectura,
                 bash: {
                   "*": "deny",
-                  ...parDeOrden("git status", "git diff", "git log", "git show", "git rev-parse", "git merge-base", "git rev-list", "git ls-files", "git blame"),
+                  ...parDeOrden(
+                    "git status",
+                    "git diff",
+                    "git log",
+                    "git show",
+                    "git rev-parse",
+                    "git merge-base",
+                    "git rev-list",
+                    "git ls-files",
+                    "git blame",
+                  ),
                 },
                 external_directory: readonlyExternalDirectory,
               }),
@@ -451,7 +512,9 @@ const layer = Layer.effect(
             if (agent.hidden === true) throw new Error(`default agent "${c.default_agent}" is hidden`)
             return agent
           }
-          const visible = Object.values(agents).find((a) => a.mode !== "subagent" && a.hidden !== true && !Politica.agenteDenegado(a.name))
+          const visible = Object.values(agents).find(
+            (a) => a.mode !== "subagent" && a.hidden !== true && !Politica.agenteDenegado(a.name),
+          )
           if (!visible) throw new Error("no primary visible agent found")
           return visible
         })

@@ -81,7 +81,9 @@ export const WriteTool = Tool.define(
             event: exists ? "change" : "add",
           })
 
-          let output = "Wrote file successfully."
+          let output = exists
+            ? "Wrote file successfully. Updated an existing file."
+            : "Wrote file successfully. Created a new file; no existing file was overwritten."
           yield* lsp.touchFile(filepath, "document")
           const diagnostics = yield* lsp.diagnostics(filepath) // Lazunox (4B): con LAZUNOX_LSP=1 solo este archivo
           const normalizedFilepath = FSUtil.normalizePath(filepath)

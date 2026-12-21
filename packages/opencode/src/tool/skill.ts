@@ -11,6 +11,7 @@ import { Config } from "@/config/config"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Permission } from "@/permission"
+import { admiteAuxiliar } from "@/provider/free"
 import { Provider } from "@/provider/provider"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
@@ -129,26 +130,24 @@ export const SkillTool = Tool.define(
       if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       const sesion = { providerID: msg.info.providerID as string, modelID: msg.info.modelID as string }
 
-      // Modelo: solo del mismo proveedor que la sesión; otro se ignora y se registra.
+      // El modelo del frontmatter es una elección automática. Conserva el proveedor y la gratuidad del padre.
       const notas: string[] = []
       let modelo = { providerID: sesion.providerID, modelID: sesion.modelID }
       let cambiado = false
       if (meta.model) {
-        const v = meta.model.trim()
-        const cand = v.includes("/") ? { p: v.slice(0, v.indexOf("/")), m: v.slice(v.indexOf("/") + 1) } : { p: sesion.providerID, m: v }
-        const existe =
-          cand.p === sesion.providerID && cand.m
-            ? yield* providers
-                .getModel(ProviderV2.ID.make(cand.p), ModelV2.ID.make(cand.m))
-                .pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
-            : false
-        const res = modeloDeSkill(meta.model, { providerID: sesion.providerID }, () => existe)
+        const modelos = (yield* providers.getProvider(msg.info.providerID))?.models ?? {}
+        const res = modeloDeSkill(meta.model, sesion, (_, id) => Object.hasOwn(modelos, id))
         if (res.tipo === "modelo") {
-          modelo = { providerID: res.providerID, modelID: res.modelID }
-          cambiado = true
+          const principal = modelos[sesion.modelID]
+          if (principal && admiteAuxiliar(principal, modelos[res.modelID])) {
+            modelo = { providerID: res.providerID, modelID: res.modelID }
+            cambiado = true
+          } else {
+            notas.push("Se mantuvo el modelo de la conversación porque no se pudo verificar una tarifa gratuita para el cambio.")
+          }
         } else if (res.tipo === "pequeno") {
           const pequeno = yield* providers
-            .getSmallModel(ProviderV2.ID.make(sesion.providerID))
+            .getSmallModel(msg.info.providerID, msg.info.modelID)
             .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           if (pequeno && pequeno.providerID === sesion.providerID) {
             modelo = { providerID: pequeno.providerID, modelID: pequeno.id }

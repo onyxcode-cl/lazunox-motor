@@ -27,14 +27,17 @@ import { eq } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
 import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
+import { sql } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProviderError } from "@/provider/error"
+import { generaCuadros, REVISION_SIN_VISION } from "@/mcp/video"
 import { iife } from "@/util/iife"
 import { errorMessage } from "@/util/error"
 import { isMedia } from "@/util/media"
 import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
+import { imagenesOmitidas, limiteImagenes, type ImagenesOmitidas } from "./presupuesto-imagenes"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
 interface FetchDecompressionError extends Error {
@@ -50,6 +53,12 @@ function truncateToolOutput(text: string, maxChars?: number) {
   if (!maxChars || text.length <= maxChars) return text
   const omitted = text.length - maxChars
   return `${text.slice(0, maxChars)}\n[Tool output truncated for compaction: omitted ${omitted} chars]`
+}
+
+function tieneCuadros(part: Part) {
+  if (part.type !== "tool" || part.state.status !== "completed" || part.state.time.compacted) return false
+  const tool = part.tool === "mcp_call" ? part.state.input.tool : part.tool
+  return generaCuadros(tool) && part.state.attachments?.some((file) => file.mime.startsWith("image/"))
 }
 
 export const Event = {
@@ -95,15 +104,17 @@ const part = (row: typeof PartTable.$inferSelect) =>
 const older = (row: Cursor) =>
   or(lt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), lt(MessageTable.id, row.id)))
 
-function hydrate(db: Database.Interface["db"], rows: (typeof MessageTable.$inferSelect)[]) {
+function hydrate(db: Database.Interface["db"], rows: (typeof MessageTable.$inferSelect)[], partType?: Part["type"]) {
   const ids = rows.map((row) => row.id)
   const partByMessage = new Map<string, Part[]>()
   return Effect.gen(function* () {
     if (ids.length > 0) {
+      // La página y su cursor dependen de los mensajes. Solo se filtran las partes que SQLite devuelve a JS.
+      const messages = inArray(PartTable.message_id, ids)
       const partRows = yield* db
         .select()
         .from(PartTable)
-        .where(inArray(PartTable.message_id, ids))
+        .where(partType ? and(messages, sql`json_extract(${PartTable.data}, '$.type') = ${partType}`) : messages)
         .orderBy(PartTable.message_id, PartTable.id)
         .all()
         .pipe(Effect.orDie)
@@ -141,46 +152,58 @@ export function soloMetadataDeProveedor(metadata: Record<string, any> | undefine
   return Object.keys(limpio).length > 0 ? limpio : undefined
 }
 
+// OpenAI-compatible APIs need media in a separate user message. Some SDKs accept only certain types in tool results.
+function supportsMediaInToolResult(model: Provider.Model, attachment: { mime: string }) {
+  if (model.api.npm === "@ai-sdk/anthropic") return true
+  if (model.api.npm === "@ai-sdk/openai") return true
+  if (model.api.npm === "@ai-sdk/amazon-bedrock/mantle") return true
+  if (model.api.npm === "@ai-sdk/amazon-bedrock") {
+    if (!attachment.mime.startsWith("image/")) return false
+    const id = model.api.id.toLowerCase()
+    return id.includes("anthropic.") || id.includes("nova") || id.includes("llama4") || id.includes("llama-4")
+  }
+  if (model.api.npm === "@ai-sdk/xai") return attachment.mime.startsWith("image/")
+  if (model.api.npm === "@ai-sdk/google-vertex/anthropic") return true
+  if (model.api.npm === "@ai-sdk/google") {
+    const id = model.api.id.toLowerCase()
+    return id.includes("gemini-3") && !id.includes("gemini-2")
+  }
+  return false
+}
+
+// xAI rejects any other image format (e.g. GIF) with invalid_image, failing the whole request.
+const rejectedByProvider = (model: Provider.Model, attachment: { mime: string }) =>
+  model.api.npm === "@ai-sdk/xai" &&
+  attachment.mime.startsWith("image/") &&
+  !["image/png", "image/jpeg", "image/webp"].includes(attachment.mime)
+
+const assistantVisible = (msg: WithParts) =>
+  msg.info.role === "assistant" &&
+  (!msg.info.error ||
+    (AbortedError.isInstance(msg.info.error) && msg.parts.some((p) => p.type !== "step-start" && p.type !== "reasoning")))
+
+const tieneDatosInline = (attachment: { url: string }) =>
+  attachment.url.startsWith("data:") && attachment.url.includes(",")
+
+function planImagenes(input: WithParts[], model: Provider.Model, limite = limiteImagenes(model)) {
+  return imagenesOmitidas(
+    input,
+    limite,
+    assistantVisible,
+    (file) => !rejectedByProvider(model, file) && (!supportsMediaInToolResult(model, file) || tieneDatosInline(file)),
+  )
+}
+
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
   input: WithParts[],
   model: Provider.Model,
-  options?: { stripMedia?: boolean; toolOutputMaxChars?: number },
+  options?: { stripMedia?: boolean; toolOutputMaxChars?: number; omitirImagenes?: ImagenesOmitidas },
 ) {
   const result: UIMessage[] = []
   const toolNames = new Set<string>()
-  // Track media from tool results that need to be injected as user messages
-  // for providers that don't support that media type in tool results.
-  //
-  // OpenAI-compatible APIs only support string content in tool results, so we need
-  // to extract media and inject as user messages. Some SDKs only support a subset
-  // of media in tool results; e.g. Bedrock supports images but not PDFs there.
-  //
-  // Only apply this workaround if the model actually supports that media input -
-  // otherwise unsupportedParts() will turn it into a user-visible error.
-  const supportsMediaInToolResult = (attachment: { mime: string }) => {
-    if (model.api.npm === "@ai-sdk/anthropic") return true
-    if (model.api.npm === "@ai-sdk/openai") return true
-    if (model.api.npm === "@ai-sdk/amazon-bedrock/mantle") return true
-    if (model.api.npm === "@ai-sdk/amazon-bedrock") {
-      if (!attachment.mime.startsWith("image/")) return false
-      const id = model.api.id.toLowerCase()
-      return id.includes("anthropic.") || id.includes("nova") || id.includes("llama4") || id.includes("llama-4")
-    }
-    if (model.api.npm === "@ai-sdk/xai") return attachment.mime.startsWith("image/")
-    if (model.api.npm === "@ai-sdk/google-vertex/anthropic") return true
-    if (model.api.npm === "@ai-sdk/google") {
-      const id = model.api.id.toLowerCase()
-      return id.includes("gemini-3") && !id.includes("gemini-2")
-    }
-    return false
-  }
-
-  // xAI rejects any other image format (e.g. GIF) with invalid_image, failing the whole request.
-  const rejectedByProvider = (attachment: { mime: string }) =>
-    model.api.npm === "@ai-sdk/xai" &&
-    attachment.mime.startsWith("image/") &&
-    !["image/png", "image/jpeg", "image/webp"].includes(attachment.mime)
-
+  const omitidas =
+    options?.omitirImagenes ??
+    (!options?.stripMedia && model.capabilities?.input?.image !== false ? planImagenes(input, model) : undefined)
   const toModelOutput = (options: { toolCallId: string; input: unknown; output: unknown }) => {
     const output = options.output
     if (typeof output === "string") {
@@ -192,9 +215,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         text: string
         attachments?: Array<{ mime: string; url: string }>
       }
-      const attachments = (outputObject.attachments ?? []).filter((attachment) => {
-        return attachment.url.startsWith("data:") && attachment.url.includes(",")
-      })
+      const attachments = (outputObject.attachments ?? []).filter(tieneDatosInline)
 
       return {
         type: "content",
@@ -268,15 +289,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
-      if (
-        msg.info.error &&
-        !(
-          AbortedError.isInstance(msg.info.error) &&
-          msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
-        )
-      ) {
-        continue
-      }
+      if (!assistantVisible(msg)) continue
       const assistantMessage: UIMessage = {
         id: msg.info.id,
         role: "assistant",
@@ -313,22 +326,32 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         if (part.type === "tool") {
           toolNames.add(part.tool)
           if (part.state.status === "completed") {
-            const outputText = part.state.time.compacted
+            // Un turno anterior pudo usar un modelo visual. Filtra antes de convertir los cuadros en
+            // adjuntos sintéticos del usuario, cuando aún conocemos la herramienta que los generó.
+            const sinCuadros = !options?.stripMedia && model.capabilities?.input?.image === false && tieneCuadros(part)
+            const text = part.state.time.compacted
               ? "[Old tool result content cleared]"
               : truncateToolOutput(part.state.output, options?.toolOutputMaxChars)
+            const recorte = omitidas?.get(part)
+            const outputText =
+              text +
+              (sinCuadros ? "\n\n" + REVISION_SIN_VISION : "") +
+              (recorte?.size ? `\n\n[El límite de imágenes de esta petición dejó fuera ${recorte.size} del resultado.]` : "")
             const attachments =
               part.state.time.compacted || options?.stripMedia
                 ? []
-                : (part.state.attachments ?? []).filter((a) => !rejectedByProvider(a))
+                : (part.state.attachments ?? []).filter(
+                    (a, i) => !recorte?.has(i) && !(sinCuadros && a.mime.startsWith("image/")) && !rejectedByProvider(model, a),
+                  )
 
             // For providers that don't support media in tool results, extract media files
             // (images, PDFs) to be sent as a separate user message
             const mediaAttachments = attachments.filter((a) => isMedia(a.mime))
-            const extractedMedia = mediaAttachments.filter((a) => !supportsMediaInToolResult(a))
+            const extractedMedia = mediaAttachments.filter((a) => !supportsMediaInToolResult(model, a))
             if (extractedMedia.length > 0) {
               media.push(...extractedMedia)
             }
-            const finalAttachments = attachments.filter((a) => !isMedia(a.mime) || supportsMediaInToolResult(a))
+            const finalAttachments = attachments.filter((a) => !isMedia(a.mime) || supportsMediaInToolResult(model, a))
 
             const output =
               finalAttachments.length > 0
@@ -342,7 +365,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               type: ("tool-" + part.tool) as `tool-${string}`,
               state: "output-available",
               toolCallId: part.callID,
-              input: part.state.input,
+              input: modelToolInput(part.tool, part.state.input),
               output,
               ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
               ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -355,7 +378,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-available",
                 toolCallId: part.callID,
-                input: part.state.input,
+                input: modelToolInput(part.tool, part.state.input),
                 output,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -365,7 +388,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-error",
                 toolCallId: part.callID,
-                input: part.state.input,
+                input: modelToolInput(part.tool, part.state.input),
                 errorText: part.state.error,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -379,7 +402,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               type: ("tool-" + part.tool) as `tool-${string}`,
               state: "output-error",
               toolCallId: part.callID,
-              input: part.state.input,
+              input: modelToolInput(part.tool, part.state.input),
               errorText: "[Tool execution was interrupted]",
               ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
               ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -448,10 +471,58 @@ export function toModelMessages(
   return Effect.runPromise(toModelMessagesEffect(input, model, options))
 }
 
+export type VisualHistory = { messages: WithParts[]; convertedLength: number; model?: Provider.Model }
+
+// El procesador puede cambiar de modelo después de serializar el historial. Reconstruirlo desde las
+// partes originales evita confundir una foto del usuario con un cuadro de video. Conservar las
+// instrucciones de final de paso y las continuaciones que se añadieron tras la conversión.
+export const mensajesConRespaldo = Effect.fnUntraced(function* (
+  model: Provider.Model,
+  messages: ModelMessage[],
+  history: VisualHistory,
+) {
+  const sinVision =
+    model.capabilities?.input?.image === false && history.messages.some((msg) => msg.parts.some(tieneCuadros))
+  if (!history.model) {
+    if (!sinVision) return messages
+    return [...(yield* toModelMessagesEffect(history.messages, model)), ...messages.slice(history.convertedLength)]
+  }
+  const anterior = limiteImagenes(history.model)
+  const actual = limiteImagenes(model)
+  const restringir =
+    model.capabilities?.input?.image !== false &&
+    (actual.cantidad < anterior.cantidad || actual.inline < anterior.inline || actual.porImagen < anterior.porImagen)
+  if (!sinVision && !restringir) return messages
+
+  const omitidas = planImagenes(history.messages, history.model, anterior)
+  let reconvertir = sinVision
+  if (restringir) {
+    const limite = {
+      cantidad: Math.min(anterior.cantidad, actual.cantidad),
+      inline: Math.min(anterior.inline, actual.inline),
+      porImagen: Math.min(anterior.porImagen, actual.porImagen),
+    }
+    for (const [part, indices] of planImagenes(history.messages, model, limite)) {
+      const previas = omitidas.get(part) ?? new Set<number>()
+      for (const i of indices) {
+        if (!previas.has(i)) reconvertir = true
+        previas.add(i)
+      }
+      omitidas.set(part, previas)
+    }
+  }
+  if (!reconvertir) return messages
+  return [
+    ...(yield* toModelMessagesEffect(history.messages, model, { omitirImagenes: omitidas })),
+    ...messages.slice(history.convertedLength),
+  ]
+})
+
 export const page = Effect.fn("MessageV2.page")(function* (input: {
   sessionID: SessionID
   limit: number
   before?: string
+  partType?: Part["type"]
 }) {
   const { db } = yield* Database.Service
   const before = input.before ? cursor.decode(input.before) : undefined
@@ -482,7 +553,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
 
   const more = rows.length > input.limit
   const slice = more ? rows.slice(0, input.limit) : rows
-  const items = yield* hydrate(db, slice)
+  const items = yield* hydrate(db, slice, input.partType)
   items.reverse()
   const tail = slice.at(-1)
   return {
@@ -492,7 +563,8 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   }
 })
 
-export function stream(sessionID: SessionID) {
+// Newest first. Include the matching message, then stop fetching older pages.
+export function stream(sessionID: SessionID, hasta?: (msg: WithParts) => boolean) {
   const size = 50
   return Effect.gen(function* () {
     const result = [] as WithParts[]
@@ -506,7 +578,9 @@ export function stream(sessionID: SessionID) {
       if (next.items.length === 0) break
       for (let i = next.items.length - 1; i >= 0; i--) {
         const item = next.items[i]
-        if (item) result.push(item)
+        if (!item) continue
+        result.push(item)
+        if (hasta?.(item)) return result
       }
       if (!next.more || !next.cursor) break
       before = next.cursor
@@ -544,29 +618,35 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
   }
 })
 
+// One cursor per traversal, shared by the iterable and paginated readers.
+function compactionBoundary() {
+  const completed = new Set<MessageID>()
+  let retain: MessageID | undefined
+  return (msg: WithParts) => {
+    if (retain) return msg.info.id === retain
+    if (msg.info.role === "assistant") {
+      if (msg.info.summary && msg.info.finish && !msg.info.error) completed.add(msg.info.parentID)
+      return false
+    }
+    if (!completed.has(msg.info.id)) return false
+    const part = msg.parts.find((item): item is CompactionPart => item.type === "compaction")
+    if (!part) return false
+    retain = part.tail_start_id
+    return !retain || msg.info.id === retain
+  }
+}
+
 export function filterCompacted(msgs: Iterable<WithParts>) {
   const result = [] as WithParts[]
-  const completed = new Set<string>()
-  let retain: MessageID | undefined
+  const stop = compactionBoundary()
   for (const msg of msgs) {
     result.push(msg)
-    if (retain) {
-      if (msg.info.id === retain) break
-      continue
-    }
-    if (msg.info.role === "user" && completed.has(msg.info.id)) {
-      const part = msg.parts.find((item): item is CompactionPart => item.type === "compaction")
-      if (!part) continue
-      if (!part.tail_start_id) break
-      retain = part.tail_start_id
-      if (msg.info.id === retain) break
-      continue
-    }
-    if (msg.info.role === "user" && completed.has(msg.info.id) && msg.parts.some((part) => part.type === "compaction"))
-      break
-    if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish && !msg.info.error)
-      completed.add(msg.info.parentID)
+    if (stop(msg)) break
   }
+  return orderCompacted(result)
+}
+
+function orderCompacted(result: WithParts[]) {
   result.reverse()
   const compactionIndex = result.findLastIndex(
     (msg) =>
@@ -589,8 +669,11 @@ export function filterCompacted(msgs: Iterable<WithParts>) {
   const tailIndex = part?.tail_start_id ? result.findIndex((msg) => msg.info.id === part.tail_start_id) : -1
   if (tailIndex >= 0 && tailIndex < compactionIndex && summaryIndex > compactionIndex) {
     return [
-      ...result.slice(compactionIndex, summaryIndex + 1),
+      result[compactionIndex]!,
+      result[summaryIndex]!,
       ...result.slice(tailIndex, compactionIndex),
+      // A correction received while summarizing is newer than the retained tail.
+      ...result.slice(compactionIndex + 1, summaryIndex),
       ...result.slice(summaryIndex + 1),
     ]
   }
@@ -598,7 +681,7 @@ export function filterCompacted(msgs: Iterable<WithParts>) {
 }
 
 export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: SessionID) {
-  return filterCompacted(yield* stream(sessionID))
+  return orderCompacted(yield* stream(sessionID, compactionBoundary()))
 })
 
 // filterCompacted reorders messages for model consumption
@@ -634,6 +717,8 @@ export function fromError(
   ctx: { providerID: ProviderV2.ID; aborted?: boolean },
 ): NonNullable<Assistant["error"]> {
   switch (true) {
+    case APIError.isInstance(e):
+      return e
     case e instanceof DOMException && e.name === "AbortError":
       return new AbortedError(
         { message: e.message },
@@ -761,3 +846,23 @@ export function fromError(
 
 export * as MessageV2 from "./message-v2"
 export const node = LayerNode.group([Database.node])
+
+// `lazunox_session` lo añade el plugin de la app, no el modelo. Se conserva en disco y en la ejecución
+// para atribuir el trabajo, pero nunca se reproduce como argumento del modelo (tampoco en historiales antiguos).
+function modelToolInput(tool: string, input: Record<string, unknown>): Record<string, unknown> {
+  if (tool.startsWith("bgshell_")) {
+    const { lazunox_session: _, ...args } = input
+    return args
+  }
+  if (
+    tool === "mcp_call" &&
+    typeof input.tool === "string" &&
+    input.tool.startsWith("bgshell_") &&
+    input.arguments &&
+    typeof input.arguments === "object" &&
+    !Array.isArray(input.arguments)
+  ) {
+    return { ...input, arguments: modelToolInput(input.tool, input.arguments as Record<string, unknown>) }
+  }
+  return input
+}

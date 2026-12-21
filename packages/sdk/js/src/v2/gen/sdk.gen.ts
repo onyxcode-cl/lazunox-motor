@@ -44,8 +44,32 @@ import type {
   ExperimentalResourceListResponses,
   ExperimentalSessionBackgroundErrors,
   ExperimentalSessionBackgroundResponses,
+  ExperimentalSessionContextoFijoErrors,
+  ExperimentalSessionContextoFijoResponses,
   ExperimentalSessionListErrors,
   ExperimentalSessionListResponses,
+  ExperimentalSessionObjetivoCrearErrors,
+  ExperimentalSessionObjetivoCrearResponses,
+  ExperimentalSessionObjetivoGetErrors,
+  ExperimentalSessionObjetivoGetResponses,
+  ExperimentalSessionObjetivoQuitarErrors,
+  ExperimentalSessionObjetivoQuitarResponses,
+  ExperimentalSessionRebobinarDeshacerErrors,
+  ExperimentalSessionRebobinarDeshacerResponses,
+  ExperimentalSessionRebobinarErrors,
+  ExperimentalSessionRebobinarResponses,
+  ExperimentalSessionRebobinarRevisionErrors,
+  ExperimentalSessionRebobinarRevisionResponses,
+  ExperimentalSessionTrabajosErrors,
+  ExperimentalSessionTrabajosReanudarErrors,
+  ExperimentalSessionTrabajosReanudarResponses,
+  ExperimentalSessionTrabajosResponses,
+  ExperimentalSessionTrabajosTerminarErrors,
+  ExperimentalSessionTrabajosTerminarResponses,
+  ExperimentalSessionTurnosDiffErrors,
+  ExperimentalSessionTurnosDiffResponses,
+  ExperimentalSessionTurnosErrors,
+  ExperimentalSessionTurnosResponses,
   ExperimentalWorkspaceAdapterListErrors,
   ExperimentalWorkspaceAdapterListResponses,
   ExperimentalWorkspaceCreateErrors,
@@ -90,6 +114,12 @@ import type {
   GlobalUpgradeResponses,
   InstanceDisposeErrors,
   InstanceDisposeResponses,
+  LazunoxTrustAddErrors,
+  LazunoxTrustAddResponses,
+  LazunoxTrustListErrors,
+  LazunoxTrustListResponses,
+  LazunoxTrustRemoveErrors,
+  LazunoxTrustRemoveResponses,
   LocationRef,
   LspStatusErrors,
   LspStatusResponses,
@@ -107,12 +137,17 @@ import type {
   McpConnectResponses,
   McpDisconnectErrors,
   McpDisconnectResponses,
+  McpElicitationListErrors,
+  McpElicitationListResponses,
+  McpElicitationReplyErrors,
+  McpElicitationReplyResponses,
   McpLocalConfig,
   McpRemoteConfig,
   McpStatusErrors,
   McpStatusResponses,
   ModelRef,
   MoveSessionDestination,
+  ObjetivoPayload,
   OutputFormat,
   Part as Part2,
   PartDeleteErrors,
@@ -127,7 +162,15 @@ import type {
   PermissionReplyResponses,
   PermissionRespondErrors,
   PermissionRespondResponses,
+  PermissionReviewErrors,
+  PermissionReviewResponses,
   PermissionRuleset,
+  PermissionSiempreListErrors,
+  PermissionSiempreListResponses,
+  PermissionSiempreRemoveAllErrors,
+  PermissionSiempreRemoveAllResponses,
+  PermissionSiempreRemoveErrors,
+  PermissionSiempreRemoveResponses,
   PermissionV2Reply,
   PermissionV2Source,
   ProjectCommands,
@@ -175,6 +218,8 @@ import type {
   QuestionReplyErrors,
   QuestionReplyResponses,
   QuestionV2Reply,
+  RebobinarDeshacerPayload,
+  RebobinarPayload,
   SessionAbortErrors,
   SessionAbortResponses,
   SessionChildrenErrors,
@@ -223,6 +268,8 @@ import type {
   SessionUnshareResponses,
   SessionUpdateErrors,
   SessionUpdateResponses,
+  SessionUsoErrors,
+  SessionUsoResponses,
   SubtaskPartInput,
   SyncHistoryListErrors,
   SyncHistoryListResponses,
@@ -363,6 +410,8 @@ import type {
   V2SessionPermissionListResponses,
   V2SessionPermissionReplyErrors,
   V2SessionPermissionReplyResponses,
+  V2SessionPermissionReviewErrors,
+  V2SessionPermissionReviewResponses,
   V2SessionPromptErrors,
   V2SessionPromptResponses,
   V2SessionQuestionListErrors,
@@ -802,6 +851,326 @@ export class Console extends HeyApiClient {
   }
 }
 
+export class Trabajos extends HeyApiClient {
+  /**
+   * Terminate a background job
+   *
+   * Kill the process group of a background shell or interrupt a Code Mode cell of this session. ok is false if it does not exist, already finished or belongs to another session.
+   */
+  public terminar<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      id: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "id" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionTrabajosTerminarResponses,
+      ExperimentalSessionTrabajosTerminarErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/trabajos/{id}/terminar",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Resume a lost background subagent
+   *
+   * Resume a background subagent of this session that was lost when the engine restarted: starts a new turn in its child session with a fixed continuation message, as a background job. ok is false (with motivo no_existe, ya_en_curso or tope) if it is not a lost subagent of this session, is already running, or the simultaneous subagent limit was reached.
+   */
+  public reanudar<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      id: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "id" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionTrabajosReanudarResponses,
+      ExperimentalSessionTrabajosReanudarErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/trabajos/{id}/reanudar",
+      ...options,
+      ...params,
+    })
+  }
+}
+
+export class Objetivo extends HeyApiClient {
+  /**
+   * Remove the goal of a session
+   *
+   * Turns goal mode off for this session. A turn already running finishes normally; nothing continues after it.
+   */
+  public quitar<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).delete<
+      ExperimentalSessionObjetivoQuitarResponses,
+      ExperimentalSessionObjetivoQuitarErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/objetivo",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Get the goal of a session
+   *
+   * Goal mode is off unless created. Returns the condition, state, motivo and counters of this session's goal.
+   */
+  public get<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionObjetivoGetResponses,
+      ExperimentalSessionObjetivoGetErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/objetivo",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Create or resume the goal of a session
+   *
+   * Body: condicion (required unless reanudar), verificar (optional shell command, permission-checked like any shell call; exit 0 = done), tope (continuations, at most 25). With reanudar:true a paused/blocked/stopped goal becomes active again. Does not start a turn: send a prompt. It never grants permissions.
+   */
+  public crear<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      objetivoPayload?: ObjetivoPayload
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "objetivoPayload", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionObjetivoCrearResponses,
+      ExperimentalSessionObjetivoCrearErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/objetivo",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+}
+
+export class Turnos extends HeyApiClient {
+  /**
+   * Get the patch of one file of a turn
+   *
+   * Patch with 3 lines of context, cut at 1 MB. 409 caducado if the checkpoint no longer exists.
+   */
+  public diff<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      messageID: string
+      directory?: string
+      workspace?: string
+      file: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "messageID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "query", key: "file" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionTurnosDiffResponses,
+      ExperimentalSessionTurnosDiffErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/turnos/{messageID}/diff",
+      ...options,
+      ...params,
+    })
+  }
+}
+
+export class Rebobinar extends HeyApiClient {
+  /**
+   * Preview a rewind
+   *
+   * Read-only. Files that would be restored, conflicts (changed after the last step of the session), protected paths, whether commands ran, commits made since, live helpers, and whether the code is restorable. bloqueado says why a rewind would be refused right now.
+   */
+  public revision<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      messageID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "messageID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionRebobinarRevisionResponses,
+      ExperimentalSessionRebobinarRevisionErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/rebobinar/{messageID}",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Undo the last rewind
+   *
+   * Puts back only the files the rewind touched; files changed afterwards are skipped unless listed in sobrescribir.
+   */
+  public deshacer<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      rebobinarDeshacerPayload?: RebobinarDeshacerPayload
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "rebobinarDeshacerPayload", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionRebobinarDeshacerResponses,
+      ExperimentalSessionRebobinarDeshacerErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/rebobinar/deshacer",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+}
+
 export class Session extends HeyApiClient {
   /**
    * List sessions
@@ -883,6 +1252,181 @@ export class Session extends HeyApiClient {
       ...options,
       ...params,
     })
+  }
+
+  /**
+   * List background jobs
+   *
+   * List the background shells and Code Mode cells of one session (live and recently finished, at most 50, newest first).
+   */
+  public trabajos<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionTrabajosResponses,
+      ExperimentalSessionTrabajosErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/trabajos",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Approximate fixed context size
+   *
+   * Read-only. Approximate tokens (characters / 4) of what travels in every request of the session: agent prompt and subagent list, skills, MCP (instructions and tool definitions) and instructions (AGENTS.md and config). reglasPorRuta counts the path-scoped rules of the project, which load only when a matching file is read or edited and are not included in the total.
+   */
+  public contextoFijo<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionContextoFijoResponses,
+      ExperimentalSessionContextoFijoErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/contexto-fijo",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * List turns with their changed files
+   *
+   * Lightweight per-turn summary (paths, +/- counts and origin; never contents): the last 100 turns before antesDe (oldest first), at most 500 files per turn. restaurable tells whether the code of that turn can still be restored.
+   */
+  public turnos<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      antesDe?: string
+      limite?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "query", key: "antesDe" },
+            { in: "query", key: "limite" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalSessionTurnosResponses,
+      ExperimentalSessionTurnosErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/turnos",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Rewind to before a turn
+   *
+   * Modes: todo (files and conversation), conversacion (hide messages, files untouched), codigo (restore files, keep messages). Conflicts and protected paths are skipped unless listed in sobrescribir. 409 with motivo when busy, pending, expired or without git.
+   */
+  public rebobinar<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      rebobinarPayload?: RebobinarPayload
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "rebobinarPayload", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionRebobinarResponses,
+      ExperimentalSessionRebobinarErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/rebobinar",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  private _trabajos?: Trabajos
+  get trabajos2(): Trabajos {
+    return (this._trabajos ??= new Trabajos({ client: this.client }))
+  }
+
+  private _objetivo?: Objetivo
+  get objetivo(): Objetivo {
+    return (this._objetivo ??= new Objetivo({ client: this.client }))
+  }
+
+  private _turnos?: Turnos
+  get turnos2(): Turnos {
+    return (this._turnos ??= new Turnos({ client: this.client }))
+  }
+
+  private _rebobinar?: Rebobinar
+  get rebobinar2(): Rebobinar {
+    return (this._rebobinar ??= new Rebobinar({ client: this.client }))
   }
 }
 
@@ -1379,6 +1923,88 @@ export class Global extends HeyApiClient {
   private _config?: Config
   get config(): Config {
     return (this._config ??= new Config({ client: this.client }))
+  }
+}
+
+export class Trust extends HeyApiClient {
+  /**
+   * Remove trust from a folder
+   *
+   * Removes the trust and unloads the folder instance (local connectors stop, plugin hooks stop, PTYs die, running turns abort).
+   */
+  public remove<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams([parameters], [{ args: [{ in: "body", key: "directory" }] }])
+    return (options?.client ?? this.client).delete<LazunoxTrustRemoveResponses, LazunoxTrustRemoveErrors, ThrowOnError>(
+      {
+        url: "/lazunox/trust",
+        ...options,
+        ...params,
+        headers: {
+          "Content-Type": "application/json",
+          ...options?.headers,
+          ...params.headers,
+        },
+      },
+    )
+  }
+
+  /**
+   * List trusted folders
+   *
+   * In-memory list of trusted folders. Lost when the engine restarts.
+   */
+  public list<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).get<LazunoxTrustListResponses, LazunoxTrustListErrors, ThrowOnError>({
+      url: "/lazunox/trust",
+      ...options,
+    })
+  }
+
+  /**
+   * Trust a folder
+   *
+   * Trusts the exact physical folder (symlinks resolved). Not inherited by child folders nor by parents. Idempotent. Takes effect on the next request; nothing is loaded by this call unless `preload: true` is sent (opt-in: the full instance is then preloaded in the background).
+   */
+  public add<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      preload?: boolean
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "body", key: "directory" },
+            { in: "body", key: "preload" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<LazunoxTrustAddResponses, LazunoxTrustAddErrors, ThrowOnError>({
+      url: "/lazunox/trust",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+}
+
+export class Lazunox extends HeyApiClient {
+  private _trust?: Trust
+  get trust(): Trust {
+    return (this._trust ??= new Trust({ client: this.client }))
   }
 }
 
@@ -2391,6 +3017,83 @@ export class Auth2 extends HeyApiClient {
   }
 }
 
+export class Elicitation extends HeyApiClient {
+  /**
+   * List pending MCP forms
+   *
+   * Get the form requests (elicitation) that MCP servers are waiting for a person to answer.
+   */
+  public list<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<McpElicitationListResponses, McpElicitationListErrors, ThrowOnError>({
+      url: "/mcp/elicitation",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Reply to an MCP form
+   *
+   * Accept (with values), decline or cancel a form requested by an MCP server.
+   */
+  public reply<ThrowOnError extends boolean = false>(
+    parameters: {
+      requestID: string
+      directory?: string
+      workspace?: string
+      action?: "accept" | "decline" | "cancel"
+      content?: {
+        [key: string]: string | number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN" | boolean
+      }
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "requestID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "action" },
+            { in: "body", key: "content" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<McpElicitationReplyResponses, McpElicitationReplyErrors, ThrowOnError>(
+      {
+        url: "/mcp/elicitation/{requestID}/reply",
+        ...options,
+        ...params,
+        headers: {
+          "Content-Type": "application/json",
+          ...options?.headers,
+          ...params.headers,
+        },
+      },
+    )
+  }
+}
+
 export class Mcp extends HeyApiClient {
   /**
    * Get MCP status
@@ -2524,6 +3227,11 @@ export class Mcp extends HeyApiClient {
   private _auth?: Auth2
   get auth(): Auth2 {
     return (this._auth ??= new Auth2({ client: this.client }))
+  }
+
+  private _elicitation?: Elicitation
+  get elicitation(): Elicitation {
+    return (this._elicitation ??= new Elicitation({ client: this.client }))
   }
 }
 
@@ -3082,6 +3790,112 @@ export class Question extends HeyApiClient {
   }
 }
 
+export class Siempre extends HeyApiClient {
+  /**
+   * Remove all saved always-allow rules
+   *
+   * Forget every saved 'always' permission of this folder, on disk and in memory.
+   */
+  public removeAll<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).delete<
+      PermissionSiempreRemoveAllResponses,
+      PermissionSiempreRemoveAllErrors,
+      ThrowOnError
+    >({
+      url: "/permission/siempre",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * List saved always-allow rules
+   *
+   * List the saved 'always' permissions of this folder (works even if persistence is off).
+   */
+  public list<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      PermissionSiempreListResponses,
+      PermissionSiempreListErrors,
+      ThrowOnError
+    >({
+      url: "/permission/siempre",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Remove one saved always-allow rule
+   *
+   * Forget one saved 'always' permission by its stable id; the others are untouched.
+   */
+  public remove<ThrowOnError extends boolean = false>(
+    parameters: {
+      id: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "id" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).delete<
+      PermissionSiempreRemoveResponses,
+      PermissionSiempreRemoveErrors,
+      ThrowOnError
+    >({
+      url: "/permission/siempre/{id}",
+      ...options,
+      ...params,
+    })
+  }
+}
+
 export class Permission extends HeyApiClient {
   /**
    * List pending permissions
@@ -3125,6 +3939,7 @@ export class Permission extends HeyApiClient {
       workspace?: string
       reply?: "once" | "always" | "reject"
       message?: string
+      rules?: Array<string>
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -3138,6 +3953,7 @@ export class Permission extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "body", key: "reply" },
             { in: "body", key: "message" },
+            { in: "body", key: "rules" },
           ],
         },
       ],
@@ -3151,6 +3967,36 @@ export class Permission extends HeyApiClient {
         ...options?.headers,
         ...params.headers,
       },
+    })
+  }
+
+  /**
+   * Review a pending command
+   */
+  public review<ThrowOnError extends boolean = false>(
+    parameters: {
+      requestID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "requestID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<PermissionReviewResponses, PermissionReviewErrors, ThrowOnError>({
+      url: "/permission/{requestID}/review",
+      ...options,
+      ...params,
     })
   }
 
@@ -3195,6 +4041,11 @@ export class Permission extends HeyApiClient {
         ...params.headers,
       },
     })
+  }
+
+  private _siempre?: Siempre
+  get siempre(): Siempre {
+    return (this._siempre ??= new Siempre({ client: this.client }))
   }
 }
 
@@ -3423,6 +4274,7 @@ export class Session2 extends HeyApiClient {
         [key: string]: unknown
       }
       permission?: PermissionRuleset
+      permissionMode?: "replace"
       workspaceID?: string
     },
     options?: Options<never, ThrowOnError>,
@@ -3440,6 +4292,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "model" },
             { in: "body", key: "metadata" },
             { in: "body", key: "permission" },
+            { in: "body", key: "permissionMode" },
             { in: "body", key: "workspaceID" },
           ],
         },
@@ -3566,6 +4419,7 @@ export class Session2 extends HeyApiClient {
         [key: string]: unknown
       }
       permission?: PermissionRuleset
+      permissionMode?: "replace"
       time?: {
         archived?: number
       }
@@ -3583,6 +4437,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "title" },
             { in: "body", key: "metadata" },
             { in: "body", key: "permission" },
+            { in: "body", key: "permissionMode" },
             { in: "body", key: "time" },
           ],
         },
@@ -3659,6 +4514,38 @@ export class Session2 extends HeyApiClient {
     )
     return (options?.client ?? this.client).get<SessionTodoResponses, SessionTodoErrors, ThrowOnError>({
       url: "/session/{sessionID}/todo",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Get session token and cache usage
+   *
+   * Read-only, local-only figures: tokens sent per step (median and p90), cache read/write/uncached input tokens when the provider reports them, probable cause of each cache miss (tools, system, model or unknown; never guessed) and tokens per helper (child session). 404 if the session does not exist or LAZUNOX_USO=0.
+   */
+  public uso<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionUsoResponses, SessionUsoErrors, ThrowOnError>({
+      url: "/session/{sessionID}/uso",
       ...options,
       ...params,
     })
@@ -4057,6 +4944,7 @@ export class Session2 extends HeyApiClient {
       providerID?: string
       modelID?: string
       auto?: boolean
+      upTo?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4071,6 +4959,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "providerID" },
             { in: "body", key: "modelID" },
             { in: "body", key: "auto" },
+            { in: "body", key: "upTo" },
           ],
         },
       ],
@@ -5290,6 +6179,7 @@ export class Permission2 extends HeyApiClient {
       requestID: string
       reply?: PermissionV2Reply
       message?: string
+      rules?: Array<string>
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -5302,6 +6192,7 @@ export class Permission2 extends HeyApiClient {
             { in: "path", key: "requestID" },
             { in: "body", key: "reply" },
             { in: "body", key: "message" },
+            { in: "body", key: "rules" },
           ],
         },
       ],
@@ -5319,6 +6210,38 @@ export class Permission2 extends HeyApiClient {
         ...options?.headers,
         ...params.headers,
       },
+    })
+  }
+
+  /**
+   * Review a pending command
+   */
+  public review<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      requestID: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "requestID" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      V2SessionPermissionReviewResponses,
+      V2SessionPermissionReviewErrors,
+      ThrowOnError
+    >({
+      url: "/api/session/{sessionID}/permission/{requestID}/review",
+      ...options,
+      ...params,
     })
   }
 }
@@ -7100,6 +8023,11 @@ export class OpencodeClient extends HeyApiClient {
   private _global?: Global
   get global(): Global {
     return (this._global ??= new Global({ client: this.client }))
+  }
+
+  private _lazunox?: Lazunox
+  get lazunox(): Lazunox {
+    return (this._lazunox ??= new Lazunox({ client: this.client }))
   }
 
   private _event?: Event

@@ -160,6 +160,17 @@ describe("regla", () => {
     expect(entornoLimpioActivo({ LAZUNOX_ENTORNO_LIMPIO: "1" })).toBe(true)
     for (const v of ["0", "off", "false", "OFF", " False "]) expect(entornoLimpioActivo({ LAZUNOX_ENTORNO_LIMPIO: v })).toBe(false)
   })
+  test("Git hereda únicamente bloques completos y explícitos, nunca valores sueltos ni el contador del padre", () => {
+    const base = { PATH: "/bin", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader", GIT_CONFIG_VALUE_0: "valor de prueba" }
+    const ajustes = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.fsmonitor", GIT_CONFIG_VALUE_0: "false" }
+    expect(entornoParaHijo(undefined, true, base)).toEqual({ PATH: "/bin" })
+    expect(entornoParaHijo({ ...base }, false, base)).toEqual({ PATH: "/bin" })
+    expect(entornoParaHijo(ajustes, true, base)).toEqual({ PATH: "/bin", ...ajustes })
+    expect(entornoParaHijo({ ...base, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_1: "core.fsmonitor", GIT_CONFIG_VALUE_1: "false" }, false, base))
+      .toEqual({ PATH: "/bin", ...ajustes })
+    expect(entornoParaHijo({ GIT_CONFIG_COUNT: "2", GIT_CONFIG_VALUE_1: "suelto" }, false, base)).toEqual({})
+  })
+
   test("entornoParaHijo: extras explícitos se respetan; copias secretas del motor no; apagado = lo de antes", () => {
     const base = { PATH: "/bin", LAZUNOX_GUARD_TOKEN: "t", OPENCODE_SERVER_PASSWORD: "p", LAZUNOX_PYTHON: "/p" }
     expect(entornoParaHijo({ LAZUNOX_HOOK: "1", OPENCODE_SERVER_PASSWORD: "" }, true, base)).toEqual({

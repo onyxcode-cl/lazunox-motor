@@ -120,7 +120,16 @@ export const TrabajoReanudarResponse = Schema.Struct({
   identifier: "TrabajoReanudarResponse",
 })
 
-// Lazunox (3A, P10): modo objetivo. Estado en memoria por sesión; apagado salvo que se cree.
+export const CompactacionPayload = Schema.Struct({
+  accion: Schema.Literals(["estado", "pausar", "reanudar", "enviar"]),
+  messageID: Schema.optional(MessageID),
+}).annotate({ identifier: "CompactacionPayload" })
+export const CompactacionResponse = Schema.Struct({
+  estado: Schema.Literals(["activa", "pausada", "finalizada", "inactiva", "error"]),
+  messageID: Schema.optional(MessageID),
+}).annotate({ identifier: "CompactacionResponse" })
+
+// Lazunox (3A, P10): modo objetivo. La copia local de un objetivo activo se recupera en pausa.
 const EstadoObjetivo = Schema.Union([
   Schema.Literal("activo"),
   Schema.Literal("pausado"),
@@ -290,6 +299,7 @@ export const ExperimentalPaths = {
   sessionTrabajoTerminar: "/experimental/session/:sessionID/trabajos/:id/terminar",
   sessionTrabajoReanudar: "/experimental/session/:sessionID/trabajos/:id/reanudar",
   sessionObjetivo: "/experimental/session/:sessionID/objetivo",
+  sessionCompactacion: "/experimental/session/:sessionID/compactacion",
   sessionContextoFijo: "/experimental/session/:sessionID/contexto-fijo",
   sessionTurnos: "/experimental/session/:sessionID/turnos",
   sessionTurnoDiff: "/experimental/session/:sessionID/turnos/:messageID/diff",
@@ -310,7 +320,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
           OpenApi.annotations({
             identifier: "experimental.capabilities.get",
             summary: "Get experimental capabilities",
-            description: "Get experimental features enabled on the OpenCode server.",
+            description: "Get experimental features enabled on the Lazunox Motor server.",
           }),
         ),
         HttpApiEndpoint.get("console", ExperimentalPaths.console, {
@@ -344,7 +354,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
           OpenApi.annotations({
             identifier: "experimental.console.switchOrg",
             summary: "Switch active Console org",
-            description: "Persist a new active Console account/org selection for the current local OpenCode state.",
+            description: "Persist a new active Console account/org selection for the current local Lazunox Motor state.",
           }),
         ),
         HttpApiEndpoint.get("tool", ExperimentalPaths.tool, {
@@ -427,7 +437,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
             identifier: "experimental.session.list",
             summary: "List sessions",
             description:
-              "Get a list of all OpenCode sessions across projects, sorted by most recently updated. Archived sessions are excluded by default.",
+              "Get a list of all Lazunox Motor sessions across projects, sorted by most recently updated. Archived sessions are excluded by default.",
           }),
         ),
         HttpApiEndpoint.post("sessionBackground", ExperimentalPaths.sessionBackground, {
@@ -477,6 +487,20 @@ export const ExperimentalApi = HttpApi.make("experimental")
             summary: "Resume a lost background subagent",
             description:
               "Resume a background subagent of this session that was lost when the engine restarted: starts a new turn in its child session with a fixed continuation message, as a background job. ok is false (with motivo no_existe, ya_en_curso or tope) if it is not a lost subagent of this session, is already running, or the simultaneous subagent limit was reached.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionCompactacion", ExperimentalPaths.sessionCompactacion, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: CompactacionPayload,
+          success: described(CompactacionResponse, "State of the current session compaction"),
+          error: [InvalidRequestError, ApiNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.compactacion",
+            summary: "Inspect, pause or resume session compaction",
+            description:
+              "Only estado can omit the marker messageID. enviar resumes a paused compaction and waits for the session to accept a new message. The client keeps the draft until finalizada.",
           }),
         ),
         HttpApiEndpoint.get("sessionObjetivo", ExperimentalPaths.sessionObjetivo, {
@@ -619,7 +643,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
   )
   .annotateMerge(
     OpenApi.annotations({
-      title: "opencode experimental HttpApi",
+      title: "Lazunox Motor experimental HTTP API",
       version: "0.0.1",
       description: "Experimental HttpApi surface for selected instance routes.",
     }),

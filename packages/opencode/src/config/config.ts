@@ -35,6 +35,7 @@ import { ConfigPaths } from "./paths"
 import { ConfigPlugin } from "./plugin"
 import { ConfigVariable } from "./variable"
 import { SinCodigo } from "./sin-codigo"
+import { ConfigDependencias } from "./dependencias"
 import { ConfigV2Compat } from "./v2-compat"
 import { Npm } from "@opencode-ai/core/npm"
 import { withTransientReadRetry } from "@/util/effect-http-client"
@@ -446,7 +447,7 @@ const layer = Layer.effect(
           yield* Effect.logDebug("loading config from OPENCODE_CONFIG_DIR", { path: Flag.OPENCODE_CONFIG_DIR })
         }
 
-        const deps: Fiber.Fiber<void>[] = []
+        const installDirs: string[] = []
 
         // Lazunox (2A): agentes de Claude Code: ~/.claude/agents (prioridad más baja) y .claude/agents del proyecto; los de .opencode ganan.
         const raicesClaude = [Global.Path.home]
@@ -463,7 +464,9 @@ const layer = Layer.effect(
         let agentesClaude: Record<string, any> = {}
         for (const root of raicesClaude) {
           // El más cercano reemplaza al más lejano del mismo nombre (sin mezclar campos entre archivos).
-          const cargados = yield* Effect.promise(() => ConfigAgent.loadClaude(root, process.env, filtroDeEnlaces(tope, root)))
+          const cargados = yield* Effect.promise(() =>
+            ConfigAgent.loadClaude(root, process.env, filtroDeEnlaces(tope, root)),
+          )
           agentesClaude = {
             ...agentesClaude,
             // Lazunox (motor-18, D): los del proyecto, sin modelo y con permisos solo restrictivos.
@@ -490,27 +493,7 @@ const layer = Layer.effect(
           // Lazunox (B2): una instancia fría no toca el disco ni instala nada (ni siquiera en las carpetas globales).
           if (!ctx.cold && !sc) {
             yield* ensureGitignore(dir).pipe(Effect.orDie)
-
-            const dep = yield* npmSvc
-              .install(dir, {
-                add: [
-                  {
-                    name: "@opencode-ai/plugin",
-                    version: InstallationLocal ? undefined : InstallationVersion,
-                  },
-                ],
-              })
-              .pipe(
-                Effect.exit,
-                Effect.tap((exit) =>
-                  Exit.isFailure(exit)
-                    ? Effect.logWarning("background dependency install failed", { dir, error: String(exit.cause) })
-                    : Effect.void,
-                ),
-                Effect.asVoid,
-                Effect.forkDetach,
-              )
-            deps.push(dep)
+            installDirs.push(dir)
           }
 
           const comandos = yield* Effect.promise(() => ConfigCommand.load(dir, enlaceFuera))
@@ -594,6 +577,43 @@ const layer = Layer.effect(
               source: managed.source,
             }),
           )
+        }
+
+        // Lazunox (primer arranque sin npm): `@opencode-ai/plugin` se instala solo si algo PUEDE necesitar un paquete: código de
+        // plugin(s)/ o tool(s)/ que importa uno, un package.json, complementos npm o de fuera, enlaces o cualquier duda
+        // (`config/dependencias.ts`). Los complementos de la app (JS sin imports) y su sello ya no disparan minutos de npm.
+        // Las referencias locales también pueden venir de la configuración inline o administrada. Si hay que instalar, se conserva
+        // el conjunto de instalaciones completo: una herramienta de una carpeta puede importar dependencias de otra.
+        const install = yield* Effect.promise(() =>
+          ConfigDependencias.necesitaInstalar({
+            carpetas: installDirs,
+            complementos: [...(result.plugin ?? []), ...(result.plugin_origins ?? []).map((item) => item.spec)],
+          }).catch(() => true),
+        )
+        const deps: Fiber.Fiber<void>[] = []
+        if (install) {
+          for (const dir of installDirs) {
+            const dep = yield* npmSvc
+              .install(dir, {
+                add: [
+                  {
+                    name: "@opencode-ai/plugin",
+                    version: InstallationLocal ? undefined : InstallationVersion,
+                  },
+                ],
+              })
+              .pipe(
+                Effect.exit,
+                Effect.tap((exit) =>
+                  Exit.isFailure(exit)
+                    ? Effect.logWarning("background dependency install failed", { dir, error: String(exit.cause) })
+                    : Effect.void,
+                ),
+                Effect.asVoid,
+                Effect.forkDetach,
+              )
+            deps.push(dep)
+          }
         }
 
         for (const [name, mode] of Object.entries(result.mode ?? {})) {

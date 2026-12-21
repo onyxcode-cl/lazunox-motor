@@ -32,6 +32,8 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 
 import { Bucles } from "./bucles"
+import { HistorialSeguro } from "./historial-seguro"
+import { Objetivo } from "./objetivo"
 
 const DOOM_LOOP_THRESHOLD = 3
 export type Result = "compact" | "stop" | "continue"
@@ -58,6 +60,8 @@ type Input = {
   assistantMessage: SessionV1.Assistant
   sessionID: SessionID
   model: Provider.Model
+  /** Exclusivo del resumen. Una pausa conserva el intento y no cancela el trabajo de la sesión. */
+  esperarResumen?: Effect.Effect<void>
   /** Lazunox (6.10): respaldos válidos (solo config GLOBAL, coste cero). Sin él no hay respaldo. */
   respaldo?: Respaldo.Resolutor
 }
@@ -170,7 +174,10 @@ const layer = Layer.effect(
         const input = entradaGuardada(part.tool, state.input)
         const metadata = state.metadata && metadatosGuardados(state.metadata)
         if (state.status === "error") return { ...part, state: { ...state, input, metadata } }
-        return { ...part, state: { ...state, input, metadata, title: state.title && textoGuardado(state.title) } } as SessionV1.ToolPart
+        return {
+          ...part,
+          state: { ...state, input, metadata, title: state.title && textoGuardado(state.title) },
+        } as SessionV1.ToolPart
       }
 
       const updateToolCall = Effect.fn("SessionProcessor.updateToolCall")(function* (
@@ -229,7 +236,10 @@ const layer = Layer.effect(
               input: match.part.state.input,
               error: textoParaElModelo(match.part.tool, errorMessage(error)),
               // Keep metadata streamed while running so failures retain progress detail (e.g. execute's child calls).
-              metadata: match.part.state.metadata,
+              metadata: {
+                ...match.part.state.metadata,
+                ...(error instanceof PermissionV1.CorrectedError ? { lazunoxPermisoRechazado: true } : {}),
+              },
               time: { start: match.part.state.time.start, end: Date.now() },
             },
           }),
@@ -238,6 +248,8 @@ const layer = Layer.effect(
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
         }
+        // Permission feedback may continue ordinary chats, but an active goal must return to its pause boundary.
+        if (error instanceof PermissionV1.CorrectedError && Objetivo.activo(ctx.sessionID)) ctx.blocked = true
         yield* settleToolCall(toolCallID)
         return true
       })
@@ -355,15 +367,16 @@ const layer = Layer.effect(
       // mensaje que pide dividir el trabajo (con un extracto de lo recibido). Solo cambia el estado de la llamada: nada se reejecuta, y
       // una llamada con argumentos completos (y su resultado) no se toca.
       const cerrarLlamadasCortadas = Effect.fn("SessionProcessor.cerrarLlamadasCortadas")(function* () {
-        const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(Effect.provideService(Database.Service, database))
+        const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(
+          Effect.provideService(Database.Service, database),
+        )
         for (const part of parts) {
           if (part.type !== "tool" || part.metadata?.providerExecuted) continue
           const visto = ctx.crudo[part.callID]
           if (!visto) continue
           const estado = part.state.status
           if (estado === "completed" && part.tool !== "invalid") continue
-          const incompleta =
-            estado === "pending" ? true : SalidaCortada.argumentosIncompletos(visto.raw)
+          const incompleta = estado === "pending" ? true : SalidaCortada.argumentosIncompletos(visto.raw)
           if (!incompleta) continue
           const tool = part.tool === "invalid" ? visto.name : part.tool
           const end = Date.now()
@@ -583,6 +596,20 @@ const layer = Layer.effect(
               usage: value.usage ?? new Usage({}),
               metadata: value.providerMetadata,
             })
+            // Lazunox: el proveedor rechazó el formato del historial y la capa común lo reenvió con las herramientas como texto.
+            const recuperado = HistorialSeguro.recuperacionDe(value.providerMetadata)
+            if (recuperado) {
+              const now = Date.now()
+              yield* session.updatePart({
+                id: PartID.ascending(),
+                messageID: ctx.assistantMessage.id,
+                sessionID: ctx.assistantMessage.sessionID,
+                type: "text",
+                text: HistorialSeguro.textoAviso(recuperado),
+                time: { start: now, end: now },
+                metadata: { lazunox_historial: { partes: recuperado.partes } },
+              })
+            }
             ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
@@ -626,7 +653,8 @@ const layer = Layer.effect(
               const seguiria = value.reason === "tool-calls" || (value.reason === "length" && cfg.continuar)
               const dim = seguiria ? Presupuesto.agotada(est, cfg) : undefined
               if (dim) ctx.agotado = dim
-              else if (seguiria && nuevas.length) yield* textoPresupuesto(Presupuesto.textoAviso(est, cfg, nuevas), "aviso")
+              else if (seguiria && nuevas.length)
+                yield* textoPresupuesto(Presupuesto.textoAviso(est, cfg, nuevas), "aviso")
             }
             if (
               !ctx.assistantMessage.summary &&
@@ -670,14 +698,29 @@ const layer = Layer.effect(
                   marca.avisado = true
                   bucleTexto.set(ctx.currentText.id, marca)
                   const agent = yield* agents.get(ctx.assistantMessage.agent)
-                  yield* permission.ask({
-                    permission: "doom_loop",
-                    patterns: ["texto-repetido"],
-                    sessionID: ctx.assistantMessage.sessionID,
-                    metadata: { motivo: "texto-repetido" },
-                    always: ["texto-repetido"],
-                    ruleset: agent.permission,
-                  })
+                  yield* permission
+                    .ask({
+                      permission: "doom_loop",
+                      patterns: ["texto-repetido"],
+                      sessionID: ctx.assistantMessage.sessionID,
+                      metadata: { motivo: "texto-repetido" },
+                      always: ["texto-repetido"],
+                      ruleset: agent.permission,
+                    })
+                    .pipe(
+                      Effect.catchIf(
+                        (error) =>
+                          error instanceof PermissionV1.DeniedError ||
+                          error instanceof PermissionV1.RejectedError ||
+                          error instanceof PermissionV1.CorrectedError,
+                        () =>
+                          Effect.fail(
+                            new Error(
+                              "La respuesta se detuvo porque estaba repitiendo lo mismo sin avanzar. Pide que continúe desde el último punto útil.",
+                            ),
+                          ),
+                      ),
+                    )
                 }
               }
               bucleTexto.set(ctx.currentText.id, marca)
@@ -779,7 +822,10 @@ const layer = Layer.effect(
           error: errorMessage(e),
           stack: e instanceof Error ? e.stack : undefined,
         })
-        const error = parse(e)
+        const parsed = parse(e)
+        // A fallback's stop predicate can bypass the retry policy's terminal error conversion.
+        const quota = SessionRetry.isQuota(parsed) ? SessionRetry.retryable(parsed, ctx.model.providerID) : undefined
+        const error = quota ? SessionRetry.terminalError(parsed, quota) : parsed
         if (SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error
@@ -807,7 +853,10 @@ const layer = Layer.effect(
         })
         ctx.needsCompaction = false
         // Lazunox (7.18): huella de herramientas y sistema de esta petición, para explicar fallos de caché (solo en memoria).
-        Uso.registrarHuella(String(ctx.assistantMessage.id), Uso.huellaDe({ system: streamInput.system, tools: streamInput.tools }))
+        Uso.registrarHuella(
+          String(ctx.assistantMessage.id),
+          Uso.huellaDe({ system: streamInput.system, tools: streamInput.tools }),
+        )
         ctx.agotado = undefined
         ctx.presupuesto = undefined
         {
@@ -822,133 +871,205 @@ const layer = Layer.effect(
         // los pasos siguientes siguen con ese modelo y no hay un segundo cambio.
         let candidatos: Provider.Model[] = []
         let consentido = false
+        let configurado = false
+        const previo = input.respaldo ? Respaldo.modeloVigente(ctx.sessionID, streamInput.user.id) : undefined
         if (input.respaldo) {
-          const r = yield* input.respaldo(ctx.model)
-          candidatos = r.modelos
+          const r = yield* input.respaldo(ctx.model, {
+            captura: Respaldo.hayCapturaControl(streamInput.visualHistory?.messages),
+            vigente: previo,
+          })
+          const herramientas = Object.keys(streamInput.tools).length > 0
+          candidatos = r.modelos.filter((m) => m.status !== "deprecated" && (!herramientas || m.capabilities.toolcall))
           consentido = r.otroProveedor
+          configurado = r.configurado
         }
-        let conmutado = false
-        const previo = candidatos.length ? Respaldo.modeloVigente(ctx.sessionID, streamInput.user.id) : undefined
+        // Lazunox (motor-respaldo): si este paso ya va con el respaldo del turno y falla, el error final lo dice («agotado»).
+        let enRespaldo = false
         if (previo) {
           const cand = candidatos.find((m) => `${m.providerID}/${m.id}` === previo)
           if (cand && Respaldo.admitir(cand, ctx.model, consentido)) {
             ctx.model = cand
             ctx.assistantMessage.providerID = cand.providerID
             ctx.assistantMessage.modelID = cand.id
-            streamInput = { ...streamInput, model: cand }
+            streamInput = { ...streamInput, model: cand, freeOnly: true }
+            enRespaldo = true
           }
-          conmutado = true
           candidatos = []
         }
 
         return yield* Effect.gen(function* () {
-          const intento = (parar: (e: SessionRetry.Err) => boolean) => Effect.gen(function* () {
-            ctx.currentText = undefined
-            ctx.reasoningMap = {}
-            yield* status.set(ctx.sessionID, { type: "busy" })
-            // Lazunox (3B): si el presupuesto ya estaba agotado, ni se llama al modelo.
-            if (ctx.presupuesto) ctx.agotado = Presupuesto.agotada(ctx.presupuesto.est, ctx.presupuesto.cfg)
-            let entrada = streamInput
-            let continuaciones = 0
-            while (!ctx.agotado) {
-              ctx.textoPaso = ""
-              yield* llm.stream(entrada).pipe(
-                Stream.tap((event) => handleEvent(event)),
-                Stream.takeUntil(() => ctx.needsCompaction || ctx.agotado !== undefined),
-                Stream.runDrain,
-              )
-              // Lazunox (3B, P11): respuesta cortada por longitud -> continuar (máx. 2) con un mensaje fijo.
-              if (
-                !ctx.presupuesto?.cfg.continuar ||
-                ctx.assistantMessage.finish !== "length" ||
-                ctx.agotado ||
-                ctx.needsCompaction ||
-                ctx.assistantMessage.error ||
-                Object.keys(ctx.toolcalls).length > 0 ||
-                continuaciones >= Presupuesto.MAX_CONTINUACIONES
-              )
-                break
-              continuaciones++
-              const abierto = ctx.currentText as SessionV1.TextPart | undefined
-              if (abierto) {
-                const end = Date.now()
-                abierto.time = { start: abierto.time?.start ?? end, end }
-                yield* session.updatePart(abierto)
-                ctx.textoPaso += abierto.text
-                ctx.currentText = undefined
-              }
-              entrada = {
-                ...streamInput,
-                messages: [
-                  ...streamInput.messages,
-                  ...(ctx.textoPaso ? [{ role: "assistant" as const, content: ctx.textoPaso }] : []),
-                  { role: "user" as const, content: Presupuesto.MENSAJE_CONTINUACION },
-                ],
-              }
-            }
-            if (ctx.agotado && ctx.presupuesto) {
-              yield* textoPresupuesto(Presupuesto.textoAgotado(ctx.presupuesto.est, ctx.presupuesto.cfg, ctx.agotado), "agotado")
-              ctx.assistantMessage.finish = "stop"
-            }
-          }).pipe(
-            Effect.onInterrupt(() =>
-              Effect.gen(function* () {
-                aborted = true
-                if (!ctx.assistantMessage.error) {
-                  yield* halt(new DOMException("Aborted", "AbortError"))
+          const budget = SessionRetry.budget()
+          // Una herramienta puede haber modificado el proyecto incluso si el proveedor se corta antes del resultado.
+          // Repetir todo el paso, también con otro modelo, podría ejecutar la misma operación una segunda vez.
+          let herramientaEnviada = false
+          let respuestaIniciada = false
+          // Lazunox (motor-respaldo): con respaldo disponible, un intento que no da NINGUNA señal (texto, razonamiento o llamada) en
+          // `esperaPrimeraRespuesta()` se corta como «sin respuesta» y pasa al respaldo. Solo antes de la primera señal del paso.
+          const espera = Respaldo.esperaPrimeraRespuesta()
+          const conVigia = <A, E, R>(flujo: Effect.Effect<A, E, R>, vigilar: boolean) =>
+            vigilar
+              ? flujo.pipe(
+                  Effect.raceFirst(
+                    Effect.sleep(espera).pipe(
+                      Effect.andThen(() =>
+                        respuestaIniciada || herramientaEnviada
+                          ? Effect.never
+                          : Effect.fail(Respaldo.errorSinRespuesta(espera)),
+                      ),
+                    ),
+                  ),
+                )
+              : flujo
+          const intento = (parar: (e: SessionRetry.Err) => boolean, vigilar: boolean) =>
+            Effect.gen(function* () {
+              ctx.currentText = undefined
+              ctx.reasoningMap = {}
+              yield* status.set(ctx.sessionID, { type: "busy" })
+              // Lazunox (3B): si el presupuesto ya estaba agotado, ni se llama al modelo.
+              if (ctx.presupuesto) ctx.agotado = Presupuesto.agotada(ctx.presupuesto.est, ctx.presupuesto.cfg)
+              let entrada = streamInput
+              let continuaciones = 0
+              while (!ctx.agotado) {
+                ctx.textoPaso = ""
+                if (input.esperarResumen) yield* input.esperarResumen
+                const flujo = llm.stream(entrada).pipe(
+                  Stream.tap((event) => {
+                    if (
+                      event.type === "tool-input-start" ||
+                      event.type === "tool-input-delta" ||
+                      event.type === "tool-input-end" ||
+                      ((event.type === "text-delta" || event.type === "reasoning-delta") && event.text.length > 0)
+                    )
+                      respuestaIniciada = true
+                    if (event.type === "tool-call" || event.type === "tool-result" || event.type === "tool-error")
+                      herramientaEnviada = true
+                    return input.esperarResumen
+                      ? Effect.andThen(input.esperarResumen, () => handleEvent(event))
+                      : handleEvent(event)
+                  }),
+                  Stream.takeUntil(() => ctx.needsCompaction || ctx.agotado !== undefined),
+                  Stream.runDrain,
+                )
+                yield* conVigia(flujo, vigilar && !respuestaIniciada && !herramientaEnviada)
+                // Lazunox (3B, P11): respuesta cortada por longitud -> continuar (máx. 2) con un mensaje fijo.
+                if (
+                  !ctx.presupuesto?.cfg.continuar ||
+                  ctx.assistantMessage.finish !== "length" ||
+                  ctx.agotado ||
+                  ctx.needsCompaction ||
+                  ctx.assistantMessage.error ||
+                  Object.keys(ctx.toolcalls).length > 0 ||
+                  continuaciones >= Presupuesto.MAX_CONTINUACIONES
+                )
+                  break
+                continuaciones++
+                const abierto = ctx.currentText as SessionV1.TextPart | undefined
+                if (abierto) {
+                  const end = Date.now()
+                  abierto.time = { start: abierto.time?.start ?? end, end }
+                  yield* session.updatePart(abierto)
+                  ctx.textoPaso += abierto.text
+                  ctx.currentText = undefined
                 }
-              }),
-            ),
-            Effect.catchCauseIf(
-              (cause) => !Cause.hasInterruptsOnly(cause),
-              (cause) => Effect.fail(Cause.squash(cause)),
-            ),
-            Effect.retry(
-              SessionRetry.policy({
-                provider: ctx.model.providerID,
-                parse,
-                stop: parar,
-                set: (info) => {
-                  return status.set(ctx.sessionID, {
-                    type: "retry",
-                    attempt: info.attempt,
-                    message: info.message,
-                    action: info.action,
-                    next: info.next,
-                  })
-                },
-              }),
-            ),
-          )
-          // Lazunox (6.10): con respaldo disponible, la cuota agotada no espera horas: se pasa al respaldo de inmediato.
-          // El segundo intento (ya con el respaldo) no vuelve a conmutar y tampoco espera por cuota.
-          yield* intento((e) => candidatos.length > 0 && Respaldo.esCuota(e, ctx.model.providerID)).pipe(
+                entrada = {
+                  ...streamInput,
+                  messages: [
+                    ...streamInput.messages,
+                    ...(ctx.textoPaso ? [{ role: "assistant" as const, content: ctx.textoPaso }] : []),
+                    { role: "user" as const, content: Presupuesto.MENSAJE_CONTINUACION },
+                  ],
+                }
+              }
+              if (ctx.agotado && ctx.presupuesto) {
+                yield* textoPresupuesto(
+                  Presupuesto.textoAgotado(ctx.presupuesto.est, ctx.presupuesto.cfg, ctx.agotado),
+                  "agotado",
+                )
+                ctx.assistantMessage.finish = "stop"
+              }
+            }).pipe(
+              Effect.onInterrupt(() =>
+                Effect.gen(function* () {
+                  aborted = true
+                  if (!ctx.assistantMessage.error) {
+                    yield* halt(new DOMException("Aborted", "AbortError"))
+                  }
+                }),
+              ),
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) => Effect.fail(Cause.squash(cause)),
+              ),
+              Effect.retry(
+                SessionRetry.policy({
+                  provider: ctx.model.providerID,
+                  parse,
+                  budget,
+                  stop: (error) => herramientaEnviada || parar(error),
+                  set: (info) => {
+                    return status.set(ctx.sessionID, {
+                      type: "retry",
+                      attempt: info.attempt,
+                      message: info.message,
+                      action: info.action,
+                      next: info.next,
+                    })
+                  },
+                }),
+              ),
+            )
+          // Solo una respuesta por turno. Agotar la cuota antes de responder no consume la lista de respaldos.
+          // Con respaldo, la cuota y el «sin respuesta» no se reintentan con el mismo modelo: se pasa directamente al respaldo.
+          const pasarYa = (e: SessionRetry.Err, provider: string) => Respaldo.esCuota(e, provider) || Respaldo.esSinRespuesta(e)
+          yield* intento((e) => candidatos.length > 0 && pasarYa(e, ctx.model.providerID), candidatos.length > 0).pipe(
             Effect.catch((e) =>
               Effect.gen(function* () {
-                const error = parse(e)
+                if (aborted || herramientaEnviada || respuestaIniciada) return yield* Effect.fail(e)
                 const original = ctx.model
-                const motivo = aborted ? undefined : Respaldo.motivoDe(error, original.providerID)
-                const otro = motivo
-                  ? candidatos.find((m) => Respaldo.admitir(m, original, consentido))
-                  : undefined
-                if (!motivo || !otro || conmutado) return yield* Effect.fail(e)
-                conmutado = true
-                yield* Effect.logWarning("respaldo de modelo", {
-                  "session.id": ctx.sessionID,
-                  de: `${original.providerID}/${original.id}`,
-                  a: `${otro.providerID}/${otro.id}`,
-                  motivo,
-                })
-                // Estado del intento caído: texto/razonamiento abiertos y llamadas a herramientas sin cerrar.
-                ctx.currentText = undefined
-                ctx.reasoningMap = {}
-                ctx.model = otro
-                ctx.assistantMessage.providerID = otro.providerID
-                ctx.assistantMessage.modelID = otro.id
-                streamInput = { ...streamInput, model: otro }
-                Respaldo.recordar(ctx.sessionID, streamInput.user.id, otro)
-                yield* intento((er) => Respaldo.esCuota(er, ctx.model.providerID))
-                yield* avisoRespaldo(original, otro, motivo)
+                const motivo = Respaldo.motivoDe(parse(e), original.providerID)
+                // Respaldo encendido pero sin candidato (o ya era el respaldo del turno): el error lo dice para que la app no mienta.
+                if (!candidatos.length)
+                  return yield* Effect.fail(
+                    motivo && configurado
+                      ? Respaldo.marcar(parse(e), enRespaldo ? "agotado" : "sin-candidatos", enRespaldo ? [ctx.model] : [])
+                      : e,
+                  )
+                if (!motivo) return yield* Effect.fail(e)
+                let ultimo = e
+                const probados: Provider.Model[] = []
+                for (const otro of candidatos.slice(0, Respaldo.MAX_MODELOS)) {
+                  if (!Respaldo.admitir(otro, original, consentido)) continue
+                  if (Respaldo.enPausa(ctx.sessionID, otro)) continue
+                  // El consentimiento permite un servicio alternativo, nunca redistribuir el turno a varios.
+                  if (ctx.model.providerID !== original.providerID && otro.providerID !== ctx.model.providerID) continue
+                  yield* Effect.logWarning("respaldo de modelo", {
+                    "session.id": ctx.sessionID,
+                    de: `${original.providerID}/${original.id}`,
+                    a: `${otro.providerID}/${otro.id}`,
+                    motivo,
+                  })
+                  ctx.model = otro
+                  ctx.assistantMessage.providerID = otro.providerID
+                  ctx.assistantMessage.modelID = otro.id
+                  streamInput = { ...streamInput, model: otro, freeOnly: true }
+                  probados.push(otro)
+                  const result = yield* intento((er) => pasarYa(er, otro.providerID), true).pipe(
+                    Effect.match({ onFailure: (error) => ({ error }), onSuccess: () => undefined }),
+                  )
+                  if (!result) {
+                    if (ctx.agotado || ctx.assistantMessage.error) return
+                    Respaldo.recordar(ctx.sessionID, streamInput.user.id, otro)
+                    return yield* avisoRespaldo(original, otro, motivo)
+                  }
+                  ultimo = result.error
+                  const error = parse(ultimo)
+                  // Se sigue con el siguiente solo si este tampoco empezó a responder (cuota, caída o sin respuesta).
+                  if (aborted || herramientaEnviada || respuestaIniciada || !Respaldo.motivoDe(error, otro.providerID)) break
+                  Respaldo.pausar(ctx.sessionID, otro, error)
+                }
+                return yield* Effect.fail(
+                  probados.length ? Respaldo.marcar(parse(ultimo), "agotado", probados) : parse(ultimo),
+                )
               }),
             ),
             Effect.catch(halt),

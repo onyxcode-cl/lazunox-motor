@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { pathToFileURL } from "url"
-import { define } from "../internal"
+import { define } from "../definition"
 import { Npm } from "../../npm"
 
 export const DynamicProviderPlugin = define({

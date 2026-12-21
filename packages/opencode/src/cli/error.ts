@@ -47,7 +47,7 @@ export function FormatError(input: unknown): string | undefined {
   // MCPFailed: { name: string }
   if (NamedError.hasName(input, "MCPFailed")) {
     const data = isRecord(input) && isRecord(input.data) ? stringField(input.data, "name") : undefined
-    return `MCP server "${data}" failed. Note, opencode does not support MCP authentication yet.`
+    return `Lazunox Motor could not connect to MCP server "${data}". Check the connection and authentication settings.`
   }
 
   // AccountServiceError, AccountTransportError: TaggedErrorClass

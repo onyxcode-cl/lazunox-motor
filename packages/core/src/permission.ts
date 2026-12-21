@@ -9,6 +9,7 @@ import { AgentV2 } from "./agent"
 import { SessionV2 } from "./session"
 import { SessionStore } from "./session/store"
 import { Wildcard } from "./util/wildcard"
+import { ShellRules } from "./permission/shell-rules"
 import { PermissionSaved } from "./permission/saved"
 
 export { Effect, Rule, Ruleset } from "@opencode-ai/schema/permission"
@@ -46,6 +47,7 @@ export const ReplyInput = Schema.Struct({
   requestID: ID,
   reply: Reply,
   message: Schema.String.pipe(Schema.optional),
+  rules: Schema.Array(Schema.String).pipe(Schema.optional),
 }).annotate({ identifier: "PermissionV2.ReplyInput" })
 export type ReplyInput = typeof ReplyInput.Type
 
@@ -61,7 +63,11 @@ export class DeclinedError extends Schema.TaggedErrorClass<DeclinedError>()("Per
 
 export class CorrectedError extends Schema.TaggedErrorClass<CorrectedError>()("PermissionV2.CorrectedError", {
   feedback: Schema.String,
-}) {}
+}) {
+  override get message() {
+    return this.feedback
+  }
+}
 
 export class BlockedError extends Schema.TaggedErrorClass<BlockedError>()("PermissionV2.BlockedError", {
   rules: Permission.Ruleset,
@@ -69,6 +75,10 @@ export class BlockedError extends Schema.TaggedErrorClass<BlockedError>()("Permi
 
 export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("PermissionV2.NotFoundError", {
   requestID: ID,
+}) {}
+
+export class InvalidRulesError extends Schema.TaggedErrorClass<InvalidRulesError>()("PermissionV2.InvalidRulesError", {
+  message: Schema.String,
 }) {}
 
 export type Error = BlockedError | CorrectedError
@@ -92,7 +102,7 @@ export function merge(...rulesets: Permission.Ruleset[]): Permission.Ruleset {
 export interface Interface {
   readonly ask: (input: AssertInput) => EffectRuntime.Effect<AskResult, SessionV2.NotFoundError>
   readonly assert: (input: AssertInput) => EffectRuntime.Effect<void, Error | SessionV2.NotFoundError>
-  readonly reply: (input: ReplyInput) => EffectRuntime.Effect<void, NotFoundError>
+  readonly reply: (input: ReplyInput) => EffectRuntime.Effect<void, NotFoundError | InvalidRulesError>
   readonly get: (id: ID) => EffectRuntime.Effect<Request | undefined>
   readonly forSession: (sessionID: SessionV2.ID) => EffectRuntime.Effect<ReadonlyArray<Request>>
   readonly list: () => EffectRuntime.Effect<ReadonlyArray<Request>>
@@ -155,8 +165,16 @@ const layer = Layer.effect(
     const evaluateInput = EffectRuntime.fnUntraced(function* (input: AssertInput) {
       const rules = yield* configured(input.sessionID, input.agent)
       if (denied(input, rules)) return { effect: "deny" as const, rules }
-      const all = [...rules, ...(yield* savedRules())]
+      const all = [...rules, ...(input.metadata?.unparsed === true ? [] : yield* savedRules())]
       const effects = input.resources.map((resource) => evaluate(input.action, resource, all).effect)
+      if (input.action === "bash" && Array.isArray(input.metadata?.externalDirectories)) {
+        for (const directory of input.metadata.externalDirectories) {
+          if (typeof directory !== "string") continue
+          const outside = evaluate("external_directory", directory.replaceAll("\\", "/") + "/*", rules)
+          if (outside.effect === "deny") return { effect: "deny" as const, rules }
+          if (outside.effect === "ask") effects.push("ask")
+        }
+      }
       const effect: Permission.Effect = effects.includes("deny") ? "deny" : effects.includes("ask") ? "ask" : "allow"
       return { effect, rules: all }
     })
@@ -167,7 +185,7 @@ const layer = Layer.effect(
         sessionID: input.sessionID,
         action: input.action,
         resources: input.resources,
-        save: input.save,
+        save: input.action === "bash" && input.save ? ShellRules.selected(input.save) : input.save,
         metadata: input.metadata,
         source: input.source,
       }
@@ -222,6 +240,15 @@ const layer = Layer.effect(
         EffectRuntime.gen(function* () {
           const existing = pending.get(input.requestID)
           if (!existing) return yield* new NotFoundError({ requestID: input.requestID })
+          if (
+            input.reply === "always" &&
+            input.rules &&
+            existing.request.action === "bash" &&
+            input.rules.some((rule) => !existing.request.save?.includes(rule) || !ShellRules.valid(rule))
+          )
+            return yield* new InvalidRulesError({
+              message: "Rules must be a subset of the suggested non-banned prefixes.",
+            })
           yield* events.publish(Event.Replied, {
             sessionID: existing.request.sessionID,
             requestID: existing.request.id,
@@ -231,19 +258,9 @@ const layer = Layer.effect(
           if (input.reply === "reject") {
             yield* Deferred.fail(
               existing.deferred,
-              input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
+              new CorrectedError({ feedback: input.message?.trim() || "La persona no aprobó esta acción." }),
             )
             pending.delete(input.requestID)
-            for (const [id, item] of pending) {
-              if (item.request.sessionID !== existing.request.sessionID) continue
-              yield* events.publish(Event.Replied, {
-                sessionID: item.request.sessionID,
-                requestID: item.request.id,
-                reply: "reject",
-              })
-              yield* Deferred.fail(item.deferred, new DeclinedError())
-              pending.delete(id)
-            }
             return
           }
 
@@ -251,28 +268,27 @@ const layer = Layer.effect(
             yield* saved.add({
               projectID: location.project.id,
               action: existing.request.action,
-              resources: existing.request.save,
+              resources:
+                existing.request.action === "bash"
+                  ? ShellRules.selected(existing.request.save, input.rules)
+                  : existing.request.save,
             })
           }
           yield* Deferred.succeed(existing.deferred, undefined)
           pending.delete(input.requestID)
           if (input.reply !== "always" || !existing.request.save?.length) return
 
-          const rememberedRules = yield* savedRules()
           for (const [id, item] of pending) {
-            const input = { ...item.request }
-            const rules = yield* configured(item.request.sessionID, item.agent).pipe(
-              EffectRuntime.catchTag("Session.NotFoundError", () => EffectRuntime.succeed(undefined)),
-            )
-            if (!rules) continue
-            if (denied(input, rules)) continue
-            const effective = [...rules, ...rememberedRules]
             if (
-              !item.request.resources.every(
-                (resource) => evaluate(item.request.action, resource, effective).effect === "allow",
-              )
+              item.request.action === "bash" &&
+              Array.isArray(item.request.metadata?.externalDirectories) &&
+              item.request.metadata.externalDirectories.length
             )
               continue
+            const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
+              EffectRuntime.catchTag("Session.NotFoundError", () => EffectRuntime.succeed(undefined)),
+            )
+            if (result?.effect !== "allow") continue
             yield* events.publish(Event.Replied, {
               sessionID: item.request.sessionID,
               requestID: item.request.id,

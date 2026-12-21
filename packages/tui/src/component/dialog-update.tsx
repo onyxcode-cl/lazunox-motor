@@ -66,7 +66,13 @@ export function DialogUpdate(props: {
     }
     if (current.type === "installed") return [close, { label: "Restart", run: props.restart }]
     if (!next) return [close]
-    return [close, { label: next.type === "major" ? "Upgrade" : "Update", run: () => props.install(next) }]
+    return [
+      close,
+      {
+        label: next.type === "major" ? "Install upstream OpenCode 2.0" : "Install upstream update",
+        run: () => props.install(next),
+      },
+    ]
   })
 
   createEffect(() => setActive(Math.max(0, buttons().length - 1)))
@@ -91,10 +97,10 @@ export function DialogUpdate(props: {
       <box flexDirection="row" justifyContent="space-between">
         <text attributes={TextAttributes.BOLD} fg={theme.text}>
           {state().type === "installing"
-            ? "Updating OpenCode"
+            ? "Installing upstream OpenCode"
             : state().type === "available" || state().type === "major" || state().type === "failed"
-              ? "Update available"
-              : "Update"}
+              ? "Upstream OpenCode release"
+              : "Upstream OpenCode releases"}
         </text>
         <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
           esc
@@ -105,19 +111,19 @@ export function DialogUpdate(props: {
           {(current) => (
             <Switch>
               <Match when={current.type === "checking"}>
-                <Spinner color={theme.text}>Checking for updates…</Spinner>
+                <Spinner color={theme.text}>Checking for upstream releases…</Spinner>
               </Match>
               <Match when={current.type === "available"}>
                 <text fg={theme.textMuted} wrapMode="word">
-                  An update is available. After installing, you'll be prompted to restart OpenCode.
+                  An upstream OpenCode release is available. The Lazunox application manages Lazunox Motor updates.
                 </text>
               </Match>
               <Match when={current.type === "installing" && current} keyed>
                 {(installing) => (
                   <Spinner color={theme.text}>
                     {installing.target.type === "major"
-                      ? "Installing OpenCode 2.0…"
-                      : `Installing OpenCode ${installing.target.version}…`}
+                      ? "Installing upstream OpenCode 2.0…"
+                      : `Installing upstream OpenCode ${installing.target.version}…`}
                   </Spinner>
                 )}
               </Match>
@@ -125,8 +131,8 @@ export function DialogUpdate(props: {
                 {(installed) => (
                   <text fg={theme.textMuted} wrapMode="word">
                     {installed.target.type === "major"
-                      ? "Update successful! A restart is required. Run `opencode` to start OpenCode 2.0."
-                      : "Update successful! A restart is required."}
+                      ? "Upstream OpenCode 2.0 is installed. A restart is required."
+                      : "The upstream OpenCode release is installed. A restart is required."}
                   </text>
                 )}
               </Match>
@@ -134,7 +140,7 @@ export function DialogUpdate(props: {
                 <box gap={1}>
                   <box>
                     <text fg={theme.textMuted} wrapMode="word">
-                      OpenCode 2.0 is the next major release.
+                      OpenCode 2.0 is a separate upstream release. The Lazunox application manages Lazunox Motor updates.
                     </text>
                     <text
                       fg={theme.textMuted}
@@ -143,7 +149,7 @@ export function DialogUpdate(props: {
                         openUrl(V2_ANNOUNCEMENT_URL).catch(() => {})
                       }}
                     >
-                      Read more about it:{" "}
+                      Upstream release notes{" "}
                       <a href={V2_ANNOUNCEMENT_URL} style={{ fg: theme.primary }}>
                         {V2_ANNOUNCEMENT_URL}
                       </a>

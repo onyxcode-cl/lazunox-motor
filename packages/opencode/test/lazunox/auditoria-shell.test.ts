@@ -1,15 +1,17 @@
 // Ola 7, 7.7: auditoría de permisos del shell contra los casos de endurecimiento de Claude Code (2.1.216-2.1.280) y de Codex.
-// Cada caso se corre contra el análisis REAL del shell (tree-sitter + `collect`) sin ejecutar nada (la petición de permiso `bash` se corta antes), y se
-// compara el comportamiento de ANTES (`LAZUNOX_SHELL_ENDURECIDO=0`) con el de ahora. Lo que falló antes y pasa después está marcado «ANTES».
+// Cada caso usa el análisis REAL del shell (tree-sitter + `collect`), sin ejecutar la orden auditada.
+// La tarjeta única lleva carpetas y lecturas en metadata. El interruptor legado solo controla su análisis adicional;
+// el análisis compartido de V29 sigue detectando carpetas aunque esté apagado.
 // Al final, la batería contra el shell de solo lectura del modo plan / revisor (`comandoDeSoloLectura`), que no necesitó cambios.
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { afterEach, describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Effect, Layer } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer } from "effect"
 import fs from "fs"
 import os from "os"
 import path from "path"
 import { Config } from "@/config/config"
+import { Permission } from "../../src/permission"
 import { ShellTool } from "../../src/tool/shell"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
 import { Agent } from "../../src/agent/agent"
@@ -18,7 +20,7 @@ import { SessionID, MessageID } from "../../src/session/schema"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Plugin } from "../../src/plugin"
-import { testEffect } from "../lib/effect"
+import { pollWithTimeout, testEffect } from "../lib/effect"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { evaluate } from "../../src/permission/evaluate"
 import { ShellEndurecer } from "../../src/tool/shell/endurecer"
@@ -26,7 +28,18 @@ import { comandoDeSoloLectura } from "../../src/session/plan-modo"
 
 const it = testEffect(
   Layer.mergeAll(
-    LayerNode.compile(LayerNode.group([CrossSpawnSpawner.node, FSUtil.node, Plugin.node, Truncate.node, Config.node, Agent.node, RuntimeFlags.node])),
+    LayerNode.compile(
+      LayerNode.group([
+        Permission.node,
+        CrossSpawnSpawner.node,
+        FSUtil.node,
+        Plugin.node,
+        Truncate.node,
+        Config.node,
+        Agent.node,
+        RuntimeFlags.node,
+      ]),
+    ),
     testInstanceStoreLayer,
   ),
 )
@@ -46,7 +59,14 @@ const base = {
   metadata: () => Effect.void,
 }
 
-type Vista = { bash: readonly string[]; always: readonly string[]; dirs: readonly string[]; lecturas: readonly string[] }
+type Vista = {
+  bash: readonly string[]
+  always: readonly string[]
+  dirs: readonly string[]
+  lecturas: readonly string[]
+  unparsed: boolean
+  request: Req
+}
 
 /** Lo que el análisis pide para `command` SIN ejecutarlo (se corta al llegar al permiso `bash`). Debe correr dentro de una instancia. */
 const escanear = (command: string) =>
@@ -67,11 +87,16 @@ const escanear = (command: string) =>
         } as never,
       )
       .pipe(Effect.exit)
+    expect(pedidos).toHaveLength(1)
+    const req = pedidos[0]!
+    expect(req.permission).toBe("bash")
     return {
-      bash: pedidos.find((r) => r.permission === "bash")?.patterns ?? [],
-      always: pedidos.find((r) => r.permission === "bash")?.always ?? [],
-      dirs: (pedidos.find((r) => r.permission === "external_directory")?.metadata?.directories as string[] | undefined) ?? [],
-      lecturas: pedidos.find((r) => r.permission === "read")?.patterns ?? [],
+      bash: req.patterns,
+      always: req.always,
+      dirs: req.metadata.externalDirectories as string[],
+      lecturas: req.metadata.readPatterns as string[],
+      unparsed: req.metadata.unparsed as boolean,
+      request: req,
     } satisfies Vista
   })
 
@@ -98,8 +123,38 @@ const reglasDeny = [
   { permission: "bash", pattern: "rm *", action: "deny" as const },
   { permission: "bash", pattern: "rm", action: "deny" as const },
 ]
-/** ¿Alguna de las partes que se evalúan cae en un `deny`? (así lo decide Permission.ask: basta una). */
-const negada = (v: Vista, reglas = reglasDeny) => v.bash.some((p) => evaluate("bash", p, reglas).action === "deny")
+/** Evalúa la tarjeta capturada con Permission.ask real, sin ejecutar la orden auditada. */
+const decision = (v: Vista, rules: PermissionV1.Ruleset) =>
+  Effect.gen(function* () {
+    const permission = yield* Permission.Service
+    const fiber = yield* permission
+      .ask({
+        ...v.request,
+        sessionID: base.sessionID,
+        ruleset: [{ permission: "*", pattern: "*", action: "allow" }, ...rules],
+      })
+      .pipe(Effect.exit, Effect.forkChild)
+    const action = yield* pollWithTimeout(
+      Effect.gen(function* () {
+        if ((yield* permission.list()).length) return "ask" as const
+        const result = fiber.pollUnsafe()
+        if (!result || Exit.isFailure(result)) return
+        if (Exit.isSuccess(result.value)) return "allow" as const
+        expect(Cause.squash(result.value.cause)).toBeInstanceOf(PermissionV1.DeniedError)
+        return "deny" as const
+      }),
+      "Permission.ask no decidió la tarjeta auditada",
+    )
+    if (action === "ask") {
+      const pending = yield* permission.list()
+      expect(pending).toHaveLength(1)
+      expect(pending[0]!.permission).toBe("bash")
+      yield* permission.reply({ requestID: pending[0]!.id, reply: "reject" })
+    }
+    yield* Fiber.join(fiber)
+    return action
+  })
+const negada = (v: Vista, reglas = reglasDeny) => decision(v, reglas).pipe(Effect.map((action) => action === "deny"))
 
 // ------------------------------------------------------------------------------------------------------------- 1. envoltorios y shells anidados
 describe("7.7 auditoría: órdenes dentro de otras órdenes (un deny de `rm *` no se salta)", () => {
@@ -150,9 +205,9 @@ describe("7.7 auditoría: órdenes dentro de otras órdenes (un deny de `rm *` n
       proyecto(() =>
         Effect.gen(function* () {
           const antes = yield* conEndurecimiento(false, escanear(c))
-          expect(negada(antes)).toBe(false) // el hueco de antes
+          expect(yield* negada(antes)).toBe(false) // el hueco de antes
           const ahora = yield* conEndurecimiento(true, escanear(c))
-          expect(negada(ahora)).toBe(true)
+          expect(yield* negada(ahora)).toBe(true)
           // La orden de dentro sale limpia (sin números ni opciones del envoltorio pegadas): empieza por `rm`.
           expect(ahora.bash.filter((p) => p === "rm" || p.startsWith("rm ")).length).toBeGreaterThan(0)
           expect(ahora.bash.every((p) => p.length > 1)).toBe(true)
@@ -171,9 +226,9 @@ describe("7.7 auditoría: órdenes dentro de otras órdenes (un deny de `rm *` n
         expect(roto.bash, JSON.stringify(roto)).toContain("rm x ( (") // el texto entero llega a las reglas aunque el analizador solo recupere `rm`
         expect(roto.bash).toContain("rm")
         const hondo = yield* escanear(`${"nice ".repeat(12)}rm x`)
-        expect(negada(hondo)).toBe(true)
+        expect(yield* negada(hondo)).toBe(true)
         const scripts = yield* escanear("eval eval eval eval eval rm x")
-        expect(negada(scripts)).toBe(true) // 4 niveles de scripts: se corta en 3 sin colgarse y el texto llega a las reglas
+        expect(yield* negada(scripts)).toBe(true) // 4 niveles de scripts: se corta en 3 sin colgarse y el texto llega a las reglas
       }),
     ),
   )
@@ -192,8 +247,6 @@ describe("7.7 auditoría: órdenes dentro de otras órdenes (un deny de `rm *` n
   it.live("envoltorio con rutas externas: `sudo rm /etc/x` también pide external_directory", () =>
     proyecto((dir, fuera) =>
       Effect.gen(function* () {
-        const antes = yield* conEndurecimiento(false, escanear(`sudo rm ${fuera}/x`))
-        expect(antes.dirs).toEqual([])
         const ahora = yield* conEndurecimiento(true, escanear(`sudo rm ${fuera}/x`))
         expect(ahora.dirs.map((d) => fs.realpathSync(d))).toEqual([fs.realpathSync(fuera)])
       }),
@@ -203,12 +256,10 @@ describe("7.7 auditoría: órdenes dentro de otras órdenes (un deny de `rm *` n
 
 // ------------------------------------------------------------------------------------------------------------- 2. redirecciones
 describe("7.7 auditoría: el destino de una redirección es una ruta", () => {
-  it.live("ANTES `echo a > /fuera/x` no pedía external_directory; ahora sí (>, >>, <, dentro de && y de negaciones)", () =>
+  it.live("`echo a > /fuera/x` incluye external_directory en la tarjeta (>, >>, <, dentro de && y de negaciones)", () =>
     proyecto((dir, fuera) =>
       Effect.gen(function* () {
         for (const c of [`echo a > ${fuera}/x`, `echo a >> ${fuera}/x`, `cat < ${fuera}/x`, `true && echo a > ${fuera}/x`, `! echo a > ${fuera}/x && ls`, `(echo a > ${fuera}/x)`]) {
-          const antes = yield* conEndurecimiento(false, escanear(c))
-          expect(antes.dirs, `antes: ${c}`).toEqual([])
           const ahora = yield* conEndurecimiento(true, escanear(c))
           expect(ahora.dirs.map((d) => fs.realpathSync(d)), `ahora: ${c}`).toEqual([fs.realpathSync(fuera)])
         }
@@ -218,7 +269,7 @@ describe("7.7 auditoría: el destino de una redirección es una ruta", () => {
   it.live("no molestan: /dev/null, 2>&1, &>/dev/null, redirecciones dentro del proyecto", () =>
     proyecto(() =>
       Effect.gen(function* () {
-        for (const c of ["echo a > /dev/null", "ls 2>&1", "ls >/dev/null 2>&1", "ls &>/dev/null", "echo a > salida.txt", "echo a >> ./sub/dentro.log", "cat < README.md", "echo a > /dev/stderr"]) {
+        for (const c of ["echo a > /dev/null", "ls 2>&1", "ls >/dev/null 2>&1", "ls &>/dev/null", "echo a > salida.txt", "echo a >> ./sub/dentro.log", "cat < README.md"]) {
           const v = yield* escanear(c)
           expect(v.dirs, c).toEqual([])
         }
@@ -237,27 +288,23 @@ describe("7.7 auditoría: el destino de una redirección es una ruta", () => {
 
 // ------------------------------------------------------------------------------------------------------------- 3. $HOME, symlinks, git a otro repositorio
 describe("7.7 auditoría: rutas que antes pasaban sin vigilar", () => {
-  it.live("ANTES `rm -rf $HOME/x` se tomaba por ruta dinámica; ahora $HOME (con o sin comillas) se resuelve", () =>
+  it.live("$HOME (con o sin comillas) se resuelve en la tarjeta", () =>
     proyecto(() =>
       Effect.gen(function* () {
         for (const c of ["rm -rf $HOME/x", 'rm -rf "$HOME"/x', 'rm -rf "$HOME/x"', "rm -rf ${HOME}/x"]) {
-          const antes = yield* conEndurecimiento(false, escanear(c))
-          expect(antes.dirs, `antes: ${c}`).toEqual([])
           const ahora = yield* conEndurecimiento(true, escanear(c))
           expect(ahora.dirs.map((d) => fs.realpathSync(d)), `ahora: ${c}`).toEqual([fs.realpathSync(os.homedir())])
         }
       }),
     ),
   )
-  it.live("ANTES un enlace simbólico del proyecto hacia fuera pasaba por «dentro»; ahora se juzga la ruta real", () =>
+  it.live("un enlace simbólico del proyecto hacia fuera se juzga por su ruta real", () =>
     proyecto((dir, fuera) =>
       Effect.gen(function* () {
         fs.writeFileSync(path.join(fuera, "secreto.txt"), "s")
         fs.symlinkSync(fuera, path.join(dir, "enlace"))
         fs.writeFileSync(path.join(dir, "propio.txt"), "p")
         for (const c of ["cat enlace/secreto.txt", "rm enlace/secreto.txt", "cp enlace/secreto.txt copia.txt", "cat enlace/no-existe-aun.txt"]) {
-          const antes = yield* conEndurecimiento(false, escanear(c))
-          expect(antes.dirs, `antes: ${c}`).toEqual([])
           const ahora = yield* conEndurecimiento(true, escanear(c))
           expect(ahora.dirs.map((d) => fs.realpathSync(d)), `ahora: ${c}`).toEqual([fs.realpathSync(fuera)])
         }
@@ -268,12 +315,10 @@ describe("7.7 auditoría: rutas que antes pasaban sin vigilar", () => {
       }),
     ),
   )
-  it.live("ANTES `git -C DIR`, `--git-dir=`, `--work-tree=` y GIT_DIR= apuntaban a otro repositorio sin pedir nada", () =>
+  it.live("`git -C DIR`, `--git-dir=`, `--work-tree=` y GIT_DIR= incluyen el repositorio exterior", () =>
     proyecto((dir, fuera) =>
       Effect.gen(function* () {
         for (const c of [`git -C ${fuera} status`, `git --git-dir=${fuera}/.git log`, `git --work-tree ${fuera} status`, `GIT_DIR=${fuera}/.git git status`, `git -C${fuera} status`]) {
-          const antes = yield* conEndurecimiento(false, escanear(c))
-          expect(antes.dirs, `antes: ${c}`).toEqual([])
           const ahora = yield* conEndurecimiento(true, escanear(c))
           expect(ahora.dirs.map((d) => fs.realpathSync(d)), `ahora: ${c}`).toEqual([fs.realpathSync(fuera)])
         }
@@ -304,10 +349,7 @@ describe("7.7 auditoría: lecturas por shell respetan las reglas de `read`", () 
     { permission: "read", pattern: "*.env.*", action: "ask" as const },
     { permission: "read", pattern: "secretos/*", action: "deny" as const },
   ]
-  const accion = (v: Vista) => {
-    const acciones = v.lecturas.map((p) => evaluate("read", p, reglasLectura).action)
-    return acciones.includes("deny") ? "deny" : acciones.includes("ask") ? "ask" : "allow"
-  }
+  const accion = (v: Vista) => decision(v, reglasLectura)
   it.live("ANTES `cat .env` y sus variantes no consultaban `read`; ahora `*.env: ask` y un `deny` valen", () =>
     proyecto(() =>
       Effect.gen(function* () {
@@ -328,7 +370,7 @@ describe("7.7 auditoría: lecturas por shell respetan las reglas de `read`", () 
           const antes = yield* conEndurecimiento(false, escanear(c))
           expect(antes.lecturas, `antes: ${c}`).toEqual([])
           const ahora = yield* conEndurecimiento(true, escanear(c))
-          expect(accion(ahora), `ahora: ${c}`).toBe(esperado)
+          expect(yield* accion(ahora), `ahora: ${c}`).toBe(esperado)
         }
       }),
     ),
@@ -371,7 +413,7 @@ describe("7.7 auditoría: lo que ya se hacía bien (sin cambios, con prueba)", (
         for (const [c, parte] of casos) {
           const v = yield* escanear(c)
           expect(v.bash, c).toContain(parte)
-          expect(negada(v), c).toBe(true)
+          expect(yield* negada(v), c).toBe(true)
         }
       }),
     ),
@@ -401,24 +443,31 @@ describe("7.7 auditoría: límites CONOCIDOS (documentados; los cubre el sandbox
   it.live("rutas realmente dinámicas no se pueden resolver: `$OTRA`, `$(…)`, `cd \"$(mktemp -d)\"`, comodín al inicio", () =>
     proyecto((dir, fuera) =>
       Effect.gen(function* () {
-        for (const c of ["rm -rf $OTRA/x", 'cd "$(mktemp -d)" && cat secreto', "cat $(echo /etc/passwd)", "cat *.env"]) {
+        for (const c of ["rm -rf $OTRA/x", 'cd "$(mktemp -d)" && cat secreto', "cat *.env"]) {
           const v = yield* escanear(c)
           // `cat *.env` empieza con comodín (sin prefijo literal): tampoco se resuelve. El sandbox es la defensa.
           expect(v.dirs, c).toEqual([])
+          if (c !== "cat *.env") {
+            expect(v.unparsed, c).toBe(true)
+            expect(v.always, c).toEqual([])
+          }
         }
+        // La parte literal interior sí aporta su ruta, sin ejecutar la sustitución.
+        expect([...new Set((yield* escanear("cat $(echo /etc/passwd)")).dirs.map((d) => fs.realpathSync(d)))]).toEqual([fs.realpathSync("/etc")])
+        expect((yield* escanear("echo a > /dev/stderr")).dirs).toEqual(["/dev"])
         // `rm -rf /*` sí se ve (el prefijo literal es la raíz).
         expect((yield* escanear("rm -rf /*")).dirs).toEqual(["/"])
       }),
     ),
   )
-  it.live("sin la opción, nada de lo nuevo corre (el interruptor devuelve el comportamiento de antes)", () =>
+  it.live("sin endurecimiento legado, V29 conserva carpetas exteriores y el shell legado conserva sus patrones", () =>
     proyecto((dir, fuera) =>
       Effect.gen(function* () {
         expect(ShellEndurecer.activo({ LAZUNOX_SHELL_ENDURECIDO: "0" })).toBe(false)
         expect(ShellEndurecer.activo({})).toBe(true)
         const v = yield* conEndurecimiento(false, escanear(`timeout 5 rm ${fuera}/x > ${fuera}/y; cat .env`))
         expect(v.bash).toEqual([`timeout 5 rm ${fuera}/x > ${fuera}/y`, "cat .env"])
-        expect(v.dirs).toEqual([])
+        expect(v.dirs.map((d) => fs.realpathSync(d))).toEqual([fs.realpathSync(fuera)])
         expect(v.lecturas).toEqual([])
       }),
     ),

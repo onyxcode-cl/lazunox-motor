@@ -125,7 +125,10 @@
     "venice-ai-sdk-provider": "2.1.1",
     "which": "6.0.1",
     "xdg-basedir": "5.1.0",
-    "zod": "catalog:"
+    "zod": "catalog:",
+    "web-tree-sitter": "0.25.10",
+    "tree-sitter-bash": "0.25.0",
+    "tree-sitter-powershell": "0.25.10"
   },
   "overrides": {
     "drizzle-orm": "catalog:"

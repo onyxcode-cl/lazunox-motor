@@ -20,7 +20,10 @@ afterEach(() => {
 
 /** Respuesta que termina sin ningún texto. */
 const vacia = () => () =>
-  Stream.make(LLMEvent.stepFinish({ index: 0, reason: "stop", usage: usage() }), LLMEvent.finish({ reason: "stop", usage: usage() }))
+  Stream.make(
+    LLMEvent.stepFinish({ index: 0, reason: "stop", usage: usage() }),
+    LLMEvent.finish({ reason: "stop", usage: usage() }),
+  )
 
 /** Respuesta con texto cortada por el límite de salida. */
 const cortadaPorLongitud = (text: string) => () =>
@@ -34,7 +37,13 @@ const cortadaPorLongitud = (text: string) => () =>
 
 /** El proveedor rechaza la petición por tamaño (413). */
 const desborda = () => () => {
-  throw new APICallError({ message: "prompt is too long: 300000 tokens > 200000 maximum", url: "http://x", requestBodyValues: {}, statusCode: 413, responseBody: "{}" })
+  throw new APICallError({
+    message: "prompt is too long: 300000 tokens > 200000 maximum",
+    url: "http://x",
+    requestBodyValues: {},
+    statusCode: 413,
+    responseBody: "{}",
+  })
 }
 
 const compactar = (sessionID: any) =>
@@ -43,7 +52,12 @@ const compactar = (sessionID: any) =>
     yield* SessionCompaction.use.create({ sessionID, agent: "build", model, auto: false })
     const msgs = yield* ssn.messages({ sessionID })
     const parent = msgs.at(-1)!
-    const res = yield* SessionCompaction.use.process({ parentID: parent.info.id, messages: msgs, sessionID, auto: false })
+    const res = yield* SessionCompaction.use.process({
+      parentID: parent.info.id,
+      messages: msgs,
+      sessionID,
+      auto: false,
+    })
     const despues = yield* ssn.messages({ sessionID })
     const resumenes = despues.filter((m) => m.info.role === "assistant" && (m.info as any).summary)
     // Lo que vería el modelo en el turno siguiente.
@@ -62,7 +76,11 @@ const sesion = (turnos = 3, relleno = "") =>
     return session
   })
 
-const textoDe = (m: any) => m.parts.filter((p: any) => p.type === "text").map((p: any) => p.text).join("")
+const textoDe = (m: any) =>
+  m.parts
+    .filter((p: any) => p.type === "text")
+    .map((p: any) => p.text)
+    .join("")
 
 describe("7.9 compactación: casos de borde", () => {
   itCompaction.instance(
@@ -127,10 +145,12 @@ describe("7.9 compactación: casos de borde", () => {
         const { res, resumenes, visibles } = yield* compactar(session.id)
         expect(res).toBe("continue")
         expect(stub.peticiones.length).toBe(2)
-        // La segunda petición lleva menos conversación que la primera y ya no incluye lo más antiguo.
+        // Se conserva el primer pedido y el más reciente y se marca lo que no cupo en el reintento.
         expect(plano(stub.peticiones[1]!).length).toBeLessThan(plano(stub.peticiones[0]!).length)
         expect(plano(stub.peticiones[0]!)).toContain("TURNO-1")
-        expect(plano(stub.peticiones[1]!)).not.toContain("TURNO-1 ")
+        expect(plano(stub.peticiones[1]!)).toContain("TURNO-1 ")
+        expect(plano(stub.peticiones[1]!)).toContain("[Omitted:")
+        expect(plano(stub.peticiones[1]!)).toContain("TURNO-8 ")
         // Queda UN solo resumen válido (el del primer intento se retira).
         expect(resumenes).toHaveLength(1)
         expect(textoDe(resumenes[0])).toContain("## Objective")

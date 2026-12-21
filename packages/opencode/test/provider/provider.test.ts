@@ -15,6 +15,9 @@ import { Config } from "@/config/config"
 import { Env } from "../../src/env"
 import { Plugin } from "../../src/plugin/index"
 import { Provider } from "@/provider/provider"
+import { destinoGratis, rutaGratis } from "@/provider/free"
+import { rutaProveedorGratis } from "@/provider/proxy-overdrive"
+import { admitir } from "@/session/respaldo"
 
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Filesystem } from "@/util/filesystem"
@@ -723,6 +726,66 @@ it.instance("getSmallModel prefers Gemini for Google Vertex", () =>
 )
 
 it.instance(
+  "getSmallModel protege al modelo gratuito aunque haya candidatos más recientes con cargos o sin precio",
+  Effect.gen(function* () {
+    const id = ProviderV2.ID.make("test-provider")
+    const free = yield* Provider.use.getSmallModel(id, ModelV2.ID.make("principal"))
+    expect(free?.id).toBe(ModelV2.ID.make("gratis"))
+    const paid = yield* Provider.use.getSmallModel(id, ModelV2.ID.make("pago"))
+    expect(paid?.id).toBe(ModelV2.ID.make("pago"))
+  }),
+  {
+    config: {
+      provider: {
+        "test-provider": {
+          npm: "@ai-sdk/openai-compatible",
+          models: {
+            principal: { cost: { input: 0, output: 0 } },
+            gratis: { family: "gemini-flash", release_date: "2025-01-01", cost: { input: 0, output: 0 } },
+            desconocido: { family: "gemini-flash", release_date: "2026-01-01" },
+            pago: { family: "gemini-flash", release_date: "2026-06-01", cost: { input: 0, output: 0, cache_write: 1 } },
+          },
+          options: { apiKey: "test-key" },
+        },
+      },
+    },
+  },
+)
+
+for (const small_model of ["test-provider/pago", "test-provider/desconocido", "otro/gratis"]) {
+  it.instance(
+    `getSmallModel no selecciona ${small_model} como auxiliar automático de una sesión gratuita`,
+    Effect.gen(function* () {
+      const id = ProviderV2.ID.make("test-provider")
+      expect(yield* Provider.use.getSmallModel(id, ModelV2.ID.make("principal"))).toBeUndefined()
+      expect(yield* Provider.use.getSmallModel(id, ModelV2.ID.make("retirado"))).toBeUndefined()
+      expect(yield* Provider.use.getSmallModel(id)).toBeDefined()
+    }),
+    {
+      config: {
+        small_model,
+        provider: {
+          "test-provider": {
+            npm: "@ai-sdk/openai-compatible",
+            models: {
+              principal: { cost: { input: 0, output: 0 } },
+              desconocido: {},
+              pago: { cost: { input: 1, output: 0 } },
+            },
+            options: { apiKey: "test-key" },
+          },
+          otro: {
+            npm: "@ai-sdk/openai-compatible",
+            models: { gratis: { cost: { input: 0, output: 0 } } },
+            options: { apiKey: "test-key" },
+          },
+        },
+      },
+    },
+  )
+}
+
+it.instance(
   "getSmallModel selects the latest model in the preferred family",
   Effect.gen(function* () {
     const model = yield* Provider.use.getSmallModel(ProviderV2.ID.make("test-provider"))
@@ -1168,6 +1231,154 @@ it.instance(
           env: ["SINGLE_ENV_KEY"],
           models: { "model-1": { name: "Model 1", tool_call: true, limit: { context: 8000, output: 2000 } } },
           options: { baseURL: "https://api.example.com/v1" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "solo gratis admite únicamente el proxy de Overdrive entregado al arrancar en macOS y WSL",
+  Effect.gen(function* () {
+    const key = "sandboxed-placeholder-0123456789abcdef"
+    const baseURL = "http://127.0.0.1:49152/" + "Ab_-".repeat(8)
+    const config = (options: Record<string, unknown>) => JSON.stringify({ provider: { openrouter: { options } } })
+    const env = {
+      OPENCODE_SERVER_USERNAME: "tasks",
+      LAZUNOX_TASKS_FOLDER: "/Users/test/proyecto",
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      OPENCODE_AUTH_CONTENT: JSON.stringify({ openrouter: { type: "api", key } }),
+      OPENCODE_CONFIG_CONTENT: config({ baseURL }),
+    }
+    yield* setProcessEnv("OPENCODE_AUTH_CONTENT", env.OPENCODE_AUTH_CONTENT)
+    yield* setProcessEnv("OPENCODE_CONFIG_CONTENT", env.OPENCODE_CONFIG_CONTENT)
+    const provider = yield* Provider.Service
+    const router = yield* provider.getProvider(ProviderV2.ID.openrouter)
+    const free = router.models["openrouter/free"]!
+    const llama = router.models["meta-llama/llama-3.3-70b-instruct:free"]!
+    const validar = rutaProveedorGratis(env)
+    expect(validar(free, router)).toBe(true)
+    expect(validar(llama, router)).toBe(true)
+    expect(rutaProveedorGratis({ ...env, LAZUNOX_TASKS_FOLDER: "/win/c/proyecto" })(free, router)).toBe(true)
+    expect(rutaGratis(free, router.options)).toBe(false)
+    // El entorno cambiado al ejecutar la prueba no puede ampliar la confianza del módulo ya cargado.
+    const error = yield* provider.getLanguage(free, true).pipe(Effect.flip)
+    expect(error._tag).toBe("ProviderCostNotFreeError")
+
+    for (const override of [
+      { OPENCODE_SERVER_USERNAME: "opencode" },
+      { LAZUNOX_TASKS_FOLDER: "" },
+      { OPENCODE_DISABLE_PROJECT_CONFIG: "0" },
+      { LAZUNOX_FULL_ACCESS: "1" },
+      { OPENCODE_AUTH_CONTENT: "{" },
+      { OPENCODE_AUTH_CONTENT: "{}" },
+      { OPENCODE_AUTH_CONTENT: JSON.stringify({ openrouter: { type: "oauth", key } }) },
+      { OPENCODE_AUTH_CONTENT: JSON.stringify({ openrouter: { type: "api", key, extra: true } }) },
+      { OPENCODE_CONFIG_CONTENT: "{" },
+      { OPENCODE_CONFIG_CONTENT: config({ baseURL, models: [] }) },
+      { OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider: { openrouter: { options: { baseURL }, models: {} } } }) },
+    ]) {
+      expect(rutaProveedorGratis({ ...env, ...override })(free, router)).toBe(false)
+    }
+    for (const invalid of ["", "fixture", key + "0", key.slice(0, -1), key.replace("abcdef", "ABCDEF")]) {
+      const auth = JSON.stringify({ openrouter: { type: "api", key: invalid } })
+      expect(rutaProveedorGratis({ ...env, OPENCODE_AUTH_CONTENT: auth })(free, { ...router, key: invalid })).toBe(false)
+    }
+    for (const url of [
+      "http://127.0.0.1:49152",
+      baseURL.replace("127.0.0.1", "localhost"),
+      baseURL.replace("127.0.0.1", "127.0.0.1.example.com"),
+      baseURL.replace("127.0.0.1", "test@127.0.0.1"),
+      baseURL.replace("49152", "1023"),
+      baseURL.replace("49152", "65536"),
+      baseURL.slice(0, -1),
+      baseURL + "/",
+      baseURL + "?other=1",
+      baseURL + "#hash",
+    ]) {
+      const check = rutaProveedorGratis({ ...env, OPENCODE_CONFIG_CONTENT: config({ baseURL: url }) })
+      expect(check(free, { ...router, options: { ...router.options, baseURL: url } })).toBe(false)
+    }
+    expect(validar(free, { ...router, source: "env" })).toBe(false)
+    expect(validar(free, { ...router, id: ProviderV2.ID.anthropic })).toBe(false)
+    expect(validar(free, { ...router, key: key.replace("abcdef", "000000") })).toBe(false)
+    expect(validar({ ...free, headers: { "X-Test": "extra" } }, router)).toBe(false)
+    expect(validar({ ...free, options: { baseURL } }, router)).toBe(false)
+    expect(validar({ ...free, id: ModelV2.ID.make("openrouter/auto") }, router)).toBe(false)
+    for (const options of [
+      { baseURL: "https://openrouter.ai/api/v1" },
+      { baseURL: baseURL.replace("49152", "49153") },
+      { baseURL: baseURL.replace("Ab_-", "abcd") },
+      { extraBody: { model: "openrouter/auto" } },
+      { headers: { ...router.options.headers, "X-Test": "extra" } },
+      { apiKey: "otra" },
+      { fetch: () => {} },
+    ]) {
+      expect(validar(free, { ...router, options: { ...router.options, ...options } })).toBe(false)
+    }
+    const replacement = baseURL.replace("49152", "49154")
+    env.OPENCODE_CONFIG_CONTENT = config({ baseURL: replacement })
+    expect(validar(free, { ...router, options: { ...router.options, baseURL: replacement } })).toBe(false)
+    expect(validar(free, router)).toBe(true)
+  }),
+)
+
+it.instance(
+  "solo gratis admite rutas abiertas verificadas de OpenRouter y bloquea cambios de destino",
+  Effect.gen(function* () {
+    const provider = yield* Provider.Service
+    const router = yield* provider.getProvider(ProviderV2.ID.openrouter)
+    const free = router.models["openrouter/free"]!
+    const llama = router.models["meta-llama/llama-3.3-70b-instruct:free"]!
+    // El modelo del turno también debe ser una ruta gratuita verificada (nunca se conmuta desde uno de pago).
+    const principal = { ...free, id: ModelV2.ID.make("principal:free"), api: { ...free.api, id: "principal:free" } }
+    expect(admitir(llama, { ...free, id: ModelV2.ID.make("principal") }, false)).toBe(false)
+    for (const model of [free, llama]) {
+      expect(admitir(model, principal, false)).toBe(true)
+      expect(yield* provider.getLanguage(model, true)).toBeDefined()
+    }
+    for (const id of ["openrouter/auto", "openrouter/free:online", "otro:free/auto", "sin-precio"]) {
+      const model = { ...free, id: ModelV2.ID.make(id), api: { ...free.api, id } }
+      expect(admitir(model, free, false)).toBe(false)
+      expect(destinoGratis(model, model, undefined)).toBe(false)
+    }
+    expect(admitir({ ...llama, api: { ...llama.api, id: "openrouter/auto" } }, free, false)).toBe(false)
+    for (const options of [
+      { baseURL: "https://example.com" },
+      { extraBody: { model: "openrouter/auto" } },
+      { model: "openrouter/auto" },
+      { models: ["openrouter/auto"] },
+      { plugins: [{ id: "web" }] },
+    ]) expect(rutaGratis(free, options)).toBe(false)
+  }),
+  { config: { provider: { openrouter: { options: { apiKey: "fixture" } } } } },
+)
+
+it.instance(
+  "solo gratis comprueba el catálogo antes de reutilizar un SDK de pago o un alias",
+  Effect.gen(function* () {
+    const provider = yield* Provider.Service
+    const models = (yield* provider.getProvider(ProviderV2.ID.anthropic)).models
+    const official = models["claude-sonnet-4-20250514"]!
+    const alias = models["alias-local"]!
+    const manual = yield* provider.getLanguage(official)
+    expect(manual).toBeDefined()
+    const cost = { input: 0, output: 0, cache: { read: 0, write: 0 } }
+    for (const candidate of [official, alias, { ...official, cost }]) {
+      const error = yield* provider.getLanguage(candidate, true).pipe(Effect.flip)
+      expect(error._tag).toBe("ProviderCostNotFreeError")
+    }
+    expect(yield* provider.getLanguage(official)).toBe(manual)
+  }),
+  {
+    config: {
+      provider: {
+        anthropic: {
+          options: { apiKey: "fixture" },
+          models: {
+            "claude-sonnet-4-20250514": { cost: { input: 0, output: 0 } },
+            "alias-local": { id: "claude-sonnet-4-20250514", cost: { input: 0, output: 0 } },
+          },
         },
       },
     },

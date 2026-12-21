@@ -571,6 +571,47 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
+  it.effect("preserves explicit reasoning settings without adding effort to a deployment alias", () =>
+    Effect.gen(function* () {
+      const client = OpenAI.configure({ apiKey: "test", baseURL: "https://api.openai.test/v1/" })
+      const input = LLM.request({
+        model: client.responses("deployment"),
+        prompt: "think",
+        providerOptions: { openai: { reasoningContext: "current_turn" } },
+      })
+      const result = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(input)
+      expect(result.body.reasoning).toEqual({ context: "current_turn" })
+      const prepared = yield* LLMClient.prepare(
+        LLM.updateRequest(input, {
+          providerOptions: {
+            openai: {
+              reasoningMode: "standard",
+              reasoningContext: "all_turns",
+              reasoningSummary: "detailed",
+              reasoningEffort: "low",
+            },
+          },
+        }),
+      )
+      expect(prepared.body).toMatchObject({
+        reasoning: { mode: "standard", context: "all_turns", summary: "detailed", effort: "low" },
+      })
+    }),
+  )
+
+  it.effect("omits unknown reasoning settings without sending an empty object", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare(
+        LLM.updateRequest(request, {
+          providerOptions: {
+            openai: { reasoningMode: "invalid", reasoningContext: "invalid", reasoningSummary: "invalid" },
+          },
+        }),
+      )
+      expect(prepared.body).not.toHaveProperty("reasoning")
+    }),
+  )
+
   it.effect("accepts the full ResponseIncludable union", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(

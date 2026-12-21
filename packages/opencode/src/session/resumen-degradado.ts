@@ -1,0 +1,215 @@
+// Lazunox (19-12-2026, resumen vacío): resumen DETERMINISTA para cuando el modelo no devuelve ningún texto de resumen ni tras el reintento.
+//
+// Sin él, una compactación automática con el resumen vacío dejaba la sesión atascada: el historial no se reemplazaba, cada mensaje nuevo
+// volvía a desbordar, volvía a compactar y volvía a fallar. Este resumen se arma SOLO con lo que el motor ya conserva (resumen previo,
+// objetivo, lista de tareas, pedidos de la persona, últimas respuestas y archivos tocados) y se marca como incompleto.
+//
+// Puro: sin servicios ni modelo. El texto de la conversación sigue siendo DATO (igual que en un resumen del modelo): se copia acotado, nunca
+// se interpreta. Sigue la plantilla de `SUMMARY_TEMPLATE` (mismos encabezados que comprueba `resumen-robusto.ts`).
+
+/** Aviso al principio del resumen degradado (lo ven la persona y el modelo). */
+export const AVISO_DEGRADADO =
+  "[Resumen automático incompleto] El modelo no devolvió un resumen de la conversación; el motor construyó este a partir de lo que conserva " +
+  "(objetivo, tareas, pedidos de la persona, últimas respuestas, acciones y archivos tocados). Puede faltar detalle: si algo no cuadra, revisa los archivos antes de seguir."
+/** Valor de `metadata.lazunox_resumen` de la parte de texto del resumen degradado. */
+export const MARCA_DEGRADADO = "degradado"
+/** Tope absoluto del texto (caracteres) aunque el modelo tenga mucho contexto: el resumen debe dejar sitio a la conversación nueva. */
+export const MAX_CARACTERES = 12_000
+const MAX_PEDIDOS = 12
+const MAX_PEDIDO = 600
+const MAX_PRIMER_PEDIDO = 1_500
+const MAX_RESPUESTAS = 3
+const MAX_RESPUESTA = 500
+const MAX_ARCHIVOS = 40
+const MAX_PREVIO = 4_000
+const MAX_ACCIONES = 15
+const MAX_ACCION = 160
+
+type Parte = {
+  type: string
+  text?: string
+  synthetic?: boolean
+  ignored?: boolean
+  tool?: string
+  metadata?: Record<string, unknown>
+  state?: { status?: string; input?: unknown }
+}
+type Mensaje = { info: { role: string }; parts: ReadonlyArray<Parte> }
+type Tarea = { content: string; status: string }
+
+const recortar = (texto: string, max: number) => {
+  const limpio = texto.replace(/\r/g, "").trim()
+  return limpio.length <= max ? limpio : `${limpio.slice(0, max)} […]`
+}
+// Cada elemento de lista ocupa UNA línea (así `deDegradado` puede volver a leerla).
+const enLinea = (texto: string, max: number) => recortar(texto.replace(/\s+/g, " "), max)
+// Una línea copiada no puede abrir otro encabezado de la plantilla ni cerrar el bloque.
+const plano = (texto: string) => texto.replace(/^([\t ]*)#/gm, "$1\\#")
+
+const RUTA_CLAVES = ["filePath", "file_path", "path", "filename"] as const
+const ESCRIBE = new Set(["write", "edit", "multiedit", "apply_patch", "patch"])
+
+/** Texto escrito por la persona (sin partes sintéticas ni ignoradas). */
+function textoPersona(m: Mensaje) {
+  return m.parts
+    .filter((p) => p.type === "text" && !p.synthetic && !p.ignored && typeof p.text === "string")
+    .map((p) => p.text!)
+    .join("\n")
+    .trim()
+}
+
+function textoAsistente(m: Mensaje) {
+  return m.parts
+    .filter((p) => p.type === "text" && !p.ignored && typeof p.text === "string")
+    .map((p) => p.text!)
+    .join("\n")
+    .trim()
+}
+
+/** Archivos tocados por herramientas (solo rutas cortas y sin saltos de línea), con «escrito» si alguna herramienta lo modificó. */
+export function archivosTocados(messages: ReadonlyArray<Mensaje>): Array<{ ruta: string; escrito: boolean }> {
+  const vistos = new Map<string, boolean>()
+  for (const m of messages) {
+    if (m.info.role !== "assistant") continue
+    for (const p of m.parts) {
+      if (p.type !== "tool" || !p.state || typeof p.state.input !== "object" || p.state.input === null) continue
+      const input = p.state.input as Record<string, unknown>
+      const ruta = RUTA_CLAVES.map((k) => input[k]).find((v): v is string => typeof v === "string" && v.length > 0)
+      if (!ruta || ruta.length > 300 || /[\r\n]/.test(ruta)) continue
+      const escrito = ESCRIBE.has(p.tool ?? "") && p.state.status === "completed"
+      vistos.set(ruta, (vistos.get(ruta) ?? false) || escrito)
+    }
+  }
+  return [...vistos.entries()].map(([ruta, escrito]) => ({ ruta, escrito }))
+}
+
+/** Últimas llamadas a herramientas, en una línea cada una: `nombre: entrada recortada` (el comando si lo trae, si no la entrada). */
+export function accionesRecientes(messages: ReadonlyArray<Mensaje>, max = MAX_ACCIONES): string[] {
+  return messages
+    .filter((m) => m.info.role === "assistant")
+    .flatMap((m) => m.parts.filter((p) => p.type === "tool" && typeof p.tool === "string"))
+    .slice(-max)
+    .map((p) => {
+      const input = (typeof p.state?.input === "object" && p.state?.input !== null ? p.state.input : {}) as Record<string, unknown>
+      const cuerpo = typeof input["command"] === "string" ? input["command"] : JSON.stringify(input)
+      const estado = p.state?.status && p.state.status !== "completed" ? ` [${p.state.status}]` : ""
+      return `${p.tool}${estado}: ${enLinea(String(cuerpo), MAX_ACCION)}`
+    })
+}
+
+/**
+ * Arma el resumen degradado. `presupuesto` en caracteres (se aplica también `MAX_CARACTERES`). Las secciones se recortan de la menos a la
+ * más importante: nunca se pierden el aviso, el objetivo, el primer y el último pedido ni la lista de tareas.
+ */
+export function construir(input: {
+  messages: ReadonlyArray<Mensaje>
+  previousSummary?: string
+  objetivo?: string
+  tareas?: ReadonlyArray<Tarea>
+  presupuesto?: number
+}): string {
+  const tope = Math.max(2_000, Math.min(input.presupuesto ?? MAX_CARACTERES, MAX_CARACTERES))
+  // Si el resumen anterior también fue determinista, sus listas se FUSIONAN (no se anida el texto): así, tras varias compactaciones
+  // degradadas seguidas, siguen el primer pedido, los pedidos intermedios, las acciones y los archivos (cada lista con su tope).
+  const previo = deDegradado(input.previousSummary)
+  const pedidos = input.messages.filter((m) => m.info.role === "user").map(textoPersona).filter(Boolean)
+  const primero = previo?.primero ?? pedidos[0]
+  const ultimo = previo ? pedidos.at(-1) : pedidos.length > 1 ? pedidos.at(-1) : undefined
+  const intermedios = [...(previo?.pedidos ?? []), ...(previo ? pedidos.slice(0, -1) : pedidos.slice(1, ultimo ? -1 : undefined)).map((t) => enLinea(t, MAX_PEDIDO))].slice(-MAX_PEDIDOS)
+  const respuestas = input.messages
+    .filter((m) => m.info.role === "assistant")
+    .map(textoAsistente)
+    .filter(Boolean)
+    .slice(-MAX_RESPUESTAS)
+  const archivosNuevos = archivosTocados(input.messages)
+  const archivos = [
+    ...(previo?.archivos ?? []).filter((linea) => !archivosNuevos.some((a) => linea === a.ruta || linea.startsWith(`${a.ruta} (`))),
+    ...archivosNuevos.map((a) => `${a.ruta}${a.escrito ? " (modificado)" : ""}`),
+  ].slice(-MAX_ARCHIVOS)
+  const acciones = [...(previo?.acciones ?? []), ...accionesRecientes(input.messages)].slice(-MAX_ACCIONES)
+  const tareas = input.tareas ?? []
+  const resumenPrevio = previo ? previo.resumenModelo : input.previousSummary?.trim()
+
+  const armar = (n: { intermedios: number; respuestas: number; previo: number; archivos: number; acciones: number }) =>
+    [
+      AVISO_DEGRADADO,
+      "",
+      "## Objective",
+      ...(input.objetivo ? [`Objetivo fijado por la persona: ${plano(enLinea(input.objetivo, 1_000))}`] : []),
+      primero ? `${ETIQUETA.primero} ${plano(enLinea(primero, MAX_PRIMER_PEDIDO))}` : "(none)",
+      "",
+      "## Important Details",
+      ...(n.previo > 0 && resumenPrevio
+        ? [ETIQUETA.previo, plano(recortar(resumenPrevio, n.previo)), ""]
+        : []),
+      ...(n.intermedios > 0 && intermedios.length
+        ? [ETIQUETA.pedidos, ...intermedios.slice(-n.intermedios).map((t) => `- ${plano(t)}`)]
+        : ["(none)"]),
+      "",
+      "## Work State",
+      ...(tareas.length ? ["Lista de tareas:", ...tareas.map((t) => `- [${t.status}] ${plano(enLinea(t.content, 300))}`)] : ["(sin lista de tareas)"]),
+      ...(n.respuestas > 0 && respuestas.length
+        ? ["Últimas respuestas del asistente (recortadas):", ...respuestas.slice(-n.respuestas).map((t) => `- ${plano(enLinea(t, MAX_RESPUESTA))}`)]
+        : []),
+      ...(n.acciones > 0 && acciones.length
+        ? [ETIQUETA.acciones, ...acciones.slice(-n.acciones).map((t) => `- ${plano(t)}`)]
+        : []),
+      "",
+      "## Next Move",
+      ultimo ? `${ETIQUETA.ultimo} ${plano(enLinea(ultimo, MAX_PEDIDO))}` : "Continuar con el objetivo y las tareas pendientes.",
+      "",
+      "## Relevant Files",
+      ...(n.archivos > 0 && archivos.length
+        ? archivos.slice(-n.archivos).map((a) => `- ${a}`)
+        : ["(none)"]),
+    ].join("\n")
+
+  // Se quitan detalles por orden de importancia hasta que cabe; con todo al mínimo, se corta el final como último recurso.
+  const pasos = [
+    { intermedios: MAX_PEDIDOS, respuestas: MAX_RESPUESTAS, previo: MAX_PREVIO, archivos: MAX_ARCHIVOS, acciones: MAX_ACCIONES },
+    { intermedios: MAX_PEDIDOS, respuestas: 1, previo: 2_000, archivos: MAX_ARCHIVOS, acciones: 8 },
+    { intermedios: 4, respuestas: 0, previo: 1_000, archivos: 20, acciones: 4 },
+    { intermedios: 0, respuestas: 0, previo: 0, archivos: 10, acciones: 0 },
+  ]
+  for (const n of pasos) {
+    const texto = armar(n)
+    if (texto.length <= tope) return texto
+  }
+  return armar(pasos.at(-1)!).slice(0, tope)
+}
+
+const ETIQUETA = {
+  primero: "Primer pedido de la persona:",
+  ultimo: "Continuar con el último pedido de la persona:",
+  previo: "Resumen anterior (conservado tal cual, recortado):",
+  pedidos: "Pedidos intermedios de la persona (en orden):",
+  acciones: "Últimas acciones con herramientas (recortadas; comprueba su resultado antes de repetirlas):",
+} as const
+
+/** Lee las listas de un resumen determinista anterior (formato propio de este módulo). `undefined` si no lo es. */
+export function deDegradado(texto: string | undefined) {
+  if (!texto?.startsWith(AVISO_DEGRADADO)) return undefined
+  const lineas = texto.split("\n")
+  const linea = (prefijo: string) => lineas.find((l) => l.startsWith(prefijo))?.slice(prefijo.length).trim()
+  // Elementos «- …» que siguen a una etiqueta, hasta la primera línea que no lo sea.
+  const lista = (etiqueta: string) => {
+    const i = lineas.indexOf(etiqueta)
+    if (i < 0) return []
+    const fin = lineas.slice(i + 1).findIndex((l) => !l.startsWith("- "))
+    return lineas.slice(i + 1, fin < 0 ? undefined : i + 1 + fin).map((l) => l.slice(2))
+  }
+  const ultimo = linea(ETIQUETA.ultimo)
+  // El último resumen del MODELO que el anterior conservaba anidado se sigue conservando (ya recortado).
+  const desde = texto.indexOf(`${ETIQUETA.previo}\n`)
+  const hasta = desde < 0 ? -1 : [texto.indexOf(`\n${ETIQUETA.pedidos}`, desde), texto.indexOf("\n(none)\n\n## Work State", desde)].filter((x) => x > 0).reduce((a, b) => Math.min(a, b), Infinity)
+  return {
+    resumenModelo: desde < 0 || !Number.isFinite(hasta) ? undefined : texto.slice(desde + ETIQUETA.previo.length + 1, hasta).trim() || undefined,
+    primero: linea(ETIQUETA.primero),
+    // El último pedido del resumen anterior pasa a ser un pedido intermedio del nuevo.
+    pedidos: [...lista(ETIQUETA.pedidos), ...(ultimo ? [ultimo] : [])],
+    acciones: lista(ETIQUETA.acciones),
+    archivos: lista("## Relevant Files"),
+  }
+}
+
+export * as ResumenDegradado from "./resumen-degradado"

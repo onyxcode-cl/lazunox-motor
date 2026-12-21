@@ -3,6 +3,7 @@ import { recorteActivo } from "./ahorro-tokens"
 import { Effect, Schema, Scope } from "effect"
 import { BackgroundJob } from "@/background/job"
 import { Session } from "@/session/session"
+import { SoloGratis } from "@/session/solo-gratis"
 import { SessionID } from "../session/schema"
 import type { SessionPrompt } from "../session/prompt"
 import { InstanceState } from "@/effect/instance-state"
@@ -336,11 +337,12 @@ export const reanudarAyudante = Effect.fn("TaskGestion.reanudar")(function* (inp
 
   const titulo = child.title || lapida.titulo
   const metadata = { parentSessionId: sessionID, sessionId: id, background: true, reanudado: true }
+  const freeOnly = (yield* SoloGratis.enSesion(sessions, child.id)) || (yield* SoloGratis.enSesion(sessions, parent.id))
   const run = Effect.gen(function* () {
     const result = yield* input.prompt.prompt({
       sessionID: child.id,
       agent: child.agent,
-      parts: [{ type: "text", text: MENSAJE_REANUDAR }],
+      parts: [{ type: "text", text: MENSAJE_REANUDAR, ...(freeOnly ? { metadata: SoloGratis.marca } : {}) }],
     })
     if (result.info.role === "assistant" && result.info.error) {
       const e = result.info.error.data
@@ -375,6 +377,7 @@ export const reanudarAyudante = Effect.fn("TaskGestion.reanudar")(function* (inp
             {
               type: "text",
               synthetic: true,
+              ...(freeOnly ? { metadata: SoloGratis.marca } : {}),
               text: [
                 `<task id="${id}" state="${info.status}">`,
                 `<summary>${ok ? "Background task resumed and completed" : "Background task resumed and failed"}: ${neutralizar(titulo)}</summary>`,

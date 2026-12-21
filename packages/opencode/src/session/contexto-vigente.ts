@@ -7,8 +7,8 @@
 /** Tope absoluto del bloque (el plan: 16 KB o el 10 % de lo usable, lo menor). */
 export const BLOQUE_MAX_BYTES = 16 * 1024
 
-/** `id` y `depende_de` (6.6) son opcionales; se muestran sin tocar el estado para que las dependencias sobrevivan a la compactación. */
-export type Tarea = { status: string; content: string; id?: string; depende_de?: ReadonlyArray<string> }
+/** Dependencias y verificación se recuperan de la lista persistida sin modificarla al compactar. */
+export type Tarea = { status: string; content: string; id?: string; depende_de?: ReadonlyArray<string>; verificar?: string }
 
 // Los ids vienen del modelo: solo se muestran si tienen la forma segura (sin saltos de línea ni marcas) y como mucho 10 dependencias.
 const ID_SEGURO = /^[A-Za-z0-9_.-]{1,40}$/
@@ -79,11 +79,17 @@ export const construirBloque = (input: EntradaBloque): Bloque | undefined => {
   let usado = bytes(CABECERA) + bytes(PIE) + 2
 
   // Pequeñas y siempre presentes (recortadas si ni así caben).
-  const fijas: Array<{ titulo: string; lineas: string[]; etiqueta: string }> = []
+  const fijas: Array<{ titulo: string; lineas: Array<string | { dato: string }>; etiqueta: string }> = []
   if (tareas.length)
     fijas.push({
       titulo: "## Lista de tareas",
-      lineas: tareas.map((t) => `- [${t.status}] ${marcaDependencias(t)}${t.content.replace(/\s+/g, " ").trim().slice(0, 300)}`),
+      lineas: tareas.flatMap<string | { dato: string }>((t) => [
+        `- [${t.status}] ${marcaDependencias(t)}${t.content.replace(/\s+/g, " ").trim().slice(0, 300)}`,
+        // JSON conserva exactamente el dato guardado; las marcas, separadores y controles no pueden abrir otra línea o bloque.
+        ...(t.verificar === undefined ? [] : [{
+          dato: `  verificar (dato JSON): ${JSON.stringify(t.verificar).replace(/[<>&`\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`,
+        }]),
+      ]),
       etiqueta: `plan:${tareas.length}`,
     })
   // Nota fija (sin texto de la conversación): solo la cifra.
@@ -99,9 +105,20 @@ export const construirBloque = (input: EntradaBloque): Bloque | undefined => {
       lineas: ayudantes.map((a) => `- ${a.id} · ${a.titulo.replace(/\s+/g, " ").trim().slice(0, 200)} · ${a.estado}`),
       etiqueta: `ayudantes:${ayudantes.length}`,
     })
-  const texto = (titulo: string, lineas: string[], tope: number) => {
-    const cuerpo = `${titulo}\n${lineas.join("\n")}`
-    return recortarBytes(cuerpo, tope)
+  const texto = (titulo: string, lineas: Array<string | { dato: string }>, tope: number) => {
+    let cuerpo = recortarBytes(titulo, tope)
+    for (const linea of lineas) {
+      const libre = tope - bytes(cuerpo) - 1
+      if (libre <= 0) break
+      if (typeof linea === "string") {
+        cuerpo += `\n${recortarBytes(linea, libre)}`
+        continue
+      }
+      // Un comando truncado podría cambiar de sentido: se incluye completo o se avisa, sin alterar el dato persistido.
+      const dato = bytes(linea.dato) <= libre ? linea.dato : "  verificar: guardado; no cupo en el bloque."
+      if (bytes(dato) <= libre) cuerpo += `\n${dato}`
+    }
+    return cuerpo
   }
   const seccion: Record<string, string> = {}
   // Reserva para ganchos (hasta 1/4 del presupuesto) antes de repartir lo demás.

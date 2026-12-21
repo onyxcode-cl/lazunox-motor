@@ -30,6 +30,9 @@ const INCLUDABLES = new Set<string>(OpenAIResponseIncludables)
 const SERVICE_TIERS = new Set<string>(OpenAIServiceTiers)
 
 export const OpenAIReasoningEffort = Schema.Literals(OpenAIReasoningEfforts)
+export const OpenAIReasoningSummary = Schema.Literals(["auto", "concise", "detailed"])
+export const OpenAIReasoningMode = Schema.Literals(["standard", "pro"])
+export const OpenAIReasoningContext = Schema.Literals(["auto", "current_turn", "all_turns"])
 export const OpenAITextVerbosity = TextVerbosity
 export const OpenAIResponseIncludable = Schema.Literals(OpenAIResponseIncludables)
 export const OpenAIServiceTier = Schema.Literals(OpenAIServiceTiers)
@@ -50,13 +53,23 @@ export const store = (request: LLMRequest): boolean | undefined => {
   return typeof value === "boolean" ? value : undefined
 }
 
-export const reasoningEffort = (request: LLMRequest): ReasoningEffort | undefined => {
-  const value = options(request)?.reasoningEffort
+export const reasoningEffort = (request: LLMRequest, provider?: string): ReasoningEffort | undefined => {
+  const scoped = provider ? request.providerOptions?.[provider]?.reasoningEffort : undefined
+  const value = scoped ?? options(request)?.reasoningEffort
   return isAnyReasoningEffort(value) ? value : undefined
 }
 
-export const reasoningSummary = (request: LLMRequest): "auto" | undefined =>
-  options(request)?.reasoningSummary === "auto" ? "auto" : undefined
+const readOption = <T>(key: string, schema: Schema.Schema<T>) => {
+  const accepts = Schema.is(schema)
+  return (request: LLMRequest) => {
+    const value = options(request)?.[key]
+    return accepts(value) ? value : undefined
+  }
+}
+
+export const reasoningSummary = readOption("reasoningSummary", OpenAIReasoningSummary)
+export const reasoningMode = readOption("reasoningMode", OpenAIReasoningMode)
+export const reasoningContext = readOption("reasoningContext", OpenAIReasoningContext)
 
 // Resolve the OpenAI Responses `include` field. Filters out unknown
 // includable values defensively so a typo in upstream config drops the

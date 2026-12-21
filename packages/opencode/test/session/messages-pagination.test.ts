@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -307,6 +307,22 @@ describe("MessageV2.page", () => {
 })
 
 describe("MessageV2.stream", () => {
+  it.instance("includes the stopping message across pages and skips older messages", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        const ids = yield* fill(sessionID, 107, () => 1)
+        const visited: MessageID[] = []
+        const items = yield* MessageV2.stream(sessionID, (msg) => {
+          visited.push(msg.info.id)
+          return msg.info.id === ids[50]
+        })
+        expect(items.map((msg) => msg.info.id)).toEqual(ids.slice(50).reverse())
+        expect(visited).toEqual(ids.slice(50).reverse())
+        expect(yield* MessageV2.stream(sessionID)).toHaveLength(ids.length)
+      }),
+    ),
+  )
+
   it.instance("yields items newest first", () =>
     withSession(({ sessionID }) =>
       Effect.gen(function* () {
@@ -597,6 +613,66 @@ describe("Session.findMessage", () => {
 })
 
 describe("MessageV2.filterCompacted", () => {
+  it.instance("keeps a correction received during summarization after the retained tail", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        const older = yield* addUser(sessionID, "Use commas")
+        const marker = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, marker, older)
+        const correction = yield* addUser(sessionID, "Use tabs instead")
+        const summary = yield* addAssistant(sessionID, marker, { summary: true, finish: "end_turn" })
+        const items = yield* MessageV2.filterCompactedEffect(sessionID)
+        expect(items.map((m) => m.info.id)).toEqual([marker, summary, older, correction])
+        expect(MessageV2.latest(items).user?.id).toBe(correction)
+      }),
+    ),
+  )
+
+  it.instance("does not fetch older pages after a complete summary without a retained tail", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        yield* fill(sessionID, 65, () => 1)
+        const marker = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, marker)
+        const summary = yield* addAssistant(sessionID, marker, { summary: true, finish: "end_turn" })
+        // Each additional page requires decoding its predecessor's cursor.
+        const decode = spyOn(MessageV2.cursor, "decode")
+        try {
+          const result = yield* MessageV2.filterCompactedEffect(sessionID)
+          expect(result.map((msg) => msg.info.id)).toEqual([marker, summary])
+          expect(decode).not.toHaveBeenCalled()
+        } finally {
+          decode.mockRestore()
+        }
+      }),
+    ),
+  )
+
+  it.instance("reads only through a retained tail on the next page, even across another compaction", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        const ids = yield* fill(sessionID, 125, () => 1)
+        const prev = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, prev)
+        const previous = yield* addAssistant(sessionID, prev, { summary: true, finish: "end_turn" })
+        const marker = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, marker, ids[70])
+        const summary = yield* addAssistant(sessionID, marker, { summary: true, finish: "end_turn" })
+        const next = yield* addUser(sessionID, "continue")
+        const full = yield* MessageV2.stream(sessionID)
+        const decode = spyOn(MessageV2.cursor, "decode")
+        try {
+          const result = yield* MessageV2.filterCompactedEffect(sessionID)
+          expect(result.map((msg) => msg.info.id)).toEqual([marker, summary, ...ids.slice(70), prev, previous, next])
+          expect(result).toEqual(MessageV2.filterCompacted(full))
+          expect(decode).toHaveBeenCalledTimes(1)
+        } finally {
+          decode.mockRestore()
+        }
+      }),
+    ),
+  )
+
   it.instance("returns all messages when no compaction", () =>
     withSession(({ sessionID }) =>
       Effect.gen(function* () {
@@ -667,6 +743,7 @@ describe("MessageV2.filterCompacted", () => {
   it.instance("skips assistant with error even if marked as summary", () =>
     withSession(({ sessionID }) =>
       Effect.gen(function* () {
+        const older = yield* fill(sessionID, 51, () => 1)
         const u1 = yield* addUser(sessionID, "hello")
         yield* addCompactionPart(sessionID, u1)
 
@@ -679,7 +756,8 @@ describe("MessageV2.filterCompacted", () => {
 
         const result = MessageV2.filterCompacted(yield* MessageV2.stream(sessionID))
         // Error assistant doesn't add to completed, so compaction boundary never triggers
-        expect(result).toHaveLength(3)
+        expect(result).toHaveLength(older.length + 3)
+        expect(yield* MessageV2.filterCompactedEffect(sessionID)).toEqual(result)
       }),
     ),
   )

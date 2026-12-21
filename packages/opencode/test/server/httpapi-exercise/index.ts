@@ -668,6 +668,17 @@ const scenarios: Scenario[] = [
       check((body as { motivo?: unknown }).motivo === "no_existe", "reanudar should say no_existe for an unknown subagent")
     }),
   http.protected
+    .post("/experimental/session/{sessionID}/compactacion", "experimental.session.compactacion")
+    .seeded((ctx) => ctx.session({ title: "Estado de compactación" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/compactacion", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+      body: { accion: "estado" },
+    }))
+    .json(200, (body) => {
+      check((body as { estado?: unknown }).estado === "inactiva", "a new session should have no pending compaction")
+    }),
+  http.protected
     .get("/experimental/session/{sessionID}/objetivo", "experimental.session.objetivo.get")
     .seeded((ctx) => ctx.session({ title: "Objetivo get owner" }))
     .at((ctx) => ({

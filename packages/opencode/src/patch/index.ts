@@ -1,4 +1,5 @@
 import { Effect, Schema } from "effect"
+import { rmdir } from "node:fs/promises"
 import * as path from "path"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import * as Bom from "../util/bom"
@@ -38,6 +39,7 @@ export interface ApplyPatchAction {
 export type ApplyPatchFileChange =
   | { type: "add"; content: string }
   | { type: "delete"; content: string }
+  | { type: "move"; move_path: string }
   | { type: "update"; unified_diff: string; move_path?: string; new_content: string }
 
 export interface AffectedPaths {
@@ -315,7 +317,7 @@ export function deriveNewContentsFromChunks(
   // Lazunox (7.8): se aplica sobre una vista LF y cada línea conserva su final (CRLF/CR/LF), como Codex.
   const finales = Bom.edicionSegura() ? Finales.dividir(originalContent.text) : undefined
   const textoOriginal = finales ? finales.vista : originalContent.text
-  let originalLines = textoOriginal.split("\n")
+  const originalLines = textoOriginal.split("\n")
 
   // Drop trailing empty element for consistent line counting
   if (originalLines.length > 0 && originalLines[originalLines.length - 1] === "") {
@@ -323,10 +325,15 @@ export function deriveNewContentsFromChunks(
   }
 
   const replacements = computeReplacements(originalLines, filePath, chunks)
-  let newLines = applyReplacements(originalLines, replacements)
+  const newLines = applyReplacements(originalLines, replacements)
 
-  // Ensure trailing newline
-  if (newLines.length === 0 || newLines[newLines.length - 1] !== "") {
+  // Context containing the last line does not itself change that line.
+  const changesLastLine = replacements.some(
+    ([start, count, lines]) =>
+      start + count === originalLines.length &&
+      (count === 0 ? lines.length > 0 : lines.at(-1) !== originalLines.at(-1)),
+  )
+  if ((textoOriginal.endsWith("\n") || changesLastLine) && newLines.length > 0) {
     newLines.push("")
   }
 
@@ -357,7 +364,9 @@ function computeReplacements(
     if (chunk.change_context) {
       const contextIdx = seekSequence(originalLines, [chunk.change_context], lineIndex)
       if (contextIdx === -1) {
-        throw new Error(`Failed to find context '${chunk.change_context}' in ${filePath}`)
+        throw new Error(
+          `Failed to find context '${chunk.change_context}' in ${filePath}\nRe-read the target file and rebuild this hunk using its current contents before retrying.`,
+        )
       }
       lineIndex = contextIdx + 1
     }
@@ -390,7 +399,9 @@ function computeReplacements(
       replacements.push([found, pattern.length, newSlice])
       lineIndex = found + pattern.length
     } else {
-      throw new Error(`Failed to find expected lines in ${filePath}:\n${chunk.old_lines.join("\n")}`)
+      throw new Error(
+        `Failed to find expected lines in ${filePath}:\n${chunk.old_lines.join("\n")}\nRe-read the target file and rebuild this hunk using its current contents before retrying.`,
+      )
     }
   }
 
@@ -523,6 +534,10 @@ export const applyHunksToFiles = Effect.fn("Patch.applyHunksToFiles")(function* 
 
   const fs = yield* FSUtil.Service
 
+  yield* Effect.forEach(hunks, (hunk) =>
+    hunk.type === "update" && hunk.move_path ? verifyMoveDestination(hunk.move_path) : Effect.void,
+  )
+
   const added: string[] = []
   const modified: string[] = []
   const deleted: string[] = []
@@ -544,6 +559,11 @@ export const applyHunksToFiles = Effect.fn("Patch.applyHunksToFiles")(function* 
       }
 
       case "update": {
+        if (hunk.move_path && hunk.chunks.length === 0) {
+          yield* moveFile(hunk.path, hunk.move_path)
+          modified.push(hunk.move_path)
+          break
+        }
         const originalText = yield* fs.readFileString(hunk.path)
         const fileUpdate = deriveNewContentsFromChunks(hunk.path, hunk.chunks, originalText)
 
@@ -563,6 +583,73 @@ export const applyHunksToFiles = Effect.fn("Patch.applyHunksToFiles")(function* 
   }
 
   return { added, modified, deleted } satisfies AffectedPaths
+})
+
+export const verifyMoveDestination = Effect.fn("Patch.verifyMoveDestination")(function* (target: string) {
+  const fs = yield* FSUtil.Service
+  const info = yield* fs
+    .stat(target)
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(undefined)))
+  if (info?.type === "Directory") {
+    return yield* Effect.fail(new Error(`Move destination is a directory: ${target}`))
+  }
+})
+
+export const moveFile = Effect.fn("Patch.moveFile")(function* (source: string, target: string) {
+  const fs = yield* FSUtil.Service
+  const missing: string[] = []
+  const created: string[] = []
+  for (let dir = path.dirname(target); !(yield* fs.exists(dir)); dir = path.dirname(dir)) {
+    missing.push(dir)
+  }
+
+  yield* Effect.gen(function* () {
+    yield* Effect.forEach(missing.reverse(), (dir) =>
+      fs.makeDirectory(dir).pipe(
+        Effect.tap(() => Effect.sync(() => created.unshift(dir))),
+        Effect.catchReason("PlatformError", "AlreadyExists", () => Effect.void),
+      ),
+    )
+    yield* fs.rename(source, target).pipe(
+      // Only EXDEV permits copying; permission errors retain FileSystem.rename and their native code.
+      Effect.catchIf(
+        (error) => {
+          const cause = error.reason.cause
+          return typeof cause === "object" && cause !== null && "code" in cause && cause.code === "EXDEV"
+        },
+        () =>
+          Effect.gen(function* () {
+            const dir = yield* fs.makeTempDirectoryScoped({
+              directory: path.dirname(target),
+              prefix: ".opencode-move-",
+            })
+            const staged = path.join(dir, "content")
+            const previous = path.join(dir, "previous")
+            yield* fs.copyFile(source, staged)
+            // Keep an existing destination available for rollback until the source is removed.
+            const backup = yield* fs.rename(target, previous).pipe(
+              Effect.as(true),
+              Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
+            )
+            yield* fs
+              .rename(staged, target)
+              .pipe(Effect.onError(() => (backup ? fs.rename(previous, target).pipe(Effect.orDie) : Effect.void)))
+            yield* fs
+              .remove(source)
+              .pipe(Effect.onError(() => (backup ? fs.rename(previous, target) : fs.remove(target)).pipe(Effect.orDie)))
+          }).pipe(Effect.scoped),
+      ),
+    )
+  }).pipe(
+    Effect.onError(() =>
+      Effect.forEach(created, (dir) =>
+        // FileSystem.remove uses rm, which cannot remove a directory non-recursively.
+        // rmdir removes only empty parents created here, never concurrent unrelated content.
+        Effect.tryPromise(() => rmdir(dir)).pipe(Effect.ignore),
+      ),
+    ),
+    Effect.uninterruptible,
+  )
 })
 
 // Main patch application function
@@ -635,6 +722,29 @@ export const maybeParseApplyPatchVerified = Effect.fn("Patch.maybeParseApplyPatc
 
           case "update": {
             const updatePath = path.resolve(effectiveCwd, hunk.path)
+            if (hunk.move_path) {
+              const error = yield* verifyMoveDestination(resolvedPath).pipe(
+                Effect.as(undefined),
+                Effect.catch((error) => Effect.succeed(error)),
+              )
+              if (error) {
+                return {
+                  type: MaybeApplyPatchVerified.CorrectnessError,
+                  error: new Error(error.message, { cause: error }),
+                } satisfies MaybeApplyPatchVerifiedResult
+              }
+            }
+            if (hunk.move_path && hunk.chunks.length === 0) {
+              const stats = yield* fs.stat(updatePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
+              if (!stats || stats.type === "Directory") {
+                return {
+                  type: MaybeApplyPatchVerified.CorrectnessError,
+                  error: new Error(`Failed to read file ${updatePath}`),
+                } satisfies MaybeApplyPatchVerifiedResult
+              }
+              changes.set(resolvedPath, { type: "move", move_path: resolvedPath })
+              break
+            }
             const originalText = yield* fs
               .readFileString(updatePath)
               .pipe(

@@ -112,6 +112,28 @@ describe("ProjectCopy", () => {
     }),
   )
 
+  it.live("reports the public directory error when a registered source is no longer a repository", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const copy = yield* ProjectCopy.Service
+      yield* Effect.promise(() =>
+        fs.rename(path.join(input.sourceDirectory, ".git"), path.join(input.sourceDirectory, ".git-backup")),
+      )
+      const error = yield* copy
+        .create({
+          projectID: input.projectID,
+          strategy: gitWorktree,
+          sourceDirectory: input.sourceDirectory,
+          directory: input.sourceDirectory,
+          name: "copy",
+        })
+        .pipe(Effect.flip)
+      expect(error).toBeInstanceOf(ProjectCopy.DirectoryUnavailableError)
+      expect(error).toMatchObject({ directory: input.sourceDirectory })
+      expect(yield* stored(input.projectID)).toEqual([{ directory: input.sourceDirectory, strategy: null }])
+    }),
+  )
+
   it.live("creates and removes a git worktree directory", () =>
     Effect.gen(function* () {
       const input = yield* setup()

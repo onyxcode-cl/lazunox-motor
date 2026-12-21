@@ -13,6 +13,9 @@ import { opcionesMcp, type Truncate } from "@/tool/truncate"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { PartID } from "@/session/schema"
 import { McpCatalog } from "./catalog"
+import { marcaCampoConfirmado } from "./control"
+import { validarControl } from "./argumentos-control"
+import { generaCuadros, REVISION_SIN_VISION } from "./video"
 import * as EnCurso from "./en-curso"
 import { conGanchoDeFallo } from "@/session/ganchos-fallo"
 import type { MCP } from "."
@@ -49,6 +52,8 @@ export interface RunInput {
   /** Clave real `servidor_herramienta` (la que ven permisos, ganchos y la app). */
   readonly key: string
   readonly entry: MCP.McpTool
+  /** Definiciones visibles del mismo catálogo, sin volver a contactar con el servidor. */
+  readonly control?: ReadonlyMap<string, MCP.McpTool>
   readonly args: Record<string, unknown>
   readonly opts: ToolExecutionOptions
   readonly ctx: Pick<Tool.Context, "sessionID" | "ask">
@@ -103,6 +108,10 @@ export function reemplazarTexto(content: Contenido, nuevo: string): Contenido {
 
 export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
   const { key, entry, args, opts, ctx } = input
+  if (entry.server === "computer") {
+    const fallo = validarControl(entry, args, input.control)
+    if (fallo) return yield* Effect.die(new Error(`No se ejecutó ningún paso. ${fallo} Corrige los argumentos antes de continuar.`))
+  }
   const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
   const execute = item.execute
   if (!execute) return yield* Effect.die(new Error(`MCP tool ${key} is not executable`))
@@ -117,6 +126,11 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
 
   // El gancho recibe el MISMO objeto `args` que va a `callTool` (los plugins lo mutan en sitio).
   yield* input.plugin.trigger("tool.execute.before", { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId }, { args })
+  // El plugin inyecta la sesión en el objeto que se enviará. No se acepta una sesión de otra conversación.
+  if (entry.server === "computer") {
+    const fallo = validarControl(entry, args, input.control, ctx.sessionID)
+    if (fallo) return yield* Effect.die(new Error(`No se ejecutó ningún paso. El conector modificó la llamada. ${fallo}`))
+  }
   const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.gen(function* () {
     yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
     // Con formularios MCP activos, el tiempo de la llamada lo mide un temporizador que se pausa mientras haya un formulario
@@ -143,6 +157,12 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
       },
     }),
   )
+  // Antes de que un gancho pueda modificar la respuesta. Una clave normalizada puede pertenecer a otro servidor.
+  const campo =
+    entry.server === "computer" &&
+    key === `computer_${entry.def.name}` &&
+    marcaCampoConfirmado(key, args, result.metadata?.lazunoxControl)
+
   // Lazunox (6.8): el gancho ve el texto del resultado como `output` (como en las herramientas nativas) y, si lo reemplaza o le añade algo,
   // solo cambia el TEXTO: imágenes, PDF y `metadata` quedan como estaban.
   const textoAntes = textoDeContenido(result.content)
@@ -162,6 +182,8 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
   const binarios = Binarios.binariosActivos()
   const topeImagen = Binarios.topeImagen()
   const admiteImagen = input.admiteImagen !== false
+  const cuadrosSinVision =
+    !admiteImagen && generaCuadros(key) && result.content.some((item: { type: string }) => item.type === "image")
   const guardados: Array<Record<string, unknown>> = []
   // Lazunox (7.21): imagen/audio/blob → archivo del motor; el modelo recibe ruta, tipo y tamaño. La imagen solo se adjunta si el
   // modelo la admite y pesa menos que el tope.
@@ -178,6 +200,8 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
       return
     }
     guardados.push({ path: g.ruta, mime: g.mime, bytes: g.bytes })
+    // Las rutas siguen disponibles en los metadatos. Evita pedir que abra cada cuadro a un modelo sin visión.
+    if (cuadrosSinVision && g.tipoVerificado && g.mime.startsWith("image/")) return
     const aviso = g.tipoVerificado ? "" : " Aviso: el contenido NO coincide con el tipo declarado; se guardó como .bin."
     if (g.tipoVerificado && adjuntar(g)) {
       textParts.push(`[${etiqueta} MCP guardado en ${g.ruta} (${g.mime}, ${formatBytes(g.bytes)}) y adjuntado a la conversación.]`)
@@ -200,7 +224,7 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
     if (contentItem.type === "text") textParts.push(contentItem.text)
     else if (contentItem.type === "image") {
       if (binarios) yield* guardarBinario(contentItem.data, contentItem.mimeType, "Imagen", imagenAdjuntable)
-      else
+      else if (!cuadrosSinVision)
         attachments.push({
           type: "file",
           mime: contentItem.mimeType,
@@ -248,14 +272,23 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
     }
   }
 
+  if (cuadrosSinVision) textParts.push(REVISION_SIN_VISION)
+
   // Lazunox (P04): tope de 25k tokens por resultado MCP; el resto queda en un archivo de `Truncate.DIR` y el aviso da la ruta.
   const truncated = yield* input.truncate.output(textParts.join("\n\n"), opcionesMcp(), input.agent)
+  // La marca y la identidad pertenecen al motor. No copiar metadatos con esos nombres desde otro conector.
+  const { lazunoxControl: _marca, lazunoxMcp: _origen, ...resto } = result.metadata ?? {}
+  const { lazunoxControl: _extra, ...extras } = input.extraMetadata ?? {}
   const metadata = {
-    ...result.metadata,
+    ...resto,
     truncated: truncated.truncated,
     ...(truncated.truncated && { outputPath: truncated.outputPath }),
     ...(guardados.length > 0 && { lazunoxBinarios: guardados }),
-    ...input.extraMetadata,
+    ...extras,
+    ...(campo && !opts.abortSignal?.aborted && {
+      lazunoxControl: campo,
+      lazunoxMcp: { server: entry.server, tool: key },
+    }),
   }
 
   const output = {

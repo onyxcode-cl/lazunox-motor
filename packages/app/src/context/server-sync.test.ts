@@ -13,11 +13,36 @@ import { estimateRootSessionTotal, loadRootSessions } from "./global-sync/sessio
 import { loadActiveSessionsQuery, loadMcpQuery, loadMcpResourcesQuery, seedActiveSessionStatuses } from "./server-sync"
 import { ServerScope } from "@/utils/server-scope"
 import { createServerSession } from "./server-session"
-import type { ServerApi } from "@/utils/server"
+import { createApiForServer, createSdkForServer, type ServerApi } from "@/utils/server"
 
 type McpApi = ServerApi["mcp"]
 
 describe("MCP queries", () => {
+  test("keeps legacy status and resource keys when a v1 server supplies the catalog", async () => {
+    const guide = { client: "docs", name: "Guide", uri: "docs://guide" }
+    const config = {
+      server: { url: "https://legacy.example.test" },
+      fetch: Object.assign(
+        async (input: Request | URL | string) => {
+          const path = new URL(input instanceof Request ? input.url : input).pathname
+          if (path === "/mcp") return Response.json({ docs: { status: "connected" } })
+          if (path === "/experimental/resource") return Response.json({ guide })
+          throw new Error(`Unexpected request to ${path}`)
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    }
+    const api = createApiForServer(config).mcp
+    const sdk = createSdkForServer({ ...config, directory: "/project" })
+    const protocol = Promise.resolve("v1" as const)
+    const client = new QueryClient()
+    const status = loadMcpQuery(ServerScope.local, "/project", api, sdk, protocol)
+    const catalog = loadMcpResourcesQuery(ServerScope.local, "/project", api, sdk, protocol)
+
+    expect(await client.fetchQuery(status)).toEqual({ docs: { status: "connected" } })
+    expect(await client.fetchQuery(catalog)).toEqual({ guide: { ...guide, server: "docs" } })
+  })
+
   test("loads current servers for the requested location", async () => {
     const calls: unknown[] = []
     const queryClient = new QueryClient()

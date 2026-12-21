@@ -1,5 +1,6 @@
 export * as PermissionSaved from "./saved"
 
+import { ShellRules } from "./shell-rules"
 import { eq } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Database } from "../database/database"
@@ -46,17 +47,18 @@ const layer = Layer.effect(
         .where(input?.projectID ? eq(PermissionTable.project_id, input.projectID) : undefined)
         .all()
         .pipe(Effect.orDie)
-      return rows.map(
+      return rows.filter((row) => row.action !== "bash" || ShellRules.valid(row.resource)).map(
         (row): Info => ({ id: row.id, projectID: row.project_id, action: row.action, resource: row.resource }),
       )
     })
 
     const add = Effect.fn("PermissionSaved.add")(function* (input: AddInput) {
-      if (!input.resources.length) return
+      const resources = input.resources.filter((resource) => input.action !== "bash" || ShellRules.valid(resource))
+      if (!resources.length) return
       yield* db
         .insert(PermissionTable)
         .values(
-          input.resources.map((resource) => ({
+          resources.map((resource) => ({
             id: ID.create(),
             project_id: input.projectID,
             action: input.action,

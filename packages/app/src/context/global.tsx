@@ -1,97 +1,103 @@
-import { createSimpleContext } from "@opencode-ai/ui/context"
-import { createEffect, createMemo, createRoot } from "solid-js"
+import { createEffect, createMemo, createRoot, getOwner, type ParentProps } from "solid-js"
 import { createStore } from "solid-js/store"
-import { createServerProjects, RECENTLY_CLOSED_DISPLAY_LIMIT, ServerConnection, useServer } from "./server"
+import { GlobalContextProvider } from "./global-context"
+import {
+  type createServerProjects,
+  isLocalHost,
+  RECENTLY_CLOSED_DISPLAY_LIMIT,
+  ServerConnection,
+  useServer,
+} from "./server"
 import { pathKey } from "@/utils/path-key"
 import { useServerHealth } from "@/utils/server-health"
 import { createServerSdkContext } from "./server-sdk"
 import { createServerSyncContext } from "./server-sync"
-import { getOwner } from "solid-js/web"
 import { QueryClient } from "@tanstack/solid-query"
 import type { ServerScope } from "@/utils/server-scope"
 
-export const { use: useGlobal, provider: GlobalProvider } = createSimpleContext({
-  name: "Global",
-  init: () => {
-    const server = useServer()
-    const serverHealth = useServerHealth(
-      () => server.list,
-      () => true,
-    )
-    const [store, setStore] = createStore({
-      settings: {
-        serverKey: undefined as ServerConnection.Key | undefined,
-      },
-    })
+export { useGlobal } from "./global-context"
 
-    const settingsServer = createMemo(() => {
-      const list = server.list
-      return list.find((conn) => ServerConnection.key(conn) === store.settings.serverKey) ?? list[0]
-    })
+export function GlobalProvider(props: ParentProps) {
+  const global = createGlobal()
+  return <GlobalContextProvider value={global}>{props.children}</GlobalContextProvider>
+}
 
-    createEffect(() => {
-      const conn = settingsServer()
-      const key = conn ? ServerConnection.key(conn) : undefined
-      if (store.settings.serverKey !== key) setStore("settings", "serverKey", key)
-    })
+export type Global = ReturnType<typeof createGlobal>
 
-    const serverCtxs = new Map<
-      ServerConnection.Key,
-      { dispose: () => void; serverCtx: ReturnType<typeof createServerCtx> }
-    >()
+function createGlobal() {
+  const server = useServer()
+  const serverHealth = useServerHealth(
+    () => server.list,
+    () => true,
+  )
+  const [store, setStore] = createStore({
+    settings: {
+      serverKey: undefined as ServerConnection.Key | undefined,
+    },
+  })
 
-    const owner = getOwner()
+  const settingsServer = createMemo(() => {
+    const list = server.list
+    return list.find((conn) => ServerConnection.key(conn) === store.settings.serverKey) ?? list[0]
+  })
 
-    const ensureServerCtx = (conn: ServerConnection.Any) => {
-      const key = ServerConnection.key(conn)
-      const existing = serverCtxs.get(key)
-      if (existing) return existing.serverCtx
-      const root = createRoot((dispose) => {
-        const serverCtx = createServerCtx(conn, server.scope(key), server.projects.forServer(key))
-        return { dispose, serverCtx }
-      }, owner as any)
-      serverCtxs.set(key, root)
-      return root.serverCtx
+  createEffect(() => {
+    const conn = settingsServer()
+    const key = conn ? ServerConnection.key(conn) : undefined
+    if (store.settings.serverKey !== key) setStore("settings", "serverKey", key)
+  })
+
+  const serverCtxs = new Map<ServerConnection.Key, { dispose: () => void; serverCtx: ServerCtx }>()
+
+  const owner = getOwner()
+
+  const ensureServerCtx = (conn: ServerConnection.Any) => {
+    const key = ServerConnection.key(conn)
+    const existing = serverCtxs.get(key)
+    if (existing) return existing.serverCtx
+    const root = createRoot((dispose) => {
+      const serverCtx = createServerCtx(conn, server.scope(key), server.projects.forServer(key))
+      return { dispose, serverCtx }
+    }, owner)
+    serverCtxs.set(key, root)
+    return root.serverCtx
+  }
+
+  createMemo(() => {
+    for (const conn of server.list) {
+      ensureServerCtx(conn)
     }
+  })
 
-    createMemo(() => {
-      for (const conn of server.list) {
-        ensureServerCtx(conn)
+  createEffect(() => {
+    for (const [key] of serverCtxs) {
+      if (!server.list.find((conn) => ServerConnection.key(conn) === key)) {
+        const { dispose } = serverCtxs.get(key)!
+        dispose()
+        serverCtxs.delete(key)
       }
-    })
+    }
+  })
 
-    createEffect(() => {
-      for (const [key] of serverCtxs) {
-        if (!server.list.find((conn) => ServerConnection.key(conn) === key)) {
-          const { dispose } = serverCtxs.get(key)!
-          dispose()
-          serverCtxs.delete(key)
-        }
-      }
-    })
-
-    return {
-      servers: {
-        list: () => server.list,
-        health: serverHealth,
-      },
-      settings: {
-        server: {
-          get key() {
-            return store.settings.serverKey
-          },
-          selected: settingsServer,
-          set(key: ServerConnection.Key) {
-            if (store.settings.serverKey !== key) setStore("settings", "serverKey", key)
-          },
+  return {
+    servers: {
+      list: () => server.list,
+      health: serverHealth,
+    },
+    settings: {
+      server: {
+        get key() {
+          return store.settings.serverKey
+        },
+        selected: settingsServer,
+        set(key: ServerConnection.Key) {
+          if (store.settings.serverKey !== key) setStore("settings", "serverKey", key)
         },
       },
-      ensureServerCtx(conn: ServerConnection.Any) {
-        return ensureServerCtx(conn)
-      },
-    }
-  },
-})
+    },
+    ensureServerCtx,
+  }
+}
 
 function createServerCtx(
   conn: ServerConnection.Any,
@@ -137,8 +143,7 @@ function createServerCtx(
       .map((worktree) => enrich({ worktree, expanded: false }))
   })
 
-  const isLocal =
-    (conn?.type === "sidecar" && conn.variant === "base") || (conn?.type === "http" && isLocalHost(conn.http.url))
+  const isLocal = ServerConnection.builtin(conn) || (conn.type === "http" && isLocalHost(conn.http.url))
 
   return {
     queryClient,
@@ -154,8 +159,3 @@ function createServerCtx(
 }
 
 export type ServerCtx = ReturnType<typeof createServerCtx>
-
-function isLocalHost(url: string) {
-  const host = url.replace(/^https?:\/\//, "").split(":")[0]
-  if (host === "localhost" || host === "127.0.0.1") return "local"
-}

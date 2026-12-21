@@ -10,6 +10,7 @@ import { SessionRevert } from "./revert"
 import { Session } from "./session"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
+import { admiteAuxiliar, isFree } from "@/provider/free"
 
 import { type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
@@ -61,8 +62,18 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { eq } from "drizzle-orm"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
+import { CierreTurno } from "./cierre-turno"
+import { Bucles } from "./bucles"
+import { proximaEntrada } from "./proxima-entrada"
+import { Continuidad } from "./continuidad"
+import { SoloGratis } from "./solo-gratis"
+import { EvidenciaTurno } from "./evidencia-turno"
+import { Todo } from "./todo"
+import { finalTitle, tituloBreve } from "./title"
 import { SessionTools } from "./tools"
 import { Objetivo } from "./objetivo"
+import { ObjetivoLocal } from "./objetivo-local"
+import { Storage } from "@/storage/storage"
 import * as Presupuesto from "./presupuesto"
 import * as SalidaCortada from "./salida-cortada"
 import { SessionProgreso } from "./progreso"
@@ -99,6 +110,20 @@ IMPORTANT:
 
 const STRUCTURED_OUTPUT_SYSTEM_PROMPT = `IMPORTANT: The user has requested structured output. You MUST use the StructuredOutput tool to provide your final response. Do NOT respond with plain text - you MUST call the StructuredOutput tool with your answer formatted according to the schema.`
 
+const COMPACTACION_SIN_PROGRESO =
+  "La compactación automática no avanza: después del resumen se repitieron las mismas acciones y el contexto volvió a llenarse. Se detuvo para no gastar cuota ni repetir herramientas. Reformula el pedido, divídelo o usa un modelo con más contexto."
+
+/** Herramientas (nombre y entrada) que el asistente pidió después del último resumen visible. */
+function accionesTrasResumen(msgs: SessionV1.WithParts[]) {
+  const desde = msgs.findLastIndex((m) => m.info.role === "assistant" && m.info.summary === true)
+  return JSON.stringify(
+    msgs
+      .slice(desde + 1)
+      .filter((m) => m.info.role === "assistant")
+      .flatMap((m) => m.parts.flatMap((p) => (p.type === "tool" ? [[p.tool, p.state.input]] : []))),
+  )
+}
+
 function mcpResourceBase64Size(value: string) {
   const trimmed = value.replace(/\s/g, "")
   const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0
@@ -109,12 +134,6 @@ function formatMcpResourceBytes(value: number) {
   if (value < 1024) return `${value} B`
   if (value < 1024 * 1024) return `${Math.ceil(value / 1024)} KB`
   return `${Math.ceil(value / (1024 * 1024))} MB`
-}
-
-function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
-  // cleanup() marks abandoned tool_use blocks this way after retries/aborts.
-  // They are not pending work and must not trigger an assistant-prefill request.
-  return part.state.status === "error" && part.state.metadata?.interrupted === true
 }
 
 export interface Interface {
@@ -159,12 +178,16 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const todos = yield* Todo.Service
+    const storage = yield* Storage.Service
     const { db } = database
-    const ops = Effect.fn("SessionPrompt.ops")(function* () {
+    const ops = Effect.fn("SessionPrompt.ops")(function* (freeOnly: boolean) {
       return {
         cancel: (sessionID: SessionID) => cancel(sessionID),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
-        prompt: (input: PromptInput) => prompt(input).pipe(Effect.catch(Effect.die)),
+        // El mismo canal sirve para task, skills y avisos de ayudantes en segundo plano.
+        prompt: (input: PromptInput) =>
+          prompt(freeOnly ? { ...input, parts: [...input.parts, SoloGratis.marcador()] } : input).pipe(Effect.catch(Effect.die)),
       } satisfies TaskPromptOps
     })
 
@@ -196,7 +219,7 @@ const layer = Layer.effect(
 
           const filepath = name.startsWith("~/")
             ? path.join(os.homedir(), name.slice(2))
-            : path.resolve(ctx.worktree, name)
+            : path.resolve(ctx.worktree === "/" ? ctx.directory : ctx.worktree, name)
 
           const info = yield* fsys.stat(filepath).pipe(Effect.option)
           if (Option.isNone(info)) {
@@ -242,10 +265,27 @@ const layer = Layer.effect(
 
       const ag = yield* agents.get("title")
       if (!ag) return
-      const mdl = ag.model
-        ? yield* provider.getModel(ag.model.providerID, ag.model.modelID)
-        : ((yield* provider.getSmallModel(input.providerID)) ??
-          (yield* provider.getModel(input.providerID, input.modelID)))
+      const principal = yield* provider.getModel(input.providerID, input.modelID)
+      const fallback = firstUser.parts
+        .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+        .join(" ")
+      const guardar = Effect.fn("SessionPrompt.saveTitle")(function* (texto: string) {
+        if (!texto) return
+        const actual = yield* sessions.get(input.session.id)
+        if (!Session.isDefaultTitle(actual.title)) return
+        yield* sessions.setTitle({ sessionID: input.session.id, title: texto })
+      })
+      // Un pedido breve ya sirve como título. Evita competir por la cuota del primer turno gratuito.
+      const automatico = !ag.model && !(yield* config.get()).small_model
+      const gratis = isFree(principal.cost)
+      const freeOnly = SoloGratis.activo(context) || SoloGratis.activo(input.history)
+      if (freeOnly && !gratis) return
+      if (automatico && gratis && firstUser.parts.filter((p) => p.type !== "text" || !p.ignored).length === 1 && tituloBreve(fallback))
+        return yield* guardar(fallback.trim())
+      const candidato = ag.model
+        ? yield* modeloDisponible(ag.model)
+        : yield* provider.getSmallModel(input.providerID, input.modelID)
+      const mdl = candidato && admiteAuxiliar(principal, candidato) ? candidato : principal
       const msgs = onlySubtasks
         ? [{ role: "user" as const, content: subtasks.map((p) => p.prompt).join("\n") }]
         : yield* MessageV2.toModelMessagesEffect(context, mdl)
@@ -253,13 +293,16 @@ const layer = Layer.effect(
         .stream({
           agent: ag,
           user: firstInfo,
-          system: [],
+          freeOnly,
           small: true,
           tools: {},
           model: mdl,
           sessionID: input.session.id,
           retries: 2,
-          messages: [{ role: "user", content: "Generate a title for this conversation:\n" }, ...msgs],
+          messages: msgs,
+          system: [
+            "Generate only the final conversation title in the language of the user's message. Return it inside <title>...</title>, with no reasoning or explanation.",
+          ],
         })
         .pipe(
           Stream.filter(LLMEvent.is.textDelta),
@@ -267,16 +310,7 @@ const layer = Layer.effect(
           Stream.mkString,
           Effect.orDie,
         )
-      const cleaned = text
-        .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
-        .split("\n")
-        .map((line) => line.trim())
-        .find((line) => line.length > 0)
-      if (!cleaned) return
-      const t = cleaned.length > 100 ? cleaned.substring(0, 97) + "..." : cleaned
-      yield* sessions
-        .setTitle({ sessionID: input.session.id, title: t })
-        .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
+      yield* guardar(finalTitle(text, fallback))
     })
 
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
@@ -289,7 +323,8 @@ const layer = Layer.effect(
     }) {
       const { task, model, lastUser, sessionID, session, msgs } = input
       const ctx = yield* InstanceState.context
-      const promptOps = yield* ops()
+      const freeOnly = SoloGratis.activo(msgs, lastUser.id)
+      const promptOps = yield* ops(freeOnly)
       const { task: taskTool } = yield* registry.named()
       const taskModel = task.model ? yield* getModel(task.model.providerID, task.model.modelID, sessionID) : model
       const assistantMessage: SessionV1.Assistant = yield* sessions.updateMessage({
@@ -475,6 +510,7 @@ const layer = Layer.effect(
         type: "text",
         text: "Summarize the task tool output above and continue with your task.",
         synthetic: true,
+        ...(freeOnly ? { metadata: SoloGratis.marca } : {}),
       } satisfies SessionV1.TextPart)
     })
 
@@ -506,14 +542,14 @@ const layer = Layer.effect(
                 throw error
               }
             }
-            const model = input.model ?? agent.model ?? (yield* currentModel(input.sessionID))
+            const model = input.model ?? (yield* currentModel(input.sessionID, agent.model))
             const userMsg: SessionV1.User = {
               id: input.messageID ?? MessageID.ascending(),
               sessionID: input.sessionID,
               time: { created: Date.now() },
               role: "user",
               agent: input.agent,
-              model: { providerID: model.providerID, modelID: model.modelID },
+              model,
             }
             yield* sessions.updateMessage(userMsg)
             const userPart: SessionV1.Part = {
@@ -651,7 +687,7 @@ const layer = Layer.effect(
       return yield* Effect.die(err)
     })
 
-    const currentModel = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const storedModel = Effect.fnUntraced(function* (sessionID: SessionID) {
       const current = yield* db
         .select({ model: SessionTable.model })
         .from(SessionTable)
@@ -669,10 +705,40 @@ const layer = Layer.effect(
         .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model)
         .pipe(Effect.orDie)
       if (Option.isSome(match) && match.value.info.role === "user") return match.value.info.model
-      return yield* provider.defaultModel().pipe(Effect.orDie)
     })
 
-    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (input: PromptInput) {
+    const modeloDisponible = (model: SessionV1.User["model"]) =>
+      provider
+        .getModel(model.providerID, model.modelID)
+        .pipe(Effect.catchIf(Provider.ModelNotFoundError.isInstance, () => Effect.succeed(undefined)))
+
+    const supportedVariant = Effect.fnUntraced(function* (model: SessionV1.User["model"], variant?: string) {
+      if (!variant || variant === "default") return
+      const full = yield* modeloDisponible(model)
+      return full?.variants && Object.hasOwn(full.variants, variant) ? variant : undefined
+    })
+
+    // Una preferencia del proyecto no equivale a que la persona haya elegido gastar saldo.
+    const modeloConfigurado = Effect.fnUntraced(function* (
+      base: SessionV1.User["model"],
+      preferido?: SessionV1.User["model"],
+    ) {
+      if (!preferido || (base.modelID === preferido.modelID && base.providerID === preferido.providerID)) return base
+      const principal = yield* modeloDisponible(base)
+      if (!principal) return isFree((yield* modeloDisponible(preferido))?.cost) ? preferido : base
+      if (!isFree(principal.cost)) return preferido
+      return admiteAuxiliar(principal, yield* modeloDisponible(preferido)) ? preferido : base
+    })
+
+    const currentModel = Effect.fnUntraced(function* (sessionID: SessionID, preferido?: SessionV1.User["model"]) {
+      // Una sesión derivada puede tener historial con modelo, aunque aún falte el campo de la sesión.
+      const previo: SessionV1.User["model"] | undefined = yield* storedModel(sessionID)
+      if (!previo) return preferido ?? (yield* provider.defaultModel().pipe(Effect.orDie))
+      const model = yield* modeloConfigurado(previo, preferido)
+      return { ...model, variant: yield* supportedVariant(model, model.variant) }
+    })
+
+    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (input: PromptInput, current: Session.Info) {
       const agentName = input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
       if (!ag) {
@@ -689,15 +755,10 @@ const layer = Layer.effect(
         throw error
       }
 
-      const model = input.model ?? ag.model ?? (yield* currentModel(input.sessionID))
+      // An explicit model without a variant resets the session to automatic.
+      const model: SessionV1.User["model"] = input.model ?? (yield* currentModel(input.sessionID, ag.model))
       const same = ag.model && model.providerID === ag.model.providerID && model.modelID === ag.model.modelID
-      const full =
-        !input.variant && ag.variant && same
-          ? yield* provider
-              .getModel(model.providerID, model.modelID)
-              .pipe(Effect.catchIf(Provider.ModelNotFoundError.isInstance, () => Effect.succeed(undefined)))
-          : undefined
-      const variant = input.variant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
+      const variant = input.variant ?? model.variant ?? (same ? yield* supportedVariant(model, ag.variant) : undefined)
 
       const info: SessionV1.User = {
         id: input.messageID ?? MessageID.ascending(),
@@ -715,7 +776,6 @@ const layer = Layer.effect(
         format: input.format,
       }
 
-      const current = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       if (
         current.agent !== info.agent ||
         current.model?.providerID !== info.model.providerID ||
@@ -1038,6 +1098,7 @@ const layer = Layer.effect(
         return [{ ...part, messageID: info.id, sessionID: input.sessionID }]
       })
 
+      const freeOnly = SoloGratis.marcado(input.parts)
       const resolvedParts = yield* Effect.forEach(input.parts, resolvePart, { concurrency: "unbounded" }).pipe(
         Effect.map((x) => x.flat().map(assign)),
       )
@@ -1053,6 +1114,9 @@ const layer = Layer.effect(
         },
         { message: info, parts: resolvedParts },
       )
+      // Un complemento puede reescribir las partes de texto, pero nunca levantar el límite elegido.
+      if (freeOnly && !SoloGratis.marcado(resolvedParts))
+        resolvedParts.push(assign({ ...SoloGratis.marcador(), sessionID: input.sessionID, messageID: info.id }))
 
       const parts = yield* Effect.forEach(resolvedParts, (part) =>
         part.type === "file" && part.mime.startsWith("image/")
@@ -1103,7 +1167,7 @@ const layer = Layer.effect(
       if (input.parts.some((p) => !(p.type === "text" && p.synthetic === true)))
         Objetivo.personaEscribio(String(input.sessionID), MessageID.ascending())
       yield* revert.cleanup(session)
-      const message = yield* createUserMessage(input)
+      const message = yield* createUserMessage(input, session)
       // Lazunox: tras «restaurar solo el código» el modelo recibe UNA vez la lista de archivos que cambiaron de estado.
       const notaRebobinar = yield* revert.consumirNota(input.sessionID)
       if (notaRebobinar) {
@@ -1130,6 +1194,8 @@ const layer = Layer.effect(
       }
 
       if (input.noReply === true) return message
+      if (input.parts.some((part) => !(part.type === "text" && part.synthetic === true)))
+        yield* state.interruptRetry(input.sessionID)
       return yield* loop({ sessionID: input.sessionID })
     })
 
@@ -1145,17 +1211,6 @@ const layer = Layer.effect(
     // ------------------------------------------------------------------------------------------ Lazunox (3A): modo objetivo + gancho Stop
     const MAX_CONTINUACIONES_GANCHO = 5
     const MAX_RAZON_GANCHO = 2000
-    const RECHAZOS = ["The user rejected permission to use this specific tool call.", "The user dismissed this question"]
-
-    /** ¿El último turno terminó porque la persona rechazó un permiso o descartó una pregunta? */
-    const huboRechazo = (asistentes: SessionV1.WithParts[]) =>
-      asistentes.some((m) =>
-        m.parts.some((p) => {
-          if (p.type !== "tool" || p.state.status !== "error") return false
-          const error = p.state.error
-          return RECHAZOS.some((r) => error.startsWith(r))
-        }),
-      )
 
     const mensajeSintetico = Effect.fn("SessionPrompt.mensajeSintetico")(function* (
       sessionID: SessionID,
@@ -1170,7 +1225,7 @@ const layer = Layer.effect(
         time: { created: Date.now() },
         agent: lastUser.agent,
         model: lastUser.model,
-        tools: lastUser.tools,
+        ...Continuidad.contrato(lastUser),
       })
       yield* sessions.updatePart({
         id: PartID.ascending(),
@@ -1182,6 +1237,16 @@ const layer = Layer.effect(
         metadata,
       })
     })
+
+    const avisarFalloPlan = (asistente: SessionV1.Assistant) =>
+      sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: asistente.id,
+        sessionID: asistente.sessionID,
+        type: "text",
+        text: "\n\n" + SessionReminders.AVISO_FALLO,
+        metadata: { lazunox_verificacion: "fallida" },
+      })
 
     const anotarObjetivo = Effect.fn("SessionPrompt.anotarObjetivo")(function* (
       asistente: SessionV1.Assistant,
@@ -1266,19 +1331,24 @@ const layer = Layer.effect(
       return { corrio: true as const, codigo, salida: exit.value.output }
     })
 
-    /** Juez: modelo pequeño del mismo proveedor, SIN resultados de herramientas. Cualquier fallo = «sigue». */
+    /** Juez del mismo proveedor. Recibe contadores y nunca la salida de las herramientas. */
     const juzgar = Effect.fn("SessionPrompt.juzgarObjetivo")(function* (input: {
       session: Session.Info
       lastUser: SessionV1.User
       msgs: SessionV1.WithParts[]
       condicion: string
+      evidencia: EvidenciaTurno.Resumen
     }) {
       const ag = (yield* agents.get("title")) ?? (yield* agents.get(input.lastUser.agent))
       if (!ag) return "sigue" as const
       const { providerID, modelID } = input.lastUser.model
       // El juez ve la conversación: solo un modelo pequeño del MISMO proveedor que eligió la persona (un `small_model` de otro proveedor
       // mandaría el texto a un servicio distinto); si no hay, el modelo de la propia sesión.
-      const pequeno = yield* provider.getSmallModel(providerID)
+      // Copilot puede ofrecer un modelo utilitario reservado a títulos. El juez conserva el modelo
+      // elegido en la sesión, también cuando su tarifa es gratuita.
+      const pequeno = providerID.includes("github-copilot")
+        ? undefined
+        : yield* provider.getSmallModel(providerID, modelID)
       const mdl =
         pequeno && pequeno.providerID === providerID
           ? pequeno
@@ -1286,9 +1356,11 @@ const layer = Layer.effect(
       const { pedido, respuesta } = Objetivo.extraerParaJuez(input.msgs)
       const texto = yield* llm
         .stream({
-          agent: ag,
-          user: input.lastUser,
-          system: [Objetivo.promptJuez()],
+          // Los complementos también consultan el nombre del agente para clasificar las solicitudes.
+          agent: { ...ag, name: "juez-objetivo", prompt: Objetivo.promptJuez(input.evidencia) },
+          user: { ...input.lastUser, system: undefined },
+          freeOnly: SoloGratis.activo(input.msgs, input.lastUser.id),
+          system: [],
           small: true,
           tools: {},
           model: mdl,
@@ -1312,53 +1384,70 @@ const layer = Layer.effect(
     const despuesDelBucle = Effect.fn("SessionPrompt.despuesDelBucle")(function* (
       sessionID: SessionID,
       ganchos: number,
+      msgs: SessionV1.WithParts[],
+      historial: SessionV1.WithParts[],
+      intentos: SessionV1.WithParts[],
     ) {
       const id = String(sessionID)
-      const msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
-      const { user: lastUser } = MessageV2.latest(msgs)
-      const ultimo = msgs.findLast((m) => m.info.role === "assistant")
-      if (!lastUser || !ultimo || ultimo.info.role !== "assistant") return { seguir: false }
-      const asistente = ultimo.info
-      // Con error, interrumpido o salida estructurada no se continúa nada.
-      if (asistente.error || asistente.parentID !== lastUser.id || lastUser.format?.type === "json_schema")
-        return { seguir: false }
+      const cierre = CierreTurno.paraContinuar(msgs)
+      if (!cierre) return { seguir: false }
+      const { user: lastUser, assistant: asistente } = cierre
+      const inicio = intentos.findLast((m) => m.info.role === "user")
+      const rechazo = CierreTurno.huboRechazo(intentos, inicio?.info.id ?? lastUser.id)
       // Lazunox (7.4): la última respuesta se cortó por el límite de salida y no dejó llamadas a herramienta: aviso sintético y otro turno
       // (la racha de 3 se corta en el inicio del bucle). Con `presupuesto.continuar` la continuación ya la hace el procesador.
       if (
-        SalidaCortada.activo() &&
-        asistente.finish === "length" &&
-        SalidaCortada.racha(msgs) < SalidaCortada.MAX_RACHA &&
+        cierre.cortada &&
+        !rechazo &&
         !Presupuesto.leer((yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata)?.continuar &&
-        !ultimo.parts.some((p) => p.type === "tool")
+        !cierre.parts.some((p) => p.type === "tool")
       ) {
         yield* mensajeSintetico(sessionID, lastUser, SalidaCortada.AVISO_SINTETICO, { [SalidaCortada.MARCA]: "aviso" })
         return { seguir: true, ganchos }
       }
       const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
-      const delTurno = msgs.filter((m) => m.info.role === "assistant" && m.info.parentID === lastUser.id)
       let sinGancho = false
 
       const obj = Objetivo.activo(id)
       if (obj) {
+        const aviso = "No se pudo guardar el estado del objetivo. Al reiniciar podría aparecer una versión anterior."
+        const guardar = () =>
+          ObjetivoLocal.guardar(session, obj).pipe(
+            Effect.provideService(Storage.Service, storage),
+            Effect.retry({ times: 1 }),
+            Effect.as(true),
+            Effect.catch(() => Effect.logWarning(aviso, { sessionID }).pipe(Effect.as(false))),
+          )
         const termina = Effect.fnUntraced(function* (estado: Objetivo.Estado, motivo?: string, dim?: Presupuesto.Dimension) {
+          if (Objetivo.activo(id) !== obj) return
           Objetivo.finalizar(id, estado, motivo)
-          yield* anotarObjetivo(asistente, Objetivo.textoFinal(estado, { ...obj, motivo }, dim), estado)
+          const guardado = yield* guardar()
+          if (Objetivo.obtener(id) !== obj || obj.estado !== estado) {
+            sinGancho = true
+            return
+          }
+          const texto = Objetivo.textoFinal(estado, { ...obj, motivo }, dim)
+          yield* anotarObjetivo(asistente, guardado ? texto : texto + "\n" + aviso, estado)
+          if (!guardado) sinGancho = true
           if (estado !== "cumplido") sinGancho = true
         })
-        if (huboRechazo(delTurno)) {
+        if (rechazo) {
           yield* termina("pausado", "se rechazó un permiso o se descartó una pregunta")
         } else if ((yield* permission.list()).some((p) => p.sessionID === sessionID)) {
           yield* termina("pausado", "hay un permiso pendiente de respuesta")
         } else {
+          if (Objetivo.activo(id) !== obj) return { seguir: false }
           let verificacion: { codigo: number | null; salida: string } | undefined
           let decidido = false
           if (obj.verificar) {
             const r = yield* correrVerificacion({ session, lastUser, asistente, msgs, comando: obj.verificar })
+            if (Objetivo.activo(id) !== obj) return { seguir: false, detener: true }
             if (!r.corrio) {
               decidido = true
               yield* termina("pausado", r.motivo)
             } else if (r.codigo === 0) {
               decidido = true
+              obj.ultimaVerificacion = { codigo: 0, salida: "" }
               yield* termina("cumplido", `\`${obj.verificar}\` salió con código 0`)
             } else {
               verificacion = { codigo: r.codigo, salida: r.salida }
@@ -1371,8 +1460,17 @@ const layer = Layer.effect(
             yield* termina("presupuesto_agotado", undefined, agotada)
           }
           let veredicto: Objetivo.Veredicto | undefined
+          let pendiente: string | undefined
           if (!decidido && !obj.verificar) {
-            veredicto = yield* juzgar({ session, lastUser, msgs, condicion: obj.condicion })
+            const evidencia = EvidenciaTurno.resumir(historial, obj.condicion)
+            pendiente = SessionReminders.falloPendiente(historial, yield* todos.get(sessionID))
+              ? SessionReminders.AVISO_FALLO + " Corrige la causa y comprueba de nuevo la tarea con todowrite."
+              : EvidenciaTurno.pendientes(evidencia)
+            if (Objetivo.activo(id) !== obj) return { seguir: false }
+            veredicto = pendiente
+              ? "sigue"
+              : yield* juzgar({ session, lastUser, msgs: historial, condicion: obj.condicion, evidencia })
+            if (Objetivo.activo(id) !== obj) return { seguir: false, detener: true }
             obj.ultimoVeredicto = veredicto
             if (veredicto === "cumplido") {
               decidido = true
@@ -1383,7 +1481,7 @@ const layer = Layer.effect(
             }
           }
           if (!decidido) {
-            const progreso = SessionProgreso.progresoPorTurno(SessionTurnos.agrupar(msgs))
+            const progreso = SessionProgreso.progresoPorTurno(SessionTurnos.agrupar(intentos))
             if (Objetivo.sinAvance(obj, progreso)) {
               decidido = true
               yield* termina("bloqueado")
@@ -1392,13 +1490,22 @@ const layer = Layer.effect(
               yield* termina("tope")
             }
           }
-          if (!decidido) {
+          if (!decidido && Objetivo.activo(id) === obj) {
             obj.iteraciones += 1
             obj.actualizado = Date.now()
+            const guardado = yield* guardar()
+            if (Objetivo.activo(id) !== obj) return { seguir: false }
+            if (!guardado) {
+              obj.iteraciones -= 1
+              Objetivo.pausar(id, aviso)
+              yield* anotarObjetivo(asistente, "Objetivo en pausa. " + aviso, "pausado")
+              return { seguir: false, detener: true }
+            }
             yield* mensajeSintetico(
               sessionID,
               lastUser,
-              Objetivo.plantillaContinuacion({ info: obj, verificacion, veredicto }),
+              Objetivo.plantillaContinuacion({ info: obj, verificacion, veredicto }) +
+                (pendiente ? "\n" + pendiente : ""),
               { lazunox_objetivo: "continuar" },
             )
             return { seguir: true, ganchos: 0 }
@@ -1407,7 +1514,9 @@ const layer = Layer.effect(
       }
 
       // Gancho Stop (3D): solo si la sesión iba a terminar de verdad; nunca después de agotar el presupuesto ni tras un rechazo.
-      if (sinGancho || huboRechazo(delTurno) || Presupuesto.estaAgotado(id, session.metadata)) return { seguir: false }
+      if (sinGancho || rechazo) return { seguir: false, detener: true }
+      if ((obj && Objetivo.obtener(id) !== obj) || Presupuesto.estaAgotado(id, session.metadata))
+        return { seguir: false }
       if (ganchos >= MAX_CONTINUACIONES_GANCHO) return { seguir: false }
       const salida = yield* plugin.trigger(
         "experimental.session.stop",
@@ -1420,12 +1529,37 @@ const layer = Layer.effect(
       return { seguir: true, ganchos: ganchos + 1 }
     })
 
-    const runLoop: (sessionID: SessionID, ganchos?: number) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
+    const runLoop: (
+      sessionID: SessionID,
+      ganchos?: number,
+      todoProgress?: ReturnType<typeof SessionReminders.todoProgress>,
+      closeTodo?: boolean,
+    ) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
       "SessionPrompt.run",
-    )(function* (sessionID: SessionID, ganchos: number = 0) {
+    )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false) {
         const ctx = yield* InstanceState.context
+        // El vistazo, la fecha y las referencias se fijan al primer paso del turno, por modelo.
+        // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.
+        const environments = new Map<string, Effect.Effect<string[]>>()
+        let origen: ReturnType<typeof Continuidad.referencia>
+        let inicial: { id: MessageID; ref: ReturnType<typeof Continuidad.referencia> } | undefined
         let structured: unknown
         let step = 0
+        // Acciones del asistente desde el último resumen cuando se pidió la compactación automática anterior de este bucle.
+        let firmaCompactada: string | undefined
+        const sinProgreso = Effect.fn("SessionPrompt.sinProgreso")(function* (assistant: SessionV1.Assistant) {
+          const firma = accionesTrasResumen(
+            yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)),
+          )
+          if (firma !== firmaCompactada) {
+            firmaCompactada = firma
+            return false
+          }
+          assistant.error = new NamedError.Unknown({ message: COMPACTACION_SIN_PROGRESO }).toObject()
+          yield* sessions.updateMessage(assistant)
+          yield* events.publish(Session.Event.Error, { sessionID, error: assistant.error })
+          return true
+        })
         // B4: los permisos de la SESIÓN pueden cambiar entre pasos (p. ej. una skill con `allowed-tools` escribe su bloque al cargarse):
         // se vuelven a leer en cada paso para que las herramientas denegadas desaparezcan desde el SIGUIENTE paso, no al turno siguiente.
         let session = yield* sessions.get(sessionID).pipe(Effect.orDie)
@@ -1439,55 +1573,29 @@ const layer = Layer.effect(
             Effect.provideService(Database.Service, database),
           )
 
-          const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = MessageV2.latest(msgs)
-
-          if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
-
-          const lastAssistantMsg = msgs.findLast(
-            (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
-          )
-          // Some providers return "stop" even when the assistant message contains
-          // tool calls. Keep the loop running so tool results can be sent back to
-          // the model, but ignore cleanup-marked interrupted orphans.
-          const hasToolCalls =
-            lastAssistantMsg?.parts.some(
-              (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
-            ) ?? false
-
-          // Lazunox (7.4): tras 3 respuestas seguidas cortadas por el límite de salida, la sesión falla con un error propio.
-          if (
-            SalidaCortada.activo() &&
-            lastAssistant?.finish === "length" &&
-            !lastAssistant.error &&
-            SalidaCortada.racha(msgs) >= SalidaCortada.MAX_RACHA
-          ) {
-            lastAssistant.error = new NamedError.Unknown({ message: SalidaCortada.ERROR_RACHA }).toObject()
-            yield* sessions.updateMessage(lastAssistant)
-            yield* events.publish(Session.Event.Error, { sessionID, error: lastAssistant.error })
+          const paso = CierreTurno.antesDelPaso(msgs, closeTodo)
+          if (paso.accion === "error-racha") {
+            paso.assistant.error = new NamedError.Unknown({ message: SalidaCortada.ERROR_RACHA }).toObject()
+            yield* sessions.updateMessage(paso.assistant)
+            yield* events.publish(Session.Event.Error, { sessionID, error: paso.assistant.error })
             break
           }
 
-          if (
-            lastAssistant?.finish &&
-            !["tool-calls", "unknown"].includes(lastAssistant.finish) &&
-            !hasToolCalls &&
-            lastAssistant.parentID === lastUser.id
-          ) {
-            const orphan = lastAssistantMsg?.parts.find(
-              (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
-            )
-            if (orphan) {
+          if (paso.accion === "cerrar") {
+            if (paso.orphan) {
               yield* Effect.logWarning("loop exit with orphaned interrupted tool", {
                 "session.id": sessionID,
-                messageID: lastAssistant.id,
-                tool: orphan.tool,
-                callID: orphan.callID,
+                messageID: paso.assistant.id,
+                tool: paso.orphan.tool,
+                callID: paso.orphan.callID,
               })
             }
             yield* Effect.logInfo("exiting loop", { "session.id": sessionID })
             break
           }
 
+          const { user: lastUser, finished: lastFinished, tasks } = paso
+          const freeOnly = SoloGratis.activo(msgs, lastUser.id)
           step++
           if (step === 1)
             yield* title({
@@ -1497,7 +1605,11 @@ const layer = Layer.effect(
               history: msgs,
             }).pipe(Effect.ignore, Effect.forkIn(scope))
 
-          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID)
+          const model = yield* getModel(lastUser.model.providerID, lastUser.model.modelID, sessionID).pipe(
+            Effect.map((model) => closeTodo
+              ? { ...model, limit: { ...model.limit, output: Math.min(model.limit.output, SessionReminders.TODO_CLOSE_TOKENS) } }
+              : model),
+          )
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
@@ -1508,11 +1620,14 @@ const layer = Layer.effect(
           if (task?.type === "compaction") {
             const result = yield* compaction.process({
               messages: msgs,
-              parentID: lastUser.id,
+              // Puede haber llegado otra instrucción mientras se esperaba el resumen.
+              parentID: task.messageID,
               sessionID,
               auto: task.auto,
               overflow: task.overflow,
             })
+            // El editor enviará el pedido que quedó en pausa. No continuar ni evaluar el pedido anterior.
+            if (result === "enviar") return yield* lastAssistant(sessionID)
             if (result === "stop") break
             continue
           }
@@ -1520,8 +1635,16 @@ const layer = Layer.effect(
           if (
             lastFinished &&
             lastFinished.summary !== true &&
-            (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model, sessionID, messages: msgs }))
+            (yield* compaction.isOverflow({
+              tokens: proximaEntrada(msgs, lastFinished, model),
+              model,
+              sessionID,
+              messages: msgs,
+            }))
           ) {
+            // Lazunox: si tras un resumen el modelo repite exactamente las mismas acciones y el contexto vuelve a llenarse,
+            // otro resumen no ayuda y el bucle gastaría cuota y repetiría herramientas sin fin.
+            if (yield* sinProgreso(lastFinished)) break
             yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
             continue
           }
@@ -1537,7 +1660,47 @@ const layer = Layer.effect(
           // Lazunox (6.3 · H4): nivel de exhaustividad pedido a `explore`; solo puede BAJAR el tope propio del agente.
           const maxSteps = ExhaustividadExplore.topeEfectivo(agent.steps, ExhaustividadExplore.nivelDe(sessionID)) ?? Infinity
           const isLastStep = step >= maxSteps
-          msgs = yield* SessionReminders.apply({ messages: msgs, agent, session }).pipe(
+          const trackTodo = SessionReminders.tracksTodos(session, agent.name)
+          if (
+            closeTodo &&
+            Permission.disabled(["todowrite"], Permission.efectivo({ agent, session, directory: ctx.directory })).has("todowrite")
+          ) break
+          // Si el resumen dejó fuera el pedido, recuperarlo una vez por bucle. Nunca guardarlo en el resumen.
+          const visible = msgs.findLast(Continuidad.pedidoReal)
+          if (visible) origen = undefined
+          const indice = msgs.findLastIndex(Continuidad.reanudacion)
+          if (indice >= 0 && (!visible || msgs[indice]!.info.id === lastUser.id)) {
+            if (!visible && !origen) {
+              const pedido = yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.map((rows) => rows.at(-1)),
+              )
+              if (pedido) origen = Continuidad.referencia(pedido)
+            }
+            if (!inicial) {
+              // `stream` recorre de lo más nuevo a lo más viejo: el último pedido real de la lista es el primero de la sesión.
+              const primero = yield* MessageV2.stream(sessionID).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.map((rows) => rows.findLast(Continuidad.pedidoReal)),
+              )
+              if (primero) inicial = { id: primero.info.id, ref: Continuidad.referencia(primero) }
+            }
+            // El primer pedido se recuerda solo si el resumen lo dejó fuera del historial visible.
+            const primeroOculto = inicial && !msgs.some((m) => m.info.id === inicial!.id) ? inicial.ref : undefined
+            msgs[indice] = Continuidad.recordar(
+              msgs[indice]!,
+              origen,
+              Objetivo.activo(sessionID)?.condicion,
+              model.limit.context,
+              primeroOculto,
+            )
+          }
+          msgs = yield* SessionReminders.apply({
+            messages: msgs,
+            agent,
+            session,
+            todo: closeTodo ? SessionReminders.TODO_CLOSE : trackTodo ? todoProgress.next() : undefined,
+          }).pipe(
             Effect.provideService(RuntimeFlags.Service, flags),
             Effect.provideService(FSUtil.Service, fsys),
             Effect.provideService(Session.Service, sessions),
@@ -1587,11 +1750,11 @@ const layer = Layer.effect(
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
           const outcome: "break" | "continue" = yield* Effect.gen(function* () {
-            const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
+            const lastUserMsg = msgs.findLast((m) => m.info.id === lastUser.id)
             const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
-            const promptOps = yield* ops()
+            const promptOps = yield* ops(freeOnly)
 
-            const tools = yield* SessionTools.resolve({
+            const availableTools = yield* SessionTools.resolve({
               agent,
               session,
               model,
@@ -1608,6 +1771,12 @@ const layer = Layer.effect(
               Effect.provideService(Truncate.Service, truncate),
               Effect.provideService(RuntimeFlags.Service, flags),
             )
+            // También se restringe el ejecutor, no solo el catálogo anunciado al proveedor.
+            if (closeTodo && !availableTools.todowrite) {
+              yield* sessions.removeMessage({ sessionID, messageID: msg.id })
+              return "break" as const
+            }
+            const tools = closeTodo ? { todowrite: availableTools.todowrite } : availableTools
 
             if (lastUser.format?.type === "json_schema") {
               tools["StructuredOutput"] = createStructuredOutputTool({
@@ -1621,6 +1790,8 @@ const layer = Layer.effect(
             if (step === 1)
               yield* summary.summarize({ sessionID, messageID: lastUser.id }).pipe(Effect.ignore, Effect.forkIn(scope))
 
+            const notaCiclo =
+              !isLastStep && !closeTodo && lastUser.format?.type !== "json_schema" ? Bucles.avisoSinCambios(msgs) : undefined
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
             // Lazunox (6.3): contexto mínimo para ayudantes de solo lectura (apagado por defecto). Solo recorta contexto fijo;
@@ -1635,9 +1806,12 @@ const layer = Layer.effect(
                 `contexto "minimo" ignorado para el agente ${agent.name} (${contexto === "rechazado-edita" ? "puede editar" : "agente que nunca lo usa"})`,
               )
             const minimo = contexto === "minimo"
+            const environmentKey = JSON.stringify([model.providerID, model.api.id])
+            const environment = environments.get(environmentKey) ?? (yield* Effect.cached(sys.environment(model)))
+            environments.set(environmentKey, environment)
             const [skillsActual, env, instructionsActual, mcpInstructions] = yield* Effect.all([
               minimo ? Effect.succeed(undefined) : sys.skills(agent),
-              sys.environment(model),
+              environment,
               minimo ? Effect.succeed([] as string[]) : instruction.system().pipe(Effect.orDie),
               minimo ? sys.mcp(agent, session.permission, true) : sys.mcp(agent, session.permission),
             ])
@@ -1671,7 +1845,9 @@ const layer = Layer.effect(
                 InstruccionesDiff.anunciadoEn(sessionID, user.info.id)
               }
             }
-            const modelMsgs = yield* MessageV2.toModelMessagesEffect(msgs, model)
+            const recordar = trackTodo && !closeTodo && !isLastStep && lastUser.format?.type !== "json_schema"
+            const history = recordar ? SessionReminders.recordarComprobacion(msgs, lastUser.id) : msgs
+            const modelMsgs = yield* MessageV2.toModelMessagesEffect(history, model)
             // Lazunox (Q1.1): mientras haya conectores MCP conectando, nota efímera al final (no se guarda ni toca el sistema fijo: la caché del inicio se conserva).
             // Solo se nombran los conectores cuyas herramientas el agente podría ver: misma comprobación que oculta las herramientas MCP
             // (`Permission.disabled` con las reglas efectivas del agente y la sesión), sobre un nombre de herramienta de ese conector.
@@ -1689,21 +1865,45 @@ const layer = Layer.effect(
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
             const result = yield* handle.process({
               user: lastUser,
+              freeOnly,
               // Sin prompt propio, un ayudante en contexto mínimo usa el corto en vez del base largo del proveedor.
               agent: minimo && !agent.prompt ? { ...agent, prompt: ContextoMinimo.promptCorto } : agent,
               permission: session.permission,
               sessionID,
               parentSessionID: session.parentID,
               system,
+              visualHistory: model.capabilities?.input?.image
+                ? { messages: history, convertedLength: modelMsgs.length, model }
+                : undefined,
               messages: [
                 ...modelMsgs,
                 ...(notaMcp ? [{ role: "user" as const, content: notaMcp }] : []),
-                ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
+                ...(notaCiclo ? [{ role: "user" as const, content: notaCiclo }] : []),
+                ...(isLastStep && !closeTodo ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
               ],
               tools,
               model,
-              toolChoice: format.type === "json_schema" ? "required" : isLastStep && ultimoPasoSinHerramientas() ? "none" : undefined,
+              toolChoice: closeTodo
+                ? "auto"
+                : format.type === "json_schema"
+                  ? "required"
+                  : isLastStep && ultimoPasoSinHerramientas() ? "none" : undefined,
             })
+
+            // Un fallo en la última comprobación se comunica sin volver a pedir el cierre al modelo.
+            if (closeTodo) {
+              const parts = yield* MessageV2.parts(handle.message.id).pipe(Effect.provideService(Database.Service, database))
+              const cierre = [{ info: handle.message, parts }]
+              if (!handle.message.error && SessionReminders.falloPendiente(cierre, yield* todos.get(sessionID)))
+                yield* avisarFalloPlan(handle.message)
+              return "break" as const
+            }
+            if (trackTodo) {
+              todoProgress.observe(
+                yield* MessageV2.parts(handle.message.id).pipe(Effect.provideService(Database.Service, database)),
+                yield* todos.get(sessionID),
+              )
+            }
 
             if (structured !== undefined) {
               handle.message.structured = structured
@@ -1712,8 +1912,7 @@ const layer = Layer.effect(
               return "break" as const
             }
 
-            const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
-            if (finished && !handle.message.error) {
+            if (CierreTurno.finalizo(handle.message.finish) && !handle.message.error) {
               // Surface any content-filter finish (e.g. Anthropic stop_reason:
               // refusal) as an error. These turns may have produced no visible
               // output at all — previously the session went idle silently — or
@@ -1737,7 +1936,11 @@ const layer = Layer.effect(
             }
 
             if (result === "stop") return "break" as const
-            if (result === "compact") {
+            // Un stop con la ventana llena ya puede ser la respuesta final. Crear aquí un resumen
+            // reabriría el mismo turno. antesDelPaso lo cierra o, si quedan herramientas locales
+            // o un nuevo pedido, la comprobación de desborde compacta antes de la siguiente llamada.
+            if (result === "compact" && handle.message.finish !== "stop") {
+              if (yield* sinProgreso(handle.message)) return "break" as const
               yield* compaction.create({
                 sessionID,
                 agent: lastUser.agent,
@@ -1756,8 +1959,28 @@ const layer = Layer.effect(
         }
 
         // Lazunox (3A): objetivo y gancho Stop. Si dejaron un mensaje sintético, se da otro turno (acotado por los topes de arriba).
-        const despues = yield* despuesDelBucle(sessionID, ganchos)
-        if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos)
+        if (!closeTodo) {
+          // El resumen es para el modelo. Para cerrar, verificar y medir progreso cuentan los hechos del pedido real.
+          const msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+          const compacto = msgs.some(Continuidad.marcador)
+          const historial = compacto && !msgs.some(Continuidad.pedidoReal)
+            ? (yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
+                Effect.provideService(Database.Service, database),
+              )).reverse()
+            : msgs
+          if (historial !== msgs && historial.at(-1)?.info.id !== msgs.at(-1)?.info.id)
+            return yield* lastAssistant(sessionID)
+          const intentos = compacto ? Continuidad.intentos(historial) : msgs
+          const despues = yield* despuesDelBucle(sessionID, ganchos, msgs, historial, intentos)
+          if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos, todoProgress)
+
+          const asistente = CierreTurno.paraPlan(intentos, session, step)
+          if (!despues.detener && asistente && !Presupuesto.estaAgotado(String(sessionID), session.metadata)) {
+            const plan = yield* todos.get(sessionID)
+            if (SessionReminders.falloPendiente(historial, plan)) yield* avisarFalloPlan(asistente)
+            else if (Todo.pendientes(plan)) return yield* runLoop(sessionID, ganchos, todoProgress, true)
+          }
+        }
 
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
         return yield* lastAssistant(sessionID)
@@ -1831,15 +2054,16 @@ const layer = Layer.effect(
       }
       template = template.trim()
 
-      const taskModel = yield* Effect.gen(function* () {
-        if (cmd.model) return Provider.parseModel(cmd.model)
-        if (cmd.agent) {
-          const cmdAgent = yield* agents.get(cmd.agent)
-          if (cmdAgent?.model) return cmdAgent.model
-        }
-        if (input.model) return Provider.parseModel(input.model)
-        return yield* currentModel(input.sessionID)
-      })
+      const base = input.model ? Provider.parseModel(input.model) : yield* currentModel(input.sessionID)
+      // Los comandos no llevan partes de texto del cliente. La plantilla y el agente no pueden
+      // retirar el límite del último pedido cuando se conserva el modelo de la conversación.
+      const previous = input.model ? yield* storedModel(input.sessionID) : base
+      const freeOnly =
+        previous?.providerID === base.providerID &&
+        previous.modelID === base.modelID &&
+        (yield* SoloGratis.enSesion(sessions, input.sessionID))
+      const preferido = cmd.model ? Provider.parseModel(cmd.model) : cmd.agent ? (yield* agents.get(cmd.agent))?.model : undefined
+      const taskModel = freeOnly ? base : yield* modeloConfigurado(base, preferido)
 
       yield* getModel(taskModel.providerID, taskModel.modelID, input.sessionID)
 
@@ -1852,7 +2076,11 @@ const layer = Layer.effect(
         throw error
       }
 
-      const templateParts = yield* resolvePromptParts(template)
+      const templateParts = (yield* resolvePromptParts(template)).map((part) =>
+        shellMatches.length && part.type === "text"
+          ? { ...part, metadata: { ...part.metadata, permissionReviewExclude: true } }
+          : part,
+      )
       const inputFiles = new Set(
         input.parts?.filter((part) => new URL(part.url).protocol === "file:").map((part) => fileURLToPath(part.url)),
       )
@@ -1874,11 +2102,7 @@ const layer = Layer.effect(
         : [...uniqueTemplateParts, ...(input.parts ?? [])]
 
       const userAgent = isSubtask ? (input.agent ?? (yield* agents.defaultInfo()).name) : agent.name
-      const userModel = isSubtask
-        ? input.model
-          ? Provider.parseModel(input.model)
-          : yield* currentModel(input.sessionID)
-        : taskModel
+      const userModel: SessionV1.User["model"] = isSubtask ? base : taskModel
 
       yield* plugin.trigger(
         "command.execute.before",
@@ -1891,8 +2115,8 @@ const layer = Layer.effect(
         messageID: input.messageID,
         model: userModel,
         agent: userAgent,
-        parts,
-        variant: input.variant,
+        parts: freeOnly ? [...parts, SoloGratis.marcador()] : parts,
+        variant: input.variant ?? userModel.variant,
       })
       yield* events.publish(Command.Event.Executed, {
         name: input.command,
@@ -2049,6 +2273,8 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     RuntimeFlags.node,
     Database.node,
+    Todo.node,
+    Storage.node,
   ],
 })
 

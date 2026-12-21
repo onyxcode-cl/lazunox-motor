@@ -35,7 +35,7 @@ export function topeExternos(a: Agent.Info): PermissionV1.Ruleset {
  *    restricciones de lo que el padre tiene efectivo (permisos de su agente + de su sesión) y las negaciones propias del
  *    agente. La hija queda con la INTERSECCIÓN: nunca más que el padre. `parentAgentPermission` es el `permission` del agente
  *    que lanza la tarea; sin él solo cuenta la sesión del padre (el piso es el de `defaults + config` de agent.ts).
- *    Los agentes nativos (general, explore) siguen como antes.
+ *    `explore`, `revisor` y `verificador` usan también este tope; `general` conserva la herencia nativa.
  */
 export function deriveSubagentSessionPermission(input: {
   parentSessionPermission: PermissionV1.Ruleset
@@ -60,6 +60,13 @@ export function deriveSubagentSessionPermission(input: {
           input.subagent.permission,
           input.subagent.estricto,
         )
+      : []),
+    // Lazunox (V31): explore declara `bash: ask` para no superar a ningún padre; en su sesión toma las reglas de
+    // shell del padre (agente + sesión), así pregunta solo cuando el padre preguntaría. Nunca más que el padre; el tope de plan va después.
+    ...(input.subagent.name === "explore" && input.subagent.native
+      ? [...(input.parentAgentPermission ?? []), ...(capas ? PermisoCapas.sinPadre(input.parentSessionPermission) : input.parentSessionPermission)]
+          .filter((rule) => rule.permission === "bash" || rule.permission === "*")
+          .map((rule) => ({ ...rule, permission: "bash" }))
       : []),
     // Lazunox (2C): un ayudante lanzado desde el modo plan hereda su tope (sin edición fuera del plan y shell de solo lectura).
     ...(topeDeModoPlan(input.parentAgentPermission, input.parentSessionPermission) as PermissionV1.Ruleset),

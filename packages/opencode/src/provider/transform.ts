@@ -16,7 +16,10 @@ function mimeToModality(mime: string): Modality | undefined {
   return undefined
 }
 
-export const OUTPUT_TOKEN_MAX = 32_000
+// Lazunox: con 32 mil, en trabajos largos el modelo gastaba el paso entero pensando, se cortaba y partía de nuevo (unos 130 s perdidos cada vez).
+export const OUTPUT_TOKEN_MAX = 64_000
+// Los presupuestos de razonamiento se siguen derivando del valor anterior: lo medido fue subir solo el tope de respuesta.
+const REASONING_BUDGET_CEILING = 32_000
 
 // OpenAI Responses `include` value that returns the encrypted reasoning state
 // needed for stateless multi-turn reasoning (store: false). Hoisted so every
@@ -410,6 +413,48 @@ function applyCaching(msgs: ModelMessage[], model: Provider.Model): ModelMessage
   return msgs
 }
 
+// Only inspect/send the first MiB. Streaming decode avoids rejecting a UTF-8 character cut at the limit.
+function attachmentText(data: string | Uint8Array | ArrayBuffer | URL) {
+  const limit = 1024 * 1024
+  try {
+    const bytes = (() => {
+      if (data instanceof ArrayBuffer) return new Uint8Array(data, 0, Math.min(data.byteLength, limit + 1))
+      if (data instanceof Uint8Array) return data.subarray(0, limit + 1)
+      const source = String(data)
+      if (data instanceof URL && data.protocol !== "data:") return undefined
+      if (!source.startsWith("data:")) return Buffer.from(source.slice(0, Math.ceil((limit + 1) / 3) * 4), "base64")
+      const comma = source.indexOf(",")
+      if (comma === -1) return undefined
+      if (source.slice(0, comma).endsWith(";base64")) {
+        return Buffer.from(source.slice(comma + 1, comma + 1 + Math.ceil((limit + 1) / 3) * 4), "base64")
+      }
+      // Non-base64 data URLs encode bytes as %XX. Decode a bounded prefix without fetching URLs.
+      const payload = new URL(source).href.slice(comma + 1)
+      const result = new Uint8Array(Math.min(payload.length, limit + 1))
+      let count = 0
+      for (let i = 0; i < payload.length && count < result.length; i++) {
+        if (payload[i] !== "%") {
+          result[count++] = payload.charCodeAt(i)
+          continue
+        }
+        const hex = payload.slice(i + 1, i + 3)
+        if (!/^[\da-f]{2}$/i.test(hex)) return undefined
+        result[count++] = Number.parseInt(hex, 16)
+        i += 2
+      }
+      return result.subarray(0, count)
+    })()
+    if (!bytes) return undefined
+    const truncated = bytes.length > limit
+    const prefix = bytes.subarray(0, limit)
+    if (prefix.includes(0)) return undefined
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(prefix, { stream: truncated })
+    return { text, truncated }
+  } catch {
+    return undefined
+  }
+}
+
 function unsupportedParts(msgs: ModelMessage[], model: Provider.Model): ModelMessage[] {
   return msgs.map((msg) => {
     if (msg.role !== "user" || !Array.isArray(msg.content)) return msg
@@ -434,6 +479,15 @@ function unsupportedParts(msgs: ModelMessage[], model: Provider.Model): ModelMes
       const mime = part.type === "image" ? String(part.image).split(";")[0].replace("data:", "") : part.mediaType
       const filename = part.type === "file" ? part.filename : undefined
       const modality = mimeToModality(mime)
+      if (part.type === "file" && !modality) {
+        const decoded = attachmentText(part.data)
+        return {
+          type: "text" as const,
+          text: decoded
+            ? `Archivo adjunto "${filename ?? "archivo"}" (${mime}):\n${decoded.text}${decoded.truncated ? "\n[Contenido recortado: se muestra solo el comienzo del archivo, hasta 1 MiB.]" : ""}`
+            : `[Archivo adjunto "${filename ?? "archivo"}" (${mime}): archivo binario no legible directamente. Si está en el proyecto, se puede inspeccionar con herramientas.]`,
+        }
+      }
       if (!modality) return part
       if (model.capabilities.input[modality]) return part
 
@@ -1429,7 +1483,11 @@ export function providerOptions(model: Provider.Model, options: { [x: string]: a
     model.api.npm === "@ai-sdk/amazon-bedrock/mantle"
   const normalized =
     usesOpenAIReasoningGate &&
-    (model.capabilities.reasoning || options.reasoningEffort !== undefined || options.reasoningSummary !== undefined)
+    (model.capabilities.reasoning ||
+      options.reasoningEffort !== undefined ||
+      options.reasoningSummary !== undefined ||
+      options.reasoningMode !== undefined ||
+      options.reasoningContext !== undefined)
       ? { ...options, forceReasoning: true }
       : anthropicBlockBinding(model, options)
 
@@ -1725,7 +1783,21 @@ export function reasoningVariants(model: ModelsDev.Model, target: Provider.Model
   if (options.length === 0) return {}
 
   const effort = options.find((option) => option.type === "effort")
-  if (effort) return effortVariants(target, effort.values)
+  if (effort) {
+    const variants = effortVariants(target, effort.values)
+    // Go admite desactivar el razonamiento de DeepSeek Flash por separado del nivel de esfuerzo.
+    // Es una elección explícita del selector. Conserva siempre las variantes declaradas por el catálogo.
+    if (
+      target.providerID === "opencode-go" &&
+      target.api.npm === "@ai-sdk/openai-compatible" &&
+      target.api.id === "deepseek-v4.1-flash" &&
+      target.capabilities.reasoning &&
+      Object.keys(variants).length &&
+      !Object.hasOwn(variants, "none")
+    )
+      return { ...variants, none: { thinking: { type: "disabled" } } }
+    return variants
+  }
 
   const toggle = options.some((option) => option.type === "toggle")
   const budget = options.find((option) => option.type === "budget_tokens")
@@ -1752,7 +1824,7 @@ function effortVariants(model: Provider.Model, values: readonly unknown[]) {
 }
 
 function budgetVariants(model: Provider.Model, min?: number, max?: number) {
-  const maximum = Math.min(max ?? OUTPUT_TOKEN_MAX - 1, model.limit.output - 1, OUTPUT_TOKEN_MAX - 1)
+  const maximum = Math.min(max ?? REASONING_BUDGET_CEILING - 1, model.limit.output - 1, REASONING_BUDGET_CEILING - 1)
   if (maximum <= 0) return {}
   const high = Math.min(Math.max(min ?? 0, Math.floor((maximum + 1) / 2)), maximum)
   return Object.fromEntries(

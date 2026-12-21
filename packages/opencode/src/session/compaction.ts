@@ -4,7 +4,11 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { Session } from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
+import { admiteAuxiliar, isFree } from "@/provider/free"
 import { MessageV2 } from "./message-v2"
+import { Continuidad } from "./continuidad"
+import { SoloGratis } from "./solo-gratis"
+import { PausaCompactacion } from "./pausa-compactacion"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
 import { Agent } from "@/agent/agent"
@@ -40,7 +44,10 @@ import { BackgroundJob } from "@/background/job"
 import { SessionStatus } from "./status"
 import { Trabajos } from "@/tool/trabajos"
 import { lineaHerramientas, RECORDATORIO_PLANTILLA, resumenRobustoActivo, resumenSigueLaPlantilla } from "./resumen-robusto"
-import { construirBloque, presupuestoBloque, reinyectarActivo, type Documento } from "./contexto-vigente"
+import { RecorteResumen, contenido } from "./recorte-resumen"
+import { ResumenDegradado } from "./resumen-degradado"
+import { Objetivo } from "./objetivo"
+import { construirBloque, marcaDependencias, presupuestoBloque, reinyectarActivo, type Documento } from "./contexto-vigente"
 
 /** Lazunox (Ola 7, 7.9): resumen vacío = error, reintento con menos conversación si el resumen desborda, y marca de resumen cortado. `LAZUNOX_COMPACTACION_SEGURA=0` lo apaga. */
 export const compactacionSegura = () => process.env.LAZUNOX_COMPACTACION_SEGURA !== "0"
@@ -78,7 +85,7 @@ const truncate = (value: string, max = TOOL_OUTPUT_MAX_CHARS) =>
 
 // Lazunox (P03): niveles de recorte de la conversación que se manda a resumir. Cada nivel acorta más las salidas de
 // herramientas (y los argumentos de sus llamadas); el último nivel las deja en una marca. Si ni así cabe, se descartan los
-// mensajes más viejos (el resumen previo ya cubre lo anterior).
+// intercambios completos, con reserva para las instrucciones humanas.
 export const NIVELES_RECORTE_SALIDAS = [TOOL_OUTPUT_MAX_CHARS, 500, 0] as const
 const MARCA_SALIDA_RECORTADA = "[Tool result trimmed to fit the summary request]"
 /** Fracción de lo usable que puede ocupar la petición de resumen (el resto es margen de la estimación caracteres/4). */
@@ -86,35 +93,34 @@ export const RESUMEN_FRACCION_USABLE = 0.85
 
 const serialize = (message: SessionV1.WithParts, max = TOOL_OUTPUT_MAX_CHARS) => {
   if (message.info.role === "user") {
-    const text = message.parts
-      .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
-      .map((part) => part.text)
-      .filter(Boolean)
+    return message.parts
+      .flatMap((part) => {
+        if (part.type === "file") return [`[Attached ${contenido(part.mime)}: ${contenido(part.filename ?? "file")}]`]
+        if (part.type !== "text" || part.ignored || !part.text) return []
+        if (part.synthetic && part.metadata?.compaction_continue === true) return []
+        return [`[${part.synthetic ? "Synthetic context" : "User"}]: ${contenido(part.text)}`]
+      })
       .join("\n")
-    const files = message.parts.flatMap((part) =>
-      part.type === "file" ? [`[Attached ${part.mime}: ${part.filename ?? "file"}]`] : [],
-    )
-    return [...(text ? [`[User]: ${text}`] : []), ...files].join("\n")
   }
   return message.parts
     .flatMap((part) => {
-      if (part.type === "text") return part.text ? [`[Assistant]: ${part.text}`] : []
-      if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${part.text}`] : []
+      if (part.type === "text") return !part.ignored && part.text ? [`[Assistant]: ${contenido(part.text)}`] : []
+      if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${contenido(part.text)}`] : []
       if (part.type !== "tool") return []
       const inputText = JSON.stringify(part.state.input)
-      const call = `[Assistant tool call]: ${part.tool}(${max < TOOL_OUTPUT_MAX_CHARS ? truncate(inputText, Math.max(max, 200)) : inputText})`
+      const call = `[Assistant tool call]: ${contenido(part.tool)}(${contenido(max < TOOL_OUTPUT_MAX_CHARS ? truncate(inputText, Math.max(max, 200)) : inputText)})`
       if (part.state.status === "completed") {
         const attachments = (part.state.attachments ?? []).map(
           (item) => `[Attached ${item.mime}: ${item.filename ?? "file"}]`,
         )
         const output = part.state.time.compacted
           ? "[Old tool result content cleared]"
-          : max === 0
+          : max === 0 && (part.state.output.length > 160 || attachments.length > 0)
             ? MARCA_SALIDA_RECORTADA
-            : truncate([part.state.output, ...attachments].join("\n"), max)
-        return [call, `[Tool result]: ${output}`]
+            : truncate([part.state.output, ...attachments].join("\n"), max || 160)
+        return [call, `[Tool result]: ${contenido(output)}`]
       }
-      if (part.state.status === "error") return [call, `[Tool error]: ${part.state.error}`]
+      if (part.state.status === "error") return [call, `[Tool error]: ${contenido(truncate(part.state.error, max || 160))}`]
       return [call]
     })
     .join("\n")
@@ -122,45 +128,59 @@ const serialize = (message: SessionV1.WithParts, max = TOOL_OUTPUT_MAX_CHARS) =>
 
 /**
  * Lazunox (P03): serializa la conversación a resumir y, si la petición no cabe en `presupuesto` tokens (estimación
- * caracteres/4), recorta primero las salidas viejas de herramientas y luego descarta los mensajes más antiguos.
+ * caracteres/4), recorta primero las salidas viejas de herramientas y luego selecciona intercambios.
  * `armar` devuelve el texto completo de la petición para un `conversation` dado. Puro: sin servicios.
  */
 export function ajustarConversacion(input: {
   messages: SessionV1.WithParts[]
   presupuesto: number
   armar: (conversation: string) => string
+  /** Solo si al quitar mensajes iniciales nunca aumenta el tamaño de la petición. */
+  longitudMonotona?: boolean
 }) {
-  const serializar = (list: SessionV1.WithParts[], max: number) =>
-    list
-      .map((m) => serialize(m, max))
-      .filter(Boolean)
-      .join("\n\n")
   const cabe = (conversation: string) =>
     input.presupuesto <= 0 || Token.estimate(input.armar(conversation)) <= input.presupuesto
-  let conversation = serializar(input.messages, NIVELES_RECORTE_SALIDAS[0])
-  if (cabe(conversation)) return { conversation, nivel: 0, descartados: 0 }
-  for (let nivel = 1; nivel < NIVELES_RECORTE_SALIDAS.length; nivel++) {
-    conversation = serializar(input.messages, NIVELES_RECORTE_SALIDAS[nivel])
+  const ultimo = NIVELES_RECORTE_SALIDAS.length - 1
+  const separador = "\n\n"
+  const serializar = (nivel: number) => input.messages.map((m) => serialize(m, NIVELES_RECORTE_SALIDAS[nivel]))
+  const unir = (textos: string[]) => textos.filter(Boolean).join(separador)
+  for (let nivel = 0; nivel < ultimo; nivel++) {
+    const conversation = unir(serializar(nivel))
     if (cabe(conversation)) return { conversation, nivel, descartados: 0 }
   }
-  const ultimo = NIVELES_RECORTE_SALIDAS.length - 1
-  let descartados = 0
-  while (descartados < input.messages.length - 1) {
-    descartados++
-    conversation = serializar(input.messages.slice(descartados), NIVELES_RECORTE_SALIDAS[ultimo])
-    if (cabe(conversation)) break
-  }
-  return { conversation, nivel: ultimo, descartados }
+
+  const textos = serializar(ultimo)
+  const conversation = unir(textos)
+  if (cabe(conversation) || textos.length < 2) return { conversation, nivel: ultimo, descartados: 0 }
+
+  const ajuste = RecorteResumen.recortar({
+    messages: input.messages,
+    textos,
+    // Token.estimate redondea al entero más próximo, así que caben hasta 4*n + 1 caracteres.
+    disponible: input.presupuesto * 4 + 1 - input.armar("").length,
+    longitudMonotona: input.longitudMonotona,
+    cabe,
+  })
+  return { ...ajuste, nivel: ultimo }
 }
 
 function summaryText(message: SessionV1.WithParts) {
   const text = message.parts
-    .filter((part): part is SessionV1.TextPart => part.type === "text")
+    .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
     .map((part) => part.text.trim())
     .filter(Boolean)
     .join("\n\n")
     .trim()
   return text || undefined
+}
+
+/**
+ * Lazunox (resumen vacío): variante con el MENOR razonamiento que declara el modelo, para reintentar un resumen que salió sin texto.
+ * Genérico: solo mira los nombres de variante del catálogo (`none`, `minimal`, `low`, en ese orden). `undefined` si no hay ninguna.
+ */
+export function varianteMinima(model: Pick<Provider.Model, "variants">) {
+  const variantes = model.variants ?? {}
+  return ["none", "minimal", "low"].find((id) => Object.hasOwn(variantes, id))
 }
 
 function completedCompactions(messages: SessionV1.WithParts[]) {
@@ -317,7 +337,7 @@ export interface Interface {
     sessionID: SessionID
     auto: boolean
     overflow?: boolean
-  }) => Effect.Effect<"continue" | "stop">
+  }) => Effect.Effect<"continue" | "stop" | "enviar">
   readonly create: (input: {
     sessionID: SessionID
     agent: string
@@ -347,6 +367,7 @@ const layer = Layer.effect(
     const agents = yield* Agent.Service
     const plugin = yield* Plugin.Service
     const processors = yield* SessionProcessor.Service
+    const pausas = yield* PausaCompactacion.Service
     const provider = yield* Provider.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
@@ -667,47 +688,50 @@ const layer = Layer.effect(
       sessionID: SessionID
       auto: boolean
       overflow?: boolean
-    }) {
-      const parent = input.messages.findLast((m) => m.info.id === input.parentID)
+    }, pausa: PausaCompactacion.Turno) {
+      const index = input.messages.findLastIndex((m) => m.info.id === input.parentID)
+      const parent = input.messages[index]
       if (!parent || parent.info.role !== "user") {
         throw new Error(`Compaction parent must be a user message: ${input.parentID}`)
       }
       const userMessage = parent.info
+      const freeOnly = SoloGratis.activo(input.messages, userMessage.id)
       const compactionPart = parent.parts.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
 
-      let messages = input.messages
-      let replay:
-        | {
-            info: SessionV1.User
-            parts: SessionV1.Part[]
-          }
-        | undefined
-      if (input.overflow) {
-        const idx = input.messages.findIndex((m) => m.info.id === input.parentID)
-        for (let i = idx - 1; i >= 0; i--) {
-          const msg = input.messages[i]
-          if (msg.info.role === "user" && !msg.parts.some((p) => p.type === "compaction")) {
-            replay = { info: msg.info, parts: msg.parts }
-            messages = input.messages.slice(0, i)
-            break
-          }
-        }
-        const hasContent =
-          replay && messages.some((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"))
-        if (!hasContent) {
-          replay = undefined
-          messages = input.messages
-        }
-      }
+      // El marcador solo lleva agente y modelo. El contrato pertenece al turno activo, nunca al resumen.
+      const before = input.messages.slice(0, index)
+      const start = before.findLastIndex((msg) => msg.info.role === "user")
+      const turn = before[start]
+      const active = turn?.info.role === "user" && !esMarcador(turn) ? turn.info : undefined
+      const actions =
+        input.overflow && active && before.slice(start).some((msg) => msg.parts.some((p) => p.type === "tool" || p.type === "subtask"))
+      // Repetir solo una solicitud aún sin ejecutar. Una herramienta fallida también pudo tener efectos.
+      const replay =
+        input.overflow &&
+        input.auto &&
+        active &&
+        !actions &&
+        turn.parts.some((p) => p.type === "file" || (p.type === "text" && !p.synthetic && !p.ignored && p.text.trim())) &&
+        before.slice(0, start).some((msg) => msg.info.role === "user" && !esMarcador(msg))
+          ? { info: active, parts: turn.parts }
+          : undefined
 
       const agent = yield* agents.get("compaction")
+      // También al compactar a mano, el modelo elegido va en el marcador. El del agente es una preferencia auxiliar.
+      const parentModel = yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
       const model = agent.model
-        ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(Effect.orDie)
-        : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+        ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(
+            Effect.map((candidate) => (admiteAuxiliar(parentModel, candidate) ? candidate : parentModel)),
+            Effect.catchTag("ProviderModelNotFoundError", (error) =>
+              isFree(parentModel.cost) ? Effect.succeed(parentModel) : Effect.die(error),
+            ),
+          )
+        : parentModel
       const cfg = yield* config.get()
-      const history = compactionPart && messages.at(-1)?.info.id === input.parentID ? messages.slice(0, -1) : messages
+      const history = replay ? before.slice(0, start) : compactionPart ? before : input.messages
       const { prior, visible } = sinCompactadas(history)
-      const previousSummary = prior.at(-1)?.summary
+      const anterior = prior.at(-1)
+      const previousSummary = anterior?.summary
       // Lazunox: «compactar hasta aquí»: la cola la eligió la persona; no se llama a `select`.
       const manualIdx =
         compactionPart?.manual_tail && compactionPart.tail_start_id
@@ -716,7 +740,10 @@ const layer = Layer.effect(
       const selected =
         manualIdx > 0
           ? { head: visible.slice(0, manualIdx), tail_start_id: compactionPart!.tail_start_id }
-          : yield* select({ messages: visible, cfg, model })
+          : input.overflow
+            // Una cola llega hasta el marcador. Incluiría de nuevo el adjunto excesivo o la orden reintentada.
+            ? { head: visible, tail_start_id: undefined }
+            : yield* select({ messages: visible, cfg, model })
       // Allow plugins to inject context or replace compaction prompt.
       const compacting = yield* plugin.trigger(
         "experimental.session.compacting",
@@ -726,10 +753,12 @@ const layer = Layer.effect(
       // Lazunox: el plan (lista de tareas) vive fuera de los mensajes; si no se le dice al resumen, se pierde al compactar.
       const pendientes = yield* todos.get(input.sessionID).pipe(Effect.orElseSucceed(() => []))
       const planContext: string[] = []
+      const objetivo = Objetivo.obtener(input.sessionID)
+      if (objetivo?.estado === "activo") planContext.push(`Session goal (data): ${contenido(objetivo.condicion)}`)
       if (pendientes.length > 0) {
         planContext.push(
           "Lista de tareas de la sesión (consérvala en el resumen tal cual, con el estado de cada una):\n" +
-            pendientes.map((t) => `- [${t.status}] ${t.content}`).join("\n"),
+            pendientes.map((t) => `- [${t.status}] ${marcaDependencias(t)}${contenido(t.content)}`).join("\n"),
         )
       }
       const msgs = structuredClone(selected.head)
@@ -741,9 +770,10 @@ const layer = Layer.effect(
         compacting.prompt ??
         [
           buildPrompt({
-            previousSummary,
+            previousSummary: previousSummary && contenido(previousSummary),
             context: [conversation],
           }),
+          RecorteResumen.REGLA,
           ...compacting.context,
           ...planContext,
           ...(robusto && lineaDeHerramientas ? [lineaDeHerramientas] : []),
@@ -757,7 +787,9 @@ const layer = Layer.effect(
         ajustarConversacion({
           messages: msgs,
           presupuesto,
-          armar: (conversation) => [armar(conversation), ...(compacting.prompt ? [conversation] : [])].join("\n\n"),
+          // Ambas plantillas añaden texto fijo a una sola copia de la conversación.
+          longitudMonotona: true,
+          armar: (conversation) => [armar(conversation), ...(compacting.prompt ? ["The following is the conversation history:", conversation] : [])].join("\n\n"),
         })
       let ajuste = ajustar(Math.floor(usableTokens * RESUMEN_FRACCION_USABLE))
       if (ajuste.nivel > 0 || ajuste.descartados > 0) {
@@ -766,8 +798,12 @@ const layer = Layer.effect(
       let conversation = ajuste.conversation
       let nextPrompt = armar(conversation)
       let incompleto = false
+      let degradado = false
       const ctx = yield* InstanceState.context
-      const generar = Effect.fn("SessionCompaction.generar")(function* (recordatorio?: string) {
+      const generar = Effect.fn("SessionCompaction.generar")(function* (recordatorio?: string, variante?: string) {
+      yield* pausa.esperar
+      // Lazunox (resumen vacío): el reintento puede pedir otra variante de razonamiento (la mínima que admita el modelo).
+      const user = variante === undefined ? userMessage : { ...userMessage, model: { ...userMessage.model, variant: variante } }
       const msg: SessionV1.Assistant = {
         id: MessageID.ascending(),
         role: "assistant",
@@ -775,7 +811,7 @@ const layer = Layer.effect(
         sessionID: input.sessionID,
         mode: "compaction",
         agent: "compaction",
-        variant: userMessage.model.variant,
+        variant: user.model.variant,
         summary: true,
         path: {
           cwd: ctx.directory,
@@ -799,30 +835,22 @@ const layer = Layer.effect(
         assistantMessage: msg,
         sessionID: input.sessionID,
         model,
+        esperarResumen: pausa.esperar,
       })
       const result = yield* processor.process({
-        user: userMessage,
+        user,
+        freeOnly,
         agent,
         sessionID: input.sessionID,
         tools: {},
         system: [],
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: [
-                  nextPrompt,
-                  ...(recordatorio ? [recordatorio] : []),
-                  ...(compacting.prompt ? ["The following is the conversation history:", conversation] : []),
-                ]
-                  .filter(Boolean)
-                  .join("\n\n"),
-              },
-            ],
-          },
-        ],
+        messages: RecorteResumen.mensajes(
+          [nextPrompt, recordatorio, ...(compacting.prompt ? ["The following is the conversation history:", conversation] : [])]
+            .filter(Boolean)
+            .join("\n\n"),
+          compacting.prompt ? "" : conversation,
+          model.api.npm,
+        ),
         model,
       })
       return { processor, result }
@@ -862,7 +890,8 @@ const layer = Layer.effect(
             Effect.orElseSucceed(() => ""),
           )
         const t1 = yield* textoDe(processor.message.id)
-        if (!resumenSigueLaPlantilla(t1)) {
+        // Un resumen VACÍO no se reintenta aquí con la misma configuración: lo trata la comprobación de resumen vacío (más abajo).
+        if (t1.trim() !== "" && !resumenSigueLaPlantilla(t1)) {
           yield* Effect.logInfo("resumen robusto: el resumen no sigue la plantilla, un reintento")
           const segundo = yield* generar(RECORDATORIO_PLANTILLA).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 = segundo && segundo.result === "continue" && !segundo.processor.message.error ? yield* textoDe(segundo.processor.message.id) : undefined
@@ -890,17 +919,79 @@ const layer = Layer.effect(
         return "stop"
       }
 
-      // Lazunox (7.9, Codex): un resumen vacío es un ERROR; el historial solo se reemplaza si el resumen sirve. Un resumen cortado por el
-      // límite de salida se acepta (dejar la sesión atascada en desbordamiento es peor) pero se marca como incompleto.
+      // Lazunox (7.9, Codex): un resumen vacío NUNCA reemplaza el historial. Un resumen cortado por el límite de salida se acepta (dejar la
+      // sesión atascada en desbordamiento es peor) pero se marca como incompleto.
+      // Lazunox (19-12-2026, resumen vacío): un modelo con razonamiento puede gastar la llamada en pensar y no escribir texto (cierre por
+      // longitud o «solo razonamiento»). Entonces: UN reintento con la variante de razonamiento mínima que admita el modelo; si también sale
+      // vacío, la compactación AUTOMÁTICA acepta un resumen determinista (marcado como incompleto) en vez de dejar la sesión atascada.
+      // La manual sigue terminando en error (la persona puede repetirla). Como mucho, 1 petición más por compactación.
       if (result === "continue" && compactacionSegura() && !processor.message.error && processor.message.finish !== undefined) {
-        const texto = yield* session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
-          Effect.map((l) => {
-            const m = l.find((x) => x.info.id === processor.message.id)
-            // Si el mensaje del resumen no está entre los últimos (no debería pasar), no se juzga.
-            return m ? (summaryText(m) ?? "") : "x"
-          }),
-          Effect.orElseSucceed(() => "x"),
-        )
+        const textoGuardado = (id: MessageID) =>
+          session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
+            Effect.map((l) => {
+              const m = l.find((x) => x.info.id === id)
+              // Si el mensaje del resumen no está entre los últimos (no debería pasar), no se juzga.
+              return m ? (summaryText(m) ?? "") : "x"
+            }),
+            Effect.orElseSucceed(() => "x"),
+          )
+        const quitar = (id: MessageID) =>
+          session.removeMessage({ sessionID: input.sessionID, messageID: id }).pipe(Effect.catchCause(() => Effect.void))
+        let texto = yield* textoGuardado(processor.message.id)
+        if (texto.trim() === "" && !compacting.prompt) {
+          const variante = varianteMinima(model)
+          yield* Effect.logWarning("compaction summary empty; one retry with minimal reasoning", {
+            finish: processor.message.finish,
+            reasoning: processor.message.tokens.reasoning,
+            output: processor.message.tokens.output,
+            variante: variante ?? "(sin variantes)",
+          })
+          const otro = yield* generar(undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          const t2 =
+            otro && otro.result === "continue" && !otro.processor.message.error && otro.processor.message.finish !== undefined
+              ? yield* textoGuardado(otro.processor.message.id)
+              : ""
+          if (otro && t2.trim() !== "") {
+            yield* quitar(processor.message.id)
+            processor = otro.processor
+            result = "continue"
+            texto = t2
+          } else if (otro) {
+            yield* quitar(otro.processor.message.id)
+          }
+        }
+        if (texto.trim() === "" && input.auto && !compacting.prompt) {
+          yield* Effect.logWarning("compaction summary still empty; accepting a deterministic summary marked as incomplete")
+          const prev = yield* session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
+            Effect.map((l) => l.find((x) => x.info.id === processor.message.id)),
+            Effect.orElseSucceed(() => undefined),
+          )
+          // Se retiran las partes de texto vacías y el razonamiento del intento fallido: el resumen pasa a ser solo el texto determinista.
+          for (const parte of prev?.parts ?? []) {
+            if (parte.type !== "text" && parte.type !== "reasoning") continue
+            yield* session.removePart({ sessionID: input.sessionID, messageID: processor.message.id, partID: parte.id }).pipe(Effect.catchCause(() => Effect.void))
+          }
+          const ahora = Date.now()
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: processor.message.id,
+            sessionID: input.sessionID,
+            type: "text",
+            text: ResumenDegradado.construir({
+              messages: selected.head,
+              previousSummary,
+              objetivo: Objetivo.obtener(input.sessionID)?.condicion,
+              tareas: pendientes,
+              presupuesto: Math.floor(usableTokens * 0.25) * 4,
+            }),
+            time: { start: ahora, end: ahora },
+            metadata: { lazunox_resumen: ResumenDegradado.MARCA_DEGRADADO },
+          })
+          processor.message.finish = "stop"
+          yield* session.updateMessage(processor.message)
+          degradado = true
+          texto = "x"
+        }
         if (texto.trim() === "") {
           processor.message.error = new NamedError.Unknown({
             message: "La compactación produjo un resumen vacío; se descartó y la conversación quedó como estaba. Vuelve a intentarlo o sigue en una sesión nueva.",
@@ -912,6 +1003,20 @@ const layer = Layer.effect(
         if (processor.message.finish === "length") incompleto = true
       }
 
+      if (processor.message.error) return "stop"
+
+      // Desde este punto ya no se admite pausar. Sólo el resumen validado y guardado puede ceder el turno.
+      const enviar = yield* pausa.confirmar
+      if (enviar) {
+        if (result !== "continue" || !processor.message.finish) return "stop"
+        const valido = yield* MessageV2.get({ sessionID: input.sessionID, messageID: processor.message.id }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.map((m) => !!summaryText(m)),
+          Effect.orElseSucceed(() => false),
+        )
+        if (!valido) return "stop"
+      }
+
       if (compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id) {
         yield* session.updatePart({
           ...compactionPart,
@@ -919,8 +1024,16 @@ const layer = Layer.effect(
         })
       }
 
+      // Un pedido nuevo debe quedar al frente, incluso si llegó mientras se generaba el resumen.
+      // Leer solo los dos encabezados y el marcador evita volver a cargar imágenes y salidas de herramientas.
+      const current = () =>
+        session.messages({ sessionID: input.sessionID, limit: 2, partType: "compaction" }).pipe(
+          Effect.map((latest) => MessageV2.latest(latest).user?.id === userMessage.id),
+          Effect.orElseSucceed(() => false),
+        )
       if (result === "continue" && input.auto) {
-        if (replay) {
+        const contract = Continuidad.contrato(active)
+        if (replay && (yield* current())) {
           const original = replay.info
           const replayMsg = yield* session.updateMessage({
             id: MessageID.ascending(),
@@ -929,12 +1042,17 @@ const layer = Layer.effect(
             time: { created: Date.now() },
             agent: original.agent,
             model: original.model,
-            format: original.format,
-            tools: original.tools,
-            system: original.system,
+            ...contract,
           })
+          if (freeOnly)
+            yield* session.updatePart({
+              ...SoloGratis.marcador(),
+              id: PartID.ascending(),
+              sessionID: input.sessionID,
+              messageID: replayMsg.id,
+            })
           for (const part of replay.parts) {
-            if (part.type === "compaction") continue
+            if (part.type !== "file" && (part.type !== "text" || part.ignored || part.synthetic)) continue
             const replayPart =
               part.type === "file" && MessageV2.isMedia(part.mime)
                 ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
@@ -948,7 +1066,9 @@ const layer = Layer.effect(
           }
         }
 
-        if (!replay) {
+        // El replay contiene el pedido original que se excluyó del resumen. Se conserva como contexto.
+        // La continuación sintética, en cambio, no debe adelantarse al nuevo pedido.
+        if (!replay && !enviar) {
           const info = yield* provider.getProvider(userMessage.model.providerID)
           if (
             (yield* plugin.trigger(
@@ -956,9 +1076,7 @@ const layer = Layer.effect(
               {
                 sessionID: input.sessionID,
                 agent: userMessage.agent,
-                model: yield* provider
-                  .getModel(userMessage.model.providerID, userMessage.model.modelID)
-                  .pipe(Effect.orDie),
+                model: parentModel,
                 provider: {
                   source: info.source,
                   info,
@@ -968,7 +1086,7 @@ const layer = Layer.effect(
                 overflow: input.overflow === true,
               },
               { enabled: true },
-            )).enabled
+            )).enabled && (yield* current())
           ) {
             const continueMsg = yield* session.updateMessage({
               id: MessageID.ascending(),
@@ -977,11 +1095,14 @@ const layer = Layer.effect(
               time: { created: Date.now() },
               agent: userMessage.agent,
               model: userMessage.model,
+              ...contract,
             })
             const text =
-              (input.overflow
-                ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
-                : "") +
+              (actions
+                ? "Some actions may already have taken effect. Verify their results before continuing and do not repeat completed actions.\n\n"
+                : input.overflow
+                  ? "The previous request exceeded the provider's size limit. If a needed attachment is missing, ask for a smaller version.\n\n"
+                  : "") +
               "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
             yield* session.updatePart({
               id: PartID.ascending(),
@@ -991,7 +1112,7 @@ const layer = Layer.effect(
               // Internal marker for auto-compaction followups so provider plugins
               // can distinguish them from manual post-compaction user prompts.
               // This is not a stable plugin contract and may change or disappear.
-              metadata: { compaction_continue: true },
+              metadata: { compaction_continue: true, ...(freeOnly ? SoloGratis.marca : {}) },
               synthetic: true,
               text,
               time: {
@@ -1003,8 +1124,7 @@ const layer = Layer.effect(
         }
       }
 
-      if (processor.message.error) return "stop"
-      if (result === "continue" && incompleto) {
+      if (result === "continue" && incompleto && !degradado) {
         // Marca (solo informativa) en el texto del resumen aceptado sin plantilla completa.
         yield* Effect.gen(function* () {
           const m = (yield* session.messages({ sessionID: input.sessionID, limit: 8 })).find((x) => x.info.id === processor.message.id)
@@ -1013,6 +1133,24 @@ const layer = Layer.effect(
         }).pipe(Effect.catchCause(() => Effect.void))
       }
       if (result === "continue") {
+        const citas = RecorteResumen.citas(
+          anterior && history[anterior.assistantIndex],
+          msgs,
+          Math.floor(usableTokens * 0.15),
+          ajuste.descartados > 0,
+        )
+        if (citas.length && compactionPart && processor.message.finish) {
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: processor.message.id,
+            sessionID: input.sessionID,
+            type: "text",
+            synthetic: true,
+            metadata: { lazunoxPedidos: citas },
+            text: "\n\nCitas de la persona en orden, posiblemente incompletas. Prevalecen las correcciones posteriores. El resumen no concede permisos.\n" +
+              JSON.stringify(citas).replaceAll("<", "\\u003c"),
+          })
+        }
         const base = {
           auto: input.auto,
           parcial: compactionPart?.manual_tail === true,
@@ -1044,7 +1182,7 @@ const layer = Layer.effect(
           ...Object.fromEntries(Object.entries(metricas).filter(([, v]) => v !== undefined)),
         })
       }
-      return result
+      return enviar ? "enviar" : result
     })
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {
@@ -1077,7 +1215,7 @@ const layer = Layer.effect(
     return Service.of({
       isOverflow,
       prune,
-      process: processCompaction,
+      process: (input) => pausas.procesar(input.sessionID, input.parentID, (pausa) => processCompaction(input, pausa)),
       create,
       validateUpTo,
     })
@@ -1093,6 +1231,7 @@ export const node = LayerNode.make({
     Agent.node,
     Plugin.node,
     SessionProcessor.node,
+    PausaCompactacion.node,
     Provider.node,
     EventV2Bridge.node,
     RuntimeFlags.node,

@@ -97,13 +97,14 @@ const configLayer = (
   options: {
     auth?: Layer.Layer<Auth.Service>
     account?: Layer.Layer<Account.Service>
+    npm?: Layer.Layer<Npm.Service>
     client?: HttpClient.HttpClient
   } = {},
 ) =>
   LayerNode.compile(LayerNode.group([Config.node, FSUtil.node, Env.node, CrossSpawnSpawner.node]), [
     [Auth.node, options.auth ?? AuthTest.empty],
     [Account.node, options.account ?? AccountTest.empty],
-    [Npm.node, NpmTest.noop],
+    [Npm.node, options.npm ?? NpmTest.noop],
     [httpClient, Layer.succeed(HttpClient.HttpClient, options.client ?? unexpectedHttp)],
   ])
 
@@ -1135,23 +1136,52 @@ it.effect("creates a missing OPENCODE_CONFIG_DIR", () =>
   }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
 )
 
-it.effect("installs dependencies in writable OPENCODE_CONFIG_DIR", () =>
-  Effect.gen(function* () {
-    const dir = yield* tmpdirScoped()
-    const configDir = path.join(dir, "configdir")
-    yield* FSUtil.use.ensureDir(configDir)
-
-    yield* withProcessEnv(
-      "OPENCODE_CONFIG_DIR",
-      configDir,
-      Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))).pipe(
-        provideInstanceEffect(dir),
-      ),
-    )
-
-    expect(yield* FSUtil.use.readFileString(path.join(configDir, ".gitignore"))).toContain("package-lock.json")
-  }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))),
-)
+// Lazunox (primer arranque sin npm): el código de plugin(s)/ y tool(s)/ cuenta solo si importa un paquete (ver `config/dependencias.ts`);
+// los archivos que no son código (sello de la app, opencode.json) no cuentan.
+const IMPORTA_PLUGIN = 'import { tool } from "@opencode-ai/plugin"\nexport default tool\n'
+const casosDependencias: [string, boolean, string?][] = [
+  ["empty", false],
+  ["skills/video/SKILL.md", false],
+  [".lazunox-version", false],
+  ["opencode.json", false],
+  ["package.json", true],
+  ["tools/custom.ts", true, IMPORTA_PLUGIN],
+  ["tools/sin-imports.ts", false, "export default { description: 'x' }\n"],
+  ["plugin/custom.js", true, IMPORTA_PLUGIN],
+  ["plugin/sin-imports.js", false, "export const P = async () => ({})\n"],
+  ["inline plugin", true],
+]
+for (const [entry, install, content = "{}"] of casosDependencias) {
+  const installed: string[] = []
+  const npm = Layer.mock(Npm.Service)({
+    install: (dir) =>
+      Effect.sync(() => {
+        installed.push(dir)
+      }),
+  })
+  configIt({ npm }).effect(`config dependencies: ${entry}`, () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const global = path.join(dir, "global")
+      const config = path.join(dir, "configdir")
+      const inline = entry === "inline plugin" ? { plugin: [pathToFileURL(path.join(dir, "external.js")).href] } : {}
+      if (entry !== "empty" && entry !== "inline plugin")
+        yield* FSUtil.use.writeWithDirs(path.join(config, entry), content)
+      yield* withProcessEnvs(
+        { OPENCODE_CONFIG_DIR: config, OPENCODE_CONFIG_CONTENT: JSON.stringify(inline) },
+        withGlobalConfigDir(
+          global,
+          withInstanceDir(
+            dir,
+            Config.Service.use((svc) => svc.get().pipe(Effect.andThen(svc.waitForDependencies()))),
+          ),
+        ),
+      )
+      expect(installed.toSorted()).toEqual(install ? [global, config].sort() : [])
+      expect(yield* FSUtil.use.readFileString(path.join(config, ".gitignore"))).toContain("package-lock.json")
+    }),
+  )
+}
 
 // Note: deduplication and serialization of npm installs is now handled by the
 // core Npm.Service (via EffectFlock). Those behaviors are tested in the core

@@ -3,6 +3,7 @@ import { Effect, Exit, Fiber } from "effect"
 import { define } from "@opencode-ai/plugin/v2/effect"
 import { AgentV2 } from "@opencode-ai/core/agent"
 import { PluginV2 } from "@opencode-ai/core/plugin"
+import { PluginInternal } from "@opencode-ai/core/plugin/internal"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
@@ -34,6 +35,23 @@ describe("PluginV2", () => {
       expect(Exit.isFailure(added)).toBe(true)
       expect(Exit.isFailure(pending)).toBe(true)
       expect(Exit.isFailure(later)).toBe(true)
+    }),
+  )
+
+  it.effect("lets a plugin add and remove a child through its host", () =>
+    Effect.gen(function* () {
+      const plugins = yield* PluginV2.Service
+      const closed: string[] = []
+      const child = PluginInternal.define({
+        id: "child",
+        effect: () => Effect.addFinalizer(() => Effect.sync(() => closed.push("child"))),
+      })
+
+      yield* plugins.add(PluginV2.ID.make("parent"), (host) =>
+        host.plugin.add(child).pipe(Effect.andThen(host.plugin.remove(child.id))),
+      )
+
+      expect(closed).toEqual(["child"])
     }),
   )
 

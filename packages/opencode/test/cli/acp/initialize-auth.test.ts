@@ -22,6 +22,7 @@ describe("opencode acp initialize/auth subprocess", () => {
         expect(initialized.agentCapabilities?.sessionCapabilities?.list).toEqual({})
         expect(initialized.agentCapabilities?.sessionCapabilities?.resume).toEqual({})
         expect(initialized.agentInfo?.name).toBe("OpenCode")
+        expect(initialized.agentInfo?.title).toBe("Lazunox Motor")
       }),
     60_000,
   )
@@ -34,7 +35,10 @@ describe("opencode acp initialize/auth subprocess", () => {
         const initialized = yield* initialize(acp)
 
         expect(initialized.authMethods?.[0]?.id).toBe("opencode-login")
-        expect(initialized.authMethods?.[0]?._meta?.["terminal-auth"]).toBeDefined()
+        expect(initialized.authMethods?.[0]?._meta?.["terminal-auth"]).toMatchObject({
+          command: "opencode",
+          label: "Lazunox Motor sign-in",
+        })
         expect(yield* acp.request<AuthenticateResponse>("authenticate", { methodId: "opencode-login" })).toMatchObject({
           result: {},
         })
