@@ -444,7 +444,7 @@ describe("respaldo (resolutor)", () => {
     ),
   )
 
-  it.live("automático: del catálogo, solo gratis verificados con herramientas del mismo proveedor, por preferencia y como mucho 3", () =>
+  it.live("automático: del catálogo, solo gratis verificados con herramientas del mismo proveedor, por preferencia", () =>
     provideTmpdirInstance(
       () =>
         Effect.gen(function* () {
@@ -501,7 +501,7 @@ describe("respaldo (resolutor)", () => {
     ),
   )
 
-  it.live("la captura prioriza visión antes del tope solo en automático y conserva el modelo vigente elegible", () =>
+  it.live("la captura prioriza visión solo en automático y conserva el modelo vigente elegible", () =>
     provideTmpdirInstance(
       () =>
         Effect.gen(function* () {
@@ -511,10 +511,12 @@ describe("respaldo (resolutor)", () => {
           const ids = (c: Respaldo.Candidatos) => c.modelos.map((m) => String(m.id))
           const preferencia = ["pago", "free-d", "free-b", "free-c", "vision-b", "vision-a"]
           const automatico = { respaldo: { automatico: true, preferencia } }
-          expect(ids(yield* conEnLinea(automatico, r(actual)))).toEqual(["free-d", "free-b", "free-c"])
-          expect(ids(yield* conEnLinea(automatico, r(actual, { captura: true })))).toEqual(["vision-b", "vision-a", "free-d"])
+          expect(ids(yield* conEnLinea(automatico, r(actual)))).toEqual(["free-d", "free-b", "free-c", "vision-b", "vision-a"])
+          expect(ids(yield* conEnLinea(automatico, r(actual, { captura: true })))).toEqual([
+            "vision-b", "vision-a", "free-d", "free-b", "free-c",
+          ])
           expect(ids(yield* conEnLinea(automatico, r(actual, { captura: true, vigente: "test/free-c" })))).toEqual([
-            "free-c", "vision-b", "vision-a",
+            "free-c", "vision-b", "vision-a", "free-d", "free-b",
           ])
           const manual = { respaldo: { modelos: ["test/free-d", "test/vision-a"] } }
           expect(ids(yield* conEnLinea(manual, r(actual, { captura: true })))).toEqual(["free-d", "vision-a"])
@@ -908,6 +910,76 @@ describe("respaldo (procesador)", () => {
           expect(String(b.msg.modelID)).toBe("free-b")
         }),
       { config: cfgProveedores },
+    )
+  })
+
+  const muchos = {
+    provider: {
+      test: proveedor("test", Object.fromEntries(
+        ["test-model", "g1", "g2", "g3", "g4", "g5", "g6"].map((id) => [id, modelo(id, { input: 0, output: 0 })]),
+      )),
+    },
+  }
+
+  it.live("automático: un rechazo por cuota no gasta intentos; se llega al primer modelo gratuito que responda", () => {
+    reiniciar()
+    porModelo = Object.fromEntries(["test-model", "g1", "g2", "g3", "g4", "g5"].map((id) => [id, falla(cuotaAgotada)]))
+    porModelo.g6 = bien("desde g6")
+    return provideTmpdirInstance(
+      (dir) =>
+        conEnLinea(
+          { respaldo: { automatico: true } },
+          Effect.gen(function* () {
+            const { paso } = yield* preparar(dir, {})
+            const r = yield* paso()
+            expect(r.resultado).toBe("continue")
+            expect(llamadas).toEqual(["test-model", "g1", "g2", "g3", "g4", "g5", "g6"].map((id) => `test/${id}`))
+            expect(limites.slice(1).every(Boolean)).toBe(true)
+            expect(avisos(r.parts)[0].metadata.lazunox_respaldo).toEqual({ de: "test/test-model", a: "test/g6", motivo: "cuota" })
+          }),
+        ),
+      { config: muchos },
+    )
+  })
+
+  it.live("automático: la lista tiene tope y la captura sube los modelos visuales antes de aplicarlo", () => {
+    const ids = Array.from({ length: Respaldo.MAX_AUTOMATICOS + 3 }, (_, i) => `h${i}`)
+    const modelos: Record<string, any> = Object.fromEntries(["test-model", ...ids].map((id) => [id, modelo(id, { input: 0, output: 0 })]))
+    const ultimo = ids.at(-1)!
+    modelos[ultimo] = { ...modelos[ultimo], ...modalidadVisual }
+    return provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const provider = yield* Provider.Service
+          const actual = yield* provider.getModel(ref.providerID, ref.modelID)
+          const r = Respaldo.resolutor({ config: TestConfig.make({ getGlobal: () => Effect.succeed({}) }), provider })
+          const automatico = { respaldo: { automatico: true, preferencia: ids } }
+          const normal = (yield* conEnLinea(automatico, r(actual))).modelos.map((m) => String(m.id))
+          expect(normal).toEqual(ids.slice(0, Respaldo.MAX_AUTOMATICOS))
+          const captura = (yield* conEnLinea(automatico, r(actual, { captura: true }))).modelos.map((m) => String(m.id))
+          expect(captura).toEqual([ultimo, ...ids.slice(0, Respaldo.MAX_AUTOMATICOS - 1)])
+        }),
+      { config: { provider: { test: proveedor("test", modelos) } } },
+    )
+  })
+
+  it.live("automático: los respaldos caídos siguen limitados a tres por turno", () => {
+    reiniciar()
+    porModelo = Object.fromEntries(["g1", "g2", "g3", "g4", "g5", "g6"].map((id) => [id, falla(caida)]))
+    porModelo["test-model"] = falla(cuotaAgotada)
+    porModelo.g1 = falla(cuotaAgotada)
+    return provideTmpdirInstance(
+      (dir) =>
+        conEnLinea(
+          { respaldo: { automatico: true } },
+          Effect.gen(function* () {
+            const { paso } = yield* preparar(dir, {})
+            const r = yield* paso()
+            expect(r.resultado).toBe("stop")
+            expect([...new Set(llamadas)]).toEqual(["test/test-model", "test/g1", "test/g2", "test/g3", "test/g4"])
+          }),
+        ),
+      { config: muchos },
     )
   })
 

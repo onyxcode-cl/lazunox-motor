@@ -306,8 +306,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       // here is the only safe replay point we have.
       // Use a single space so the separator survives replay without changing
       // the neighboring signed reasoning blocks.
+      // How a summary was reasoned is not part of the conversation and can be larger than the summary itself. Provider
+      // metadata goes with it: it would reference a reasoning item that is no longer sent.
+      const isSummary = msg.info.summary === true
       const hasSignedReasoning = msg.parts.some((part) => {
-        if (part.type !== "reasoning") return false
+        if (isSummary || part.type !== "reasoning") return false
         return part.metadata?.anthropic?.signature != null
       })
       for (const part of msg.parts) {
@@ -316,7 +319,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           assistantMessage.parts.push({
             type: "text",
             text,
-            ...(differentModel ? {} : { providerMetadata: soloMetadataDeProveedor(part.metadata) }),
+            ...(differentModel || isSummary ? {} : { providerMetadata: soloMetadataDeProveedor(part.metadata) }),
           })
         }
         if (part.type === "step-start")
@@ -409,6 +412,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             })
         }
         if (part.type === "reasoning") {
+          if (isSummary) continue
           if (differentModel) {
             if (part.text.trim().length > 0)
               assistantMessage.parts.push({
@@ -667,7 +671,14 @@ function orderCompacted(result: WithParts[]) {
   return [
     compaction,
     summary,
-    ...result.slice(tailIndex, compactionIndex),
+    // The retained tail can start before an earlier compaction. The new summary already absorbed that one: replaying its
+    // marker and summary here would stack every previous summary and grow the context with each compaction.
+    ...result
+      .slice(tailIndex, compactionIndex)
+      .filter(
+        (msg) =>
+          !(msg.info.role === "assistant" ? msg.info.summary : msg.parts.some((part) => part.type === "compaction")),
+      ),
     // A correction received while summarizing is newer than the retained tail. Earlier attempts at this summary are not
     // part of the conversation.
     ...result

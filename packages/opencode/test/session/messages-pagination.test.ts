@@ -707,7 +707,8 @@ describe("MessageV2.filterCompacted", () => {
         const ids = yield* fill(sessionID, 125, () => 1)
         const prev = yield* addUser(sessionID)
         yield* addCompactionPart(sessionID, prev)
-        const previous = yield* addAssistant(sessionID, prev, { summary: true, finish: "end_turn" })
+        // The newer summary already absorbed this one, so neither it nor its marker is replayed with the tail.
+        yield* addAssistant(sessionID, prev, { summary: true, finish: "end_turn" })
         const marker = yield* addUser(sessionID)
         yield* addCompactionPart(sessionID, marker, ids[70])
         const summary = yield* addAssistant(sessionID, marker, { summary: true, finish: "end_turn" })
@@ -716,7 +717,7 @@ describe("MessageV2.filterCompacted", () => {
         const decode = spyOn(MessageV2.cursor, "decode")
         try {
           const result = yield* MessageV2.filterCompactedEffect(sessionID)
-          expect(result.map((msg) => msg.info.id)).toEqual([marker, summary, ...ids.slice(70), prev, previous, next])
+          expect(result.map((msg) => msg.info.id)).toEqual([marker, summary, ...ids.slice(70), next])
           expect(result).toEqual(MessageV2.filterCompacted(full))
           expect(decode).toHaveBeenCalledTimes(1)
         } finally {

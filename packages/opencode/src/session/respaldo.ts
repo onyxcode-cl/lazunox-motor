@@ -28,7 +28,10 @@ import type { Provider } from "@/provider/provider"
 import { modeloGratis } from "@/provider/free"
 import { SessionRetry } from "./retry"
 
+/** Modelos de una lista explícita, y respaldos lentos (caídos o sin respuesta) que se esperan en un mismo turno. */
 export const MAX_MODELOS = 3
+/** Modo automático: rechazar por cuota es inmediato y no gasta ninguno de esos intentos, así que la lista puede ser más larga. */
+export const MAX_AUTOMATICOS = 12
 export const PREFERENCIA_MAX = 32
 export const activo = (env: NodeJS.ProcessEnv = process.env) => env.LAZUNOX_RESPALDO !== "0"
 
@@ -133,7 +136,7 @@ export function automaticos(
         modeloGratis(m),
     )
     .sort((a, b) => b.vigente - a.vigente || b.vision - a.vision || orden(a.m.id) - orden(b.m.id) || a.i - b.i)
-    .slice(0, MAX_MODELOS)
+    .slice(0, MAX_AUTOMATICOS)
     .map(({ m }) => ({ providerID: String(m.providerID), modelID: String(m.id) }))
 }
 

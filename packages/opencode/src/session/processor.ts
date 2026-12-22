@@ -1039,7 +1039,8 @@ const layer = Layer.effect(
                 if (!motivo) return yield* Effect.fail(e)
                 let ultimo = e
                 const probados: Provider.Model[] = []
-                for (const otro of candidatos.slice(0, Respaldo.MAX_MODELOS)) {
+                let lentos = 0
+                for (const otro of candidatos) {
                   if (!Respaldo.admitir(otro, original, consentido)) continue
                   if (Respaldo.enPausa(ctx.sessionID, otro)) continue
                   // El consentimiento permite un servicio alternativo, nunca redistribuir el turno a varios.
@@ -1066,8 +1067,10 @@ const layer = Layer.effect(
                   ultimo = result.error
                   const error = parse(ultimo)
                   // Se sigue con el siguiente solo si este tampoco empezó a responder (cuota, caída o sin respuesta).
-                  if (aborted || herramientaEnviada || respuestaIniciada || !Respaldo.motivoDe(error, otro.providerID)) break
+                  const causa = Respaldo.motivoDe(error, otro.providerID)
+                  if (aborted || herramientaEnviada || respuestaIniciada || !causa) break
                   Respaldo.pausar(ctx.sessionID, otro, error)
+                  if (causa !== "cuota" && ++lentos >= Respaldo.MAX_MODELOS) break
                 }
                 return yield* Effect.fail(
                   probados.length ? Respaldo.marcar(parse(ultimo), "agotado", probados) : parse(ultimo),

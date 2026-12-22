@@ -195,6 +195,56 @@ describe("cortes durante una compactación", () => {
   )
 })
 
+describe("compactaciones seguidas", () => {
+  itCompaction.instance(
+    "cada resumen sustituye a los anteriores: ni se acumulan ni llega al modelo cómo se razonaron",
+    () => {
+      const stub = llm()
+      const razonado = (n: number) =>
+        Stream.make(
+          LLMEvent.reasoningStart({ id: "r" }),
+          LLMEvent.reasoningDelta({ id: "r", text: `RAZON-${n} ${"y".repeat(20_000)}` }),
+          LLMEvent.reasoningEnd({ id: "r" }),
+          LLMEvent.textStart({ id: "t" }),
+          LLMEvent.textDelta({ id: "t", text: `## Objective\nRESUMEN-${n}` }),
+          LLMEvent.textEnd({ id: "t" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+          LLMEvent.finish({ reason: "stop" }),
+        )
+      for (const n of [1, 2, 3]) stub.push(razonado(n))
+      return Effect.gen(function* () {
+        const session = yield* conversacion
+        const modelo = createModel({ context: 100_000, output: 32_000 })
+        const tamanos: number[] = []
+        for (const n of [1, 2, 3]) {
+          // Trabajo nuevo que no cabe entero en la cola: lo conservado empieza antes de la compactación anterior.
+          const user = yield* userMsg(session.id, `NUEVO-${n} ${"x".repeat(12_000)}`)
+          yield* assistantMsg(session.id, user.id, { text: `HECHO-${n}`, tokens: 100 })
+          yield* SessionCompaction.use.create({ sessionID: session.id, agent: "build", model: ref, auto: true })
+          // Igual que el motor: se compacta lo que se ve, con la cola conservada por la compactación anterior.
+          const messages = yield* MessageV2.filterCompactedEffect(session.id)
+          const parentID = messages.at(-1)!.info.id
+          expect(yield* SessionCompaction.use.process({ parentID, messages, sessionID: session.id, auto: true })).toBe("continue")
+          const peticion = JSON.stringify(stub.peticiones.at(-1))
+          for (let previo = 1; previo < n; previo++) {
+            // Se resume a partir del último resumen; uno más viejo perdería lo ocurrido entre los dos.
+            if (previo === n - 1) expect(peticion).toContain(`RESUMEN-${previo}`)
+            else expect(peticion).not.toContain(`RESUMEN-${previo}`)
+          }
+          const visto = JSON.stringify(yield* MessageV2.toModelMessagesEffect(yield* MessageV2.filterCompactedEffect(session.id), modelo))
+          expect(visto).toContain(`RESUMEN-${n}`)
+          expect(visto).toContain(`HECHO-${n}`)
+          expect(visto).not.toContain("RAZON-")
+          for (let viejo = 1; viejo < n; viejo++) expect(visto).not.toContain(`RESUMEN-${viejo}`)
+          tamanos.push(visto.length)
+        }
+        expect(tamanos[2]!).toBeLessThan(tamanos[0]! + 20_000)
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+})
+
 test("las citas conservan el primer pedido aunque haya muchas correcciones después, compactación tras compactación", () => {
   const user = (text: string) => ({ info: { role: "user" }, parts: [{ type: "text", text }] }) as unknown as SessionV1.WithParts
   const resumen = (citas: string[]) =>
