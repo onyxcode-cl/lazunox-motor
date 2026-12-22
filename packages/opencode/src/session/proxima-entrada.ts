@@ -35,7 +35,16 @@ export function proximaEntrada(
   const t = ultimo.tokens
   const entrada = t.input + t.cache.read + t.cache.write
   const base = t.total || entrada + t.output
-  const compatible = !ultimo.error && ultimo.providerID === model.providerID && ultimo.modelID === model.id
+  // Un respaldo responde al pedido de este modelo con la misma conversación. Su medida incluye el sistema y las herramientas.
+  const respaldo = msgs.some(
+    ({ info }) =>
+      info.role === "user" &&
+      info.id === ultimo.parentID &&
+      info.model?.providerID === model.providerID &&
+      info.model.modelID === model.id,
+  )
+  const compatible =
+    !ultimo.error && (respaldo || (ultimo.providerID === model.providerID && ultimo.modelID === model.id))
   if (compatible && Number.isFinite(base) && base > 0 && (entrada > 0 || base > t.output)) {
     let extra = 0
     for (let i = msgs.length - 1; i >= 0; i--) {
@@ -45,7 +54,7 @@ export function proximaEntrada(
       if (medido) return extra ? { ...t, total: base + extra } : t
     }
   }
-  // Otro modelo, falta la referencia o el proveedor no informó consumo de entrada.
+  // Otro modelo elegido por la persona, falta la referencia o el proveedor no informó consumo de entrada.
   // Recalcular solo desde los mensajes visibles tras la última compactación.
   const visible = msgs.reduce((n, msg) => n + peso(msg, false), 0)
   return { input: visible, total: visible, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }

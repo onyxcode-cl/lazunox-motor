@@ -78,6 +78,14 @@ describe("proyección previa a la siguiente petición", () => {
     },
   )
 
+  test("la medida de un respaldo vale para el modelo pedido e incluye sistema y herramientas", () => {
+    const pedido = msg({ ...first, model: { providerID: model.providerID, modelID: model.id } }, text(4_000))
+    const respaldo = { ...ultimo, modelID: "respaldo", parentID: "first" } as SessionV1.Assistant
+    const t = proximaEntrada([pedido, msg(respaldo, tool(60_000))], respaldo, model)
+    expect(t.total).toBe(90_000)
+    expect(isOverflow({ cfg, model, tokens: t })).toBe(true)
+  })
+
   test("sin medición de entrada tampoco se pierde el historial", () => {
     const last = { ...ultimo, tokens: { ...tokens, input: 0, cache: { read: 0, write: 0 }, total: 0 } }
     expect(proximaEntrada([msg(first, text(320_000)), msg(last, text(4))], last, model).total).toBe(80_001)

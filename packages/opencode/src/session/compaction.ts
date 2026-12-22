@@ -47,6 +47,7 @@ import { lineaHerramientas, RECORDATORIO_PLANTILLA, resumenRobustoActivo, resume
 import { RecorteResumen, contenido } from "./recorte-resumen"
 import { ResumenDegradado } from "./resumen-degradado"
 import { Objetivo } from "./objetivo"
+import * as Respaldo from "./respaldo"
 import { construirBloque, marcaDependencias, presupuestoBloque, reinyectarActivo, type Documento } from "./contexto-vigente"
 
 /** Lazunox (Ola 7, 7.9): resumen vacío = error, reintento con menos conversación si el resumen desborda, y marca de resumen cortado. `LAZUNOX_COMPACTACION_SEGURA=0` lo apaga. */
@@ -744,6 +745,9 @@ const layer = Layer.effect(
             // Una cola llega hasta el marcador. Incluiría de nuevo el adjunto excesivo o la orden reintentada.
             ? { head: visible, tail_start_id: undefined }
             : yield* select({ messages: visible, cfg, model })
+      // La cola se guarda antes que el resumen. Si el motor se cierra justo al terminarlo, no se pierde lo que quedó sin resumir.
+      const marcador = compactionPart && { ...compactionPart, tail_start_id: selected.tail_start_id }
+      if (marcador && compactionPart.tail_start_id !== marcador.tail_start_id) yield* session.updatePart(marcador)
       // Allow plugins to inject context or replace compaction prompt.
       const compacting = yield* plugin.trigger(
         "experimental.session.compacting",
@@ -753,8 +757,8 @@ const layer = Layer.effect(
       // Lazunox: el plan (lista de tareas) vive fuera de los mensajes; si no se le dice al resumen, se pierde al compactar.
       const pendientes = yield* todos.get(input.sessionID).pipe(Effect.orElseSucceed(() => []))
       const planContext: string[] = []
-      const objetivo = Objetivo.obtener(input.sessionID)
-      if (objetivo?.estado === "activo") planContext.push(`Session goal (data): ${contenido(objetivo.condicion)}`)
+      const objetivo = Objetivo.activo(input.sessionID)
+      if (objetivo) planContext.push(`Session goal (data): ${contenido(objetivo.condicion)}`)
       if (pendientes.length > 0) {
         planContext.push(
           "Lista de tareas de la sesión (consérvala en el resumen tal cual, con el estado de cada una):\n" +
@@ -835,6 +839,8 @@ const layer = Layer.effect(
         assistantMessage: msg,
         sessionID: input.sessionID,
         model,
+        // Sin respaldo, un modelo sin cuota dejaría la sesión llena aunque el turno ya siga con otro gratuito.
+        respaldo: Respaldo.resolutor({ config, provider }),
         esperarResumen: pausa.esperar,
       })
       const result = yield* processor.process({
@@ -946,6 +952,8 @@ const layer = Layer.effect(
             output: processor.message.tokens.output,
             variante: variante ?? "(sin variantes)",
           })
+          // El intento vacío deja de contar como terminado mientras se reintenta. Si no, un corte en ese momento lo daría por bueno.
+          yield* session.updateMessage({ ...processor.message, finish: undefined })
           const otro = yield* generar(undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 =
             otro && otro.result === "continue" && !otro.processor.message.error && otro.processor.message.finish !== undefined
@@ -980,7 +988,7 @@ const layer = Layer.effect(
             text: ResumenDegradado.construir({
               messages: selected.head,
               previousSummary,
-              objetivo: Objetivo.obtener(input.sessionID)?.condicion,
+              objetivo: Objetivo.activo(input.sessionID)?.condicion,
               tareas: pendientes,
               presupuesto: Math.floor(usableTokens * 0.25) * 4,
             }),
@@ -1015,13 +1023,6 @@ const layer = Layer.effect(
           Effect.orElseSucceed(() => false),
         )
         if (!valido) return "stop"
-      }
-
-      if (compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id) {
-        yield* session.updatePart({
-          ...compactionPart,
-          tail_start_id: selected.tail_start_id,
-        })
       }
 
       // Un pedido nuevo debe quedar al frente, incluso si llegó mientras se generaba el resumen.
@@ -1161,7 +1162,7 @@ const layer = Layer.effect(
         const extra = yield* finalizar({
           sessionID: input.sessionID,
           parent,
-          compactionPart,
+          compactionPart: marcador,
           summaryID: processor.message.id,
           visible,
           head: selected.head,

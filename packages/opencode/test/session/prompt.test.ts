@@ -1188,8 +1188,14 @@ it.instance("the first request survives repeated compactions with poor summaries
     // Summary requests get the history, not the reminder.
     expect(JSON.stringify(hits[3]!.body.messages)).not.toContain("pedido_inicial")
     const rows = yield* sessions.messages({ sessionID: chat.id })
-    expect(JSON.stringify(rows).split("GOAL-991")).toHaveLength(2)
-    expect(rows.flatMap((m) => m.parts).filter((p) => p.type === "compaction")).toHaveLength(3)
+    // Each summary may keep one bounded quote of the person's requests. Apart from it, the request is stored only once.
+    const quoted = (p: (typeof rows)[number]["parts"][number]) => p.type === "text" && !!p.metadata?.lazunoxPedidos
+    const stored = rows.flatMap((m) => m.parts)
+    expect(JSON.stringify(stored.filter((p) => !quoted(p))).split("GOAL-991")).toHaveLength(2)
+    expect(stored.filter(quoted)).toHaveLength(3)
+    // Quotes do not pile up: a request carries only the ones of the latest summary.
+    for (const i of [2, 4, 6]) expect(JSON.stringify(hits[i]!.body.messages).split("Citas de la persona")).toHaveLength(2)
+    expect(stored.filter((p) => p.type === "compaction")).toHaveLength(3)
   }),
 )
 

@@ -618,6 +618,9 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
   }
 })
 
+const completedSummary = (info: Info): info is Assistant =>
+  info.role === "assistant" && !!info.summary && !!info.finish && !info.error
+
 // One cursor per traversal, shared by the iterable and paginated readers.
 function compactionBoundary() {
   const completed = new Set<MessageID>()
@@ -625,7 +628,7 @@ function compactionBoundary() {
   return (msg: WithParts) => {
     if (retain) return msg.info.id === retain
     if (msg.info.role === "assistant") {
-      if (msg.info.summary && msg.info.finish && !msg.info.error) completed.add(msg.info.parentID)
+      if (completedSummary(msg.info)) completed.add(msg.info.parentID)
       return false
     }
     if (!completed.has(msg.info.id)) return false
@@ -648,36 +651,29 @@ export function filterCompacted(msgs: Iterable<WithParts>) {
 
 function orderCompacted(result: WithParts[]) {
   result.reverse()
+  // Only a completed summary replaces history. A pending marker or a failed attempt does not change the order.
+  const summaries = new Map(
+    result.flatMap((msg, index) => (completedSummary(msg.info) ? [[msg.info.parentID, index] as const] : [])),
+  )
   const compactionIndex = result.findLastIndex(
-    (msg) =>
-      msg.info.role === "user" &&
-      msg.parts.some((item): item is CompactionPart => item.type === "compaction" && item.tail_start_id !== undefined),
+    (msg) => summaries.has(msg.info.id) && msg.parts.some((item) => item.type === "compaction"),
   )
   const compaction = result[compactionIndex]
-  const part = compaction?.parts.find(
-    (item): item is CompactionPart => item.type === "compaction" && item.tail_start_id !== undefined,
-  )
-  const summaryIndex = compaction
-    ? result.findIndex(
-        (msg, index) =>
-          index > compactionIndex &&
-          msg.info.role === "assistant" &&
-          msg.info.summary &&
-          msg.info.parentID === compaction.info.id,
-      )
-    : -1
-  const tailIndex = part?.tail_start_id ? result.findIndex((msg) => msg.info.id === part.tail_start_id) : -1
-  if (tailIndex >= 0 && tailIndex < compactionIndex && summaryIndex > compactionIndex) {
-    return [
-      result[compactionIndex]!,
-      result[summaryIndex]!,
-      ...result.slice(tailIndex, compactionIndex),
-      // A correction received while summarizing is newer than the retained tail.
-      ...result.slice(compactionIndex + 1, summaryIndex),
-      ...result.slice(summaryIndex + 1),
-    ]
-  }
-  return result
+  if (!compaction) return result
+  const summary = result[summaries.get(compaction.info.id)!]!
+  const tail = compaction.parts.find((item): item is CompactionPart => item.type === "compaction")?.tail_start_id
+  const tailIndex = tail ? result.findIndex((msg) => msg.info.id === tail) : compactionIndex
+  if (tailIndex < 0 || tailIndex > compactionIndex) return result
+  return [
+    compaction,
+    summary,
+    ...result.slice(tailIndex, compactionIndex),
+    // A correction received while summarizing is newer than the retained tail. Earlier attempts at this summary are not
+    // part of the conversation.
+    ...result
+      .slice(compactionIndex + 1)
+      .filter((msg) => !(msg.info.role === "assistant" && msg.info.summary && msg.info.parentID === compaction.info.id)),
+  ]
 }
 
 export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -718,6 +714,10 @@ export function fromError(
 ): NonNullable<Assistant["error"]> {
   switch (true) {
     case APIError.isInstance(e):
+      return e
+    // Converted by a previous call, for example when the fallback model fails. Converting it again would hide the overflow.
+    case ContextOverflowError.isInstance(e):
+    case AuthError.isInstance(e):
       return e
     case e instanceof DOMException && e.name === "AbortError":
       return new AbortedError(

@@ -628,6 +628,59 @@ describe("MessageV2.filterCompacted", () => {
     ),
   )
 
+  it.instance("keeps a correction received during summarization last when no tail is retained", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        yield* addUser(sessionID, "Use commas")
+        const marker = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, marker)
+        const correction = yield* addUser(sessionID, "Use tabs instead")
+        const summary = yield* addAssistant(sessionID, marker, { summary: true, finish: "end_turn" })
+        const items = yield* MessageV2.filterCompactedEffect(sessionID)
+        expect(items.map((m) => m.info.id)).toEqual([marker, summary, correction])
+      }),
+    ),
+  )
+
+  for (const motivo of ["error", "cierre brusco"])
+    it.instance(`uses the completed summary after a failed attempt (${motivo})`, () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        yield* addUser(sessionID, "Older")
+        const tail = yield* addUser(sessionID, "Use commas")
+        const marker = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, marker, tail)
+        yield* addAssistant(sessionID, marker, {
+          summary: true,
+          ...(motivo === "error"
+            ? { finish: "error", error: new SessionV1.APIError({ message: "quota", isRetryable: false }).toObject() }
+            : {}),
+        })
+        const next = yield* addUser(sessionID, "Continue")
+        const summary = yield* addAssistant(sessionID, marker, { summary: true, finish: "end_turn" })
+        const items = yield* MessageV2.filterCompactedEffect(sessionID)
+        expect(items.map((m) => m.info.id)).toEqual([marker, summary, tail, next])
+      }),
+    ),
+  )
+
+  it.instance("a pending compaction does not undo the order of the previous one", () =>
+    withSession(({ sessionID }) =>
+      Effect.gen(function* () {
+        yield* addUser(sessionID, "Older")
+        const tail = yield* addUser(sessionID, "Kept")
+        const marker = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, marker, tail)
+        const summary = yield* addAssistant(sessionID, marker, { summary: true, finish: "end_turn" })
+        const next = yield* addUser(sessionID, "Next")
+        const pending = yield* addUser(sessionID)
+        yield* addCompactionPart(sessionID, pending, next)
+        const items = yield* MessageV2.filterCompactedEffect(sessionID)
+        expect(items.map((m) => m.info.id)).toEqual([marker, summary, tail, next, pending])
+      }),
+    ),
+  )
+
   it.instance("does not fetch older pages after a complete summary without a retained tail", () =>
     withSession(({ sessionID }) =>
       Effect.gen(function* () {

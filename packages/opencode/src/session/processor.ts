@@ -349,17 +349,19 @@ const layer = Layer.effect(
         motivo: Respaldo.Motivo,
       ) {
         const now = Date.now()
-        yield* session.updatePart({
-          id: PartID.ascending(),
-          messageID: ctx.assistantMessage.id,
-          sessionID: ctx.assistantMessage.sessionID,
-          type: "text",
-          text: Respaldo.textoAviso(de, a),
-          time: { start: now, end: now },
-          metadata: {
-            lazunox_respaldo: { de: `${de.providerID}/${de.id}`, a: `${a.providerID}/${a.id}`, motivo },
-          },
-        })
+        // El texto de un resumen pasa a ser memoria del modelo. El aviso no forma parte de ella.
+        if (!ctx.assistantMessage.summary)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ctx.assistantMessage.id,
+            sessionID: ctx.assistantMessage.sessionID,
+            type: "text",
+            text: Respaldo.textoAviso(de, a),
+            time: { start: now, end: now },
+            metadata: {
+              lazunox_respaldo: { de: `${de.providerID}/${de.id}`, a: `${a.providerID}/${a.id}`, motivo },
+            },
+          })
         yield* session.updateMessage(ctx.assistantMessage)
       })
 

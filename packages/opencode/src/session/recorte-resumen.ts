@@ -176,9 +176,11 @@ export function citas(
     ...nuevos.map(humano).filter(Boolean),
   ]
   if (!recortado && !parte && !pedidos.some((p) => correccion.test(p))) return []
+  if (!pedidos.length) return []
   const elegidos = new Map<number, string>()
   let libre = Math.min(4000, max)
-  for (const i of prioridad(pedidos)) {
+  // El primer pedido suele fijar el objetivo. Si las correcciones lo desplazan una vez, ya no se puede recuperar.
+  for (const i of new Set([pedidos.length - 1, 0, ...prioridad(pedidos)])) {
     if (libre < 16 || elegidos.size === 16) break
     const limpio = sanitizar(pedidos[i])
     let texto = limpio

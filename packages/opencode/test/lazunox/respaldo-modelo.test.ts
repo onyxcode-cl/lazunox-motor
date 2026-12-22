@@ -473,6 +473,34 @@ describe("respaldo (resolutor)", () => {
     ),
   )
 
+  it.live("si el respaldo rechaza el paso por tamaño, el turno pide compactar en vez de acabar en un error desconocido", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          reiniciar()
+          porModelo = {
+            [ref.modelID]: falla(cuotaAgotada),
+            "free-b": falla(
+              () =>
+                new APICallError({
+                  message: "This model's maximum context length is 100000 tokens.",
+                  url: "https://example.com",
+                  requestBodyValues: {},
+                  statusCode: 400,
+                  responseBody: JSON.stringify({ error: { code: "context_length_exceeded" } }),
+                }),
+            ),
+          }
+          const { paso } = yield* preparar(dir, global({ modelos: ["test/free-b"] }))
+          const r = yield* paso()
+          expect(llamadas).toEqual(["test/test-model", "test/free-b"])
+          expect(r.resultado).toBe("compact")
+          expect(r.msg.error).toBeUndefined()
+        }),
+      { config: cfgProveedores },
+    ),
+  )
+
   it.live("la captura prioriza visión antes del tope solo en automático y conserva el modelo vigente elegible", () =>
     provideTmpdirInstance(
       () =>
