@@ -1,14 +1,18 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { InstanceState } from "@/effect/instance-state"
-import { Context, Deferred, Effect, Exit, Latch, Layer } from "effect"
+import { Clock, Context, Deferred, Effect, Exit, Latch, Layer } from "effect"
 import type { MessageID, SessionID } from "./schema"
 
 type Accion = { accion: "estado" | "pausar" | "reanudar" | "enviar"; messageID?: MessageID }
 type Respuesta = { estado: "activa" | "pausada" | "finalizada" | "inactiva" | "error"; messageID?: MessageID }
 type Resultado = "continue" | "stop" | "enviar"
 
+const MARGEN_REANUDAR_MS = 2_000
+
 export interface Turno {
   readonly esperar: Effect.Effect<void>
+  /** Termina tras `ms` de compactación activa. El tiempo en pausa no cuenta: mientras dura, no se lee al proveedor. */
+  readonly plazo: (ms: number) => Effect.Effect<void>
   /** Cierra la ventana de pausa y devuelve si hay que ceder el turno a un mensaje nuevo. */
   readonly confirmar: Effect.Effect<boolean>
 }
@@ -17,6 +21,8 @@ interface Entrada {
   messageID: MessageID
   fase: "activa" | "pausada" | "enviando" | "cerrando"
   paso: Latch.Latch
+  /** Inverso de `paso`: abierto mientras dura la pausa. */
+  parada: Latch.Latch
   fin: Deferred.Deferred<boolean>
   esperando: boolean
 }
@@ -56,11 +62,13 @@ const layer = Layer.effect(
       if (input.accion === "pausar" && actual.fase === "activa") {
         actual.fase = "pausada"
         actual.paso.closeUnsafe()
+        actual.parada.openUnsafe()
         return { estado: "pausada", messageID } as const
       }
       if (actual.fase !== "pausada" || input.accion === "pausar") return { estado: "error", messageID } as const
       if (input.accion === "reanudar") {
         actual.fase = "activa"
+        actual.parada.closeUnsafe()
         actual.paso.openUnsafe()
         return { estado: "activa", messageID } as const
       }
@@ -71,6 +79,7 @@ const layer = Layer.effect(
           if (actual.fase !== "pausada" || sesiones.get(sessionID) !== actual) return false
           actual.esperando = true
           actual.fase = "enviando"
+          actual.parada.closeUnsafe()
           actual.paso.openUnsafe()
           return true
         }),
@@ -95,11 +104,26 @@ const layer = Layer.effect(
           messageID,
           fase: "activa",
           paso: Latch.makeUnsafe(true),
+          parada: Latch.makeUnsafe(false),
           fin: Deferred.makeUnsafe<boolean>(),
           esperando: false,
         }
         const esperar = Effect.gen(function* () {
           while (entrada.fase === "pausada") yield* entrada.paso.await
+        })
+        const plazo = Effect.fnUntraced(function* (ms: number) {
+          let restante = ms
+          while (true) {
+            yield* esperar
+            const desde = yield* Clock.currentTimeMillis
+            const agotado = yield* Effect.raceFirst(
+              Effect.sleep(restante).pipe(Effect.as(true)),
+              entrada.parada.await.pipe(Effect.as(false)),
+            )
+            if (agotado) return
+            // Lo que el proveedor haya enviado durante la pausa se lee al reanudar y necesita un momento para llegar.
+            restante = Math.max(restante - ((yield* Clock.currentTimeMillis) - desde), Math.min(ms, MARGEN_REANUDAR_MS))
+          }
         })
         const confirmar = Effect.gen(function* () {
           while (entrada.fase === "pausada") yield* entrada.paso.await
@@ -112,7 +136,7 @@ const layer = Layer.effect(
             if (sesiones.has(sessionID)) throw new Error("Ya hay una compactación en curso")
             sesiones.set(sessionID, entrada)
           }),
-          () => trabajo({ esperar, confirmar }),
+          () => trabajo({ esperar, plazo, confirmar }),
           (_, exit) =>
             Effect.sync(() => {
               if (!entrada.esperando) sesiones.delete(sessionID)

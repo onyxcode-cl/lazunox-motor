@@ -108,6 +108,9 @@ const addAssistant = Effect.fn("Test.addAssistant")(function* (
     finish: opts?.finish,
     error: opts?.error,
   } as unknown as SessionV1.Info)
+  // El motor solo da por completado un resumen con contenido.
+  if (opts?.summary && opts.finish && !opts.error)
+    yield* session.updatePart({ id: PartID.ascending(), sessionID, messageID: id, type: "text", text: "Resumen" })
   return id
 })
 

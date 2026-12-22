@@ -13,7 +13,8 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
   if (activo(env) && assistant?.finish === "length" && !assistant.error && racha(msgs) >= MAX_RACHA)
     return { accion: "error-racha", assistant } as const
 
-  if (assistant && finalizo(assistant.finish) && assistant.parentID === user.id && !closeTodo) {
+  // Un resumen que se cerró sin contenido no termina el turno: su compactación sigue pendiente.
+  if (assistant && assistant === finished && finalizo(assistant.finish) && assistant.parentID === user.id && !closeTodo) {
     const parts = msgs.findLast((msg) => msg.info.role === "assistant" && msg.info.id === assistant.id)?.parts
     // Algunos proveedores devuelven stop con llamadas locales. El modelo debe recibir sus resultados.
     const pendientes = parts?.some(

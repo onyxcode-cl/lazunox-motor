@@ -8,7 +8,10 @@ import { LLMEvent } from "@opencode-ai/llm"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionCompaction } from "../../src/session/compaction"
 import { MessageV2 } from "../../src/session/message-v2"
+import { CierreTurno } from "../../src/session/cierre-turno"
+import * as Presupuesto from "../../src/session/presupuesto"
 import { Objetivo } from "../../src/session/objetivo"
+import { PausaCompactacion as Pausa } from "../../src/session/pausa-compactacion"
 import { RecorteResumen } from "../../src/session/recorte-resumen"
 import { Session } from "@/session/session"
 import * as Respaldo from "../../src/session/respaldo"
@@ -18,6 +21,8 @@ import { assistantMsg, createModel, itCompaction, llm, ref, reply, userMsg, with
 
 const enLinea = process.env.OPENCODE_CONFIG_CONTENT
 afterEach(() => {
+  delete process.env.LAZUNOX_RESUMEN_ROBUSTO
+  delete process.env.LAZUNOX_RESPALDO_ESPERA_S
   Objetivo.reiniciarParaPruebas()
   Respaldo.olvidar()
   if (enLinea === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
@@ -52,6 +57,15 @@ const enCurso = (inicio: Deferred.Deferred<void>, antes: Stream.Stream<LLMEvent>
     antes,
     Stream.concat(Stream.fromEffect(Deferred.succeed(inicio, undefined)).pipe(Stream.drain), Stream.never),
   )
+
+/** Un modelo y otro gratuito al que puede pasar el motor. */
+const conRespaldo = () => {
+  const modelo = createModel({ context: 100_000, output: 32_000 })
+  const respaldo = { ...modelo, id: ModelV2.ID.make("respaldo"), status: "active" as const }
+  const info = ProviderTest.info({ id: modelo.providerID, models: { [modelo.id]: modelo, [respaldo.id]: respaldo } }, modelo)
+  const provider = ProviderTest.fake({ model: modelo, info, getModel: (_, id) => Effect.succeed(info.models[id]!) })
+  return { modelo, respaldo, provider }
+}
 
 describe("cortes durante una compactación", () => {
   itCompaction.instance(
@@ -151,18 +165,133 @@ describe("cortes durante una compactación", () => {
     { git: true },
   )
 
+  const cierreVacio = Stream.make(LLMEvent.stepFinish({ index: 0, reason: "stop" }))
+  for (const { nombre, robusto, primero } of [
+    { nombre: "el segundo intento vacío", robusto: "0", primero: vacio },
+    { nombre: "el reintento de plantilla vacío", robusto: "1", primero: reply(RESUMEN) },
+  ]) {
+    itCompaction.instance(
+      `cerrar el motor justo cuando el proveedor cierra ${nombre} no pierde la conversación`,
+      () => {
+        process.env.LAZUNOX_RESUMEN_ROBUSTO = robusto
+        const stub = llm()
+        const inicio = Deferred.makeUnsafe<void>()
+        stub.push(primero)
+        stub.push(enCurso(inicio, cierreVacio))
+        return Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const session = yield* conversacion
+          const fiber = yield* compactar(session.id).pipe(Effect.forkChild)
+          yield* Deferred.await(inicio)
+          const visibles = yield* MessageV2.filterCompactedEffect(session.id)
+          const guardados = yield* sessions.messages({ sessionID: session.id })
+          // El lector por páginas y el que recibe todos los mensajes deciden lo mismo.
+          expect(MessageV2.filterCompacted(guardados.toReversed())).toEqual(visibles)
+          const { tasks } = MessageV2.latest(visibles)
+          if (robusto === "1") {
+            expect(textos(visibles)).toContain("RESUMEN-BUENO")
+            expect(tasks).toEqual([])
+          } else {
+            expect(textos(visibles)).toContain("PEDIDO-1")
+            expect(tasks.map((t) => t.type)).toEqual(["compaction"])
+            // El cierre vacío responde al marcador, pero no da por terminado el turno.
+            expect(CierreTurno.antesDelPaso(visibles, false)).toMatchObject({ accion: "continuar" })
+          }
+          yield* Fiber.interrupt(fiber)
+        }).pipe(withCompaction({ llm: stub.llmLayer }))
+      },
+      { git: true },
+    )
+  }
+
+  itCompaction.instance(
+    "un aviso de presupuesto agotado no pasa por resumen",
+    () => {
+      const stub = llm()
+      stub.push(reply(RESUMEN))
+      return Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const session = yield* conversacion
+        yield* sessions.setMetadata({ sessionID: session.id, metadata: { presupuesto: { tokens: 1 } } })
+        const cfg = Presupuesto.leer((yield* sessions.get(session.id)).metadata)!
+        Presupuesto.registrarPaso(Presupuesto.estado(session.id, cfg), cfg, 10)
+        expect(yield* compactar(session.id)).toBe("stop")
+        expect(stub.peticiones).toHaveLength(0)
+        expect(textos(yield* MessageV2.filterCompactedEffect(session.id))).toContain("PEDIDO-1")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "un resumen que el proveedor corta sin cerrarlo detiene el turno sin sustituir el historial, en vez de pedirse sin fin",
+    () => {
+      const stub = llm()
+      stub.push(Stream.make(LLMEvent.textStart({ id: "t" }), LLMEvent.textDelta({ id: "t", text: "RESUMEN-A-MEDIAS" })))
+      return Effect.gen(function* () {
+        const session = yield* conversacion
+        expect(yield* compactar(session.id)).toBe("stop")
+        const visibles = yield* MessageV2.filterCompactedEffect(session.id)
+        expect(textos(visibles)).toContain("PEDIDO-1")
+        expect(visibles.findLast((m) => m.info.role === "assistant")?.info).toMatchObject({ summary: true, error: { name: "UnknownError" } })
+        // El próximo pedido vuelve a compactar.
+        expect(MessageV2.latest(visibles).tasks.map((t) => t.type)).toEqual(["compaction"])
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  // Con la espera de 1 s: la pausa la supera, pero el proveedor ya había contestado. Sin pausa, el que calla sí se cambia.
+  for (const responde of [true, false]) {
+    itCompaction.instance(
+      responde
+        ? "una pausa más larga que la espera conserva la respuesta que llegó mientras tanto"
+        : "tras reanudar, un proveedor que sigue sin contestar cede el turno al respaldo",
+      () => {
+        process.env.LAZUNOX_RESPALDO_ESPERA_S = "1"
+        process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ respaldo: { automatico: true } })
+        const { modelo, provider } = conRespaldo()
+        const stub = llm()
+        const inicio = Deferred.makeUnsafe<void>()
+        const liberar = Deferred.makeUnsafe<void>()
+        const usados: string[] = []
+        stub.push((input) => {
+          usados.push(input.model.id)
+          const respuesta = Stream.fromEffect(Deferred.await(liberar)).pipe(Stream.drain, Stream.concat(reply(RESUMEN)(input)))
+          return Stream.fromEffect(Deferred.succeed(inicio, undefined)).pipe(
+            Stream.drain,
+            Stream.concat(responde ? respuesta : Stream.never),
+          )
+        })
+        stub.push((input) => {
+          usados.push(input.model.id)
+          return reply("## Objective\nOTRO-RESUMEN")(input)
+        })
+        return Effect.gen(function* () {
+          const pausa = yield* Pausa.Service
+          const session = yield* conversacion
+          const fiber = yield* compactar(session.id).pipe(Effect.forkChild)
+          yield* Deferred.await(inicio)
+          const { messageID } = yield* pausa.control(session.id, { accion: "estado" })
+          expect((yield* pausa.control(session.id, { accion: "pausar", messageID })).estado).toBe("pausada")
+          yield* Deferred.succeed(liberar, undefined)
+          yield* Effect.sleep(1500)
+          expect(usados).toEqual([modelo.id])
+          expect((yield* pausa.control(session.id, { accion: "reanudar", messageID })).estado).toBe("activa")
+          expect(yield* Fiber.join(fiber)).toBe("continue")
+          expect(usados).toEqual(responde ? [modelo.id] : [modelo.id, "respaldo"])
+          expect(textos(yield* MessageV2.filterCompactedEffect(session.id))).toContain(responde ? "RESUMEN-BUENO" : "OTRO-RESUMEN")
+        }).pipe(withCompaction({ llm: stub.llmLayer, provider }))
+      },
+      { git: true },
+    )
+  }
+
   itCompaction.instance(
     "con el modelo del turno sin cuota, el resumen sale del respaldo gratuito y no lleva el aviso de cambio",
     () => {
       process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ respaldo: { automatico: true } })
-      const modelo = createModel({ context: 100_000, output: 32_000 })
-      const respaldo = { ...modelo, id: ModelV2.ID.make("respaldo"), status: "active" as const }
-      const info = ProviderTest.info({ id: modelo.providerID, models: { [modelo.id]: modelo, [respaldo.id]: respaldo } }, modelo)
-      const provider = ProviderTest.fake({
-        model: modelo,
-        info,
-        getModel: (_, id) => Effect.succeed(info.models[id]!),
-      })
+      const { modelo, respaldo, provider } = conRespaldo()
       const stub = llm()
       const usados: string[] = []
       stub.push((input) => {

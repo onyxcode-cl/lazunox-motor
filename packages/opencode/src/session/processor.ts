@@ -18,6 +18,7 @@ import type { SessionID } from "./schema"
 import { SessionRetry } from "./retry"
 import * as Respaldo from "./respaldo"
 import * as Presupuesto from "./presupuesto"
+import type { PausaCompactacion } from "./pausa-compactacion"
 import * as SalidaCortada from "./salida-cortada"
 import * as Uso from "./uso"
 import { entradaGuardada, metadatosGuardados, textoParaElModelo, textoGuardado } from "./sanitizar-partes"
@@ -61,7 +62,7 @@ type Input = {
   sessionID: SessionID
   model: Provider.Model
   /** Exclusivo del resumen. Una pausa conserva el intento y no cancela el trabajo de la sesión. */
-  esperarResumen?: Effect.Effect<void>
+  pausa?: Pick<PausaCompactacion.Turno, "esperar" | "plazo">
   /** Lazunox (6.10): respaldos válidos (solo config GLOBAL, coste cero). Sin él no hay respaldo. */
   respaldo?: Respaldo.Resolutor
 }
@@ -600,7 +601,8 @@ const layer = Layer.effect(
             })
             // Lazunox: el proveedor rechazó el formato del historial y la capa común lo reenvió con las herramientas como texto.
             const recuperado = HistorialSeguro.recuperacionDe(value.providerMetadata)
-            if (recuperado) {
+            // El texto de un resumen pasa a ser memoria del modelo. El aviso no forma parte de ella.
+            if (recuperado && !ctx.assistantMessage.summary) {
               const now = Date.now()
               yield* session.updatePart({
                 id: PartID.ascending(),
@@ -912,7 +914,7 @@ const layer = Layer.effect(
             vigilar
               ? flujo.pipe(
                   Effect.raceFirst(
-                    Effect.sleep(espera).pipe(
+                    (input.pausa ? input.pausa.plazo(espera) : Effect.sleep(espera)).pipe(
                       Effect.andThen(() =>
                         respuestaIniciada || herramientaEnviada
                           ? Effect.never
@@ -933,7 +935,7 @@ const layer = Layer.effect(
               let continuaciones = 0
               while (!ctx.agotado) {
                 ctx.textoPaso = ""
-                if (input.esperarResumen) yield* input.esperarResumen
+                if (input.pausa) yield* input.pausa.esperar
                 const flujo = llm.stream(entrada).pipe(
                   Stream.tap((event) => {
                     if (
@@ -945,8 +947,8 @@ const layer = Layer.effect(
                       respuestaIniciada = true
                     if (event.type === "tool-call" || event.type === "tool-result" || event.type === "tool-error")
                       herramientaEnviada = true
-                    return input.esperarResumen
-                      ? Effect.andThen(input.esperarResumen, () => handleEvent(event))
+                    return input.pausa
+                      ? Effect.andThen(input.pausa.esperar, () => handleEvent(event))
                       : handleEvent(event)
                   }),
                   Stream.takeUntil(() => ctx.needsCompaction || ctx.agotado !== undefined),
@@ -1076,6 +1078,12 @@ const layer = Layer.effect(
                   probados.length ? Respaldo.marcar(parse(ultimo), "agotado", probados) : parse(ultimo),
                 )
               }),
+            ),
+            // Un resumen que el proveedor corta sin cerrar no cuenta. Sin error, el turno lo volvería a pedir una y otra vez.
+            Effect.andThen(() =>
+              ctx.assistantMessage.summary && !ctx.assistantMessage.finish && !ctx.assistantMessage.error && !ctx.agotado
+                ? Effect.fail(new Error("El modelo cortó el resumen antes de terminarlo. La conversación quedó como estaba; vuelve a intentarlo."))
+                : Effect.void,
             ),
             Effect.catch(halt),
             Effect.ensuring(cleanup()),

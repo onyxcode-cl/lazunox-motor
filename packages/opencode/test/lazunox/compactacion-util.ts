@@ -8,6 +8,7 @@ import * as Stream from "effect/Stream"
 import { Config } from "@/config/config"
 import { LLM } from "../../src/session/llm"
 import { SessionCompaction } from "../../src/session/compaction"
+import { PausaCompactacion as Pausa } from "../../src/session/pausa-compactacion"
 import { Plugin } from "../../src/plugin"
 import { Session as SessionNs } from "@/session/session"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -71,6 +72,7 @@ export function cfg(compaction?: ConfigV1.Info["compaction"]) {
 
 const compactionTestNode = LayerNode.group([
   SessionCompaction.node,
+  Pausa.node,
   SessionNs.node,
   SessionProjector.node,
   Database.node,

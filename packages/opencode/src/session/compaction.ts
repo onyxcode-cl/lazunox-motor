@@ -50,8 +50,9 @@ import { Objetivo } from "./objetivo"
 import * as Respaldo from "./respaldo"
 import { construirBloque, marcaDependencias, presupuestoBloque, reinyectarActivo, type Documento } from "./contexto-vigente"
 
-/** Lazunox (Ola 7, 7.9): resumen vacío = error, reintento con menos conversación si el resumen desborda, y marca de resumen cortado. `LAZUNOX_COMPACTACION_SEGURA=0` lo apaga. */
-export const compactacionSegura = () => process.env.LAZUNOX_COMPACTACION_SEGURA !== "0"
+/** Lazunox (Ola 7, 7.9): resumen vacío = error, reintento con menos conversación si el resumen desborda, y marca de resumen cortado. */
+export const compactacionSegura = MessageV2.compactacionSegura
+const summaryText = MessageV2.summaryText
 /** Reintentos del resumen cuando el proveedor rechaza la petición por tamaño; cada uno reduce el presupuesto de la conversación. */
 export const REINTENTOS_DESBORDE = 3
 const FACTOR_DESBORDE = 0.7
@@ -165,16 +166,6 @@ export function ajustarConversacion(input: {
   return { ...ajuste, nivel: ultimo }
 }
 
-function summaryText(message: SessionV1.WithParts) {
-  const text = message.parts
-    .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
-    .map((part) => part.text.trim())
-    .filter(Boolean)
-    .join("\n\n")
-    .trim()
-  return text || undefined
-}
-
 /**
  * Lazunox (resumen vacío): variante con el MENOR razonamiento que declara el modelo, para reintentar un resumen que salió sin texto.
  * Genérico: solo mira los nombres de variante del catálogo (`none`, `minimal`, `low`, en ese orden). `undefined` si no hay ninguna.
@@ -194,8 +185,7 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
   }
 
   return messages.flatMap((msg, assistantIndex): CompletedCompaction[] => {
-    if (msg.info.role !== "assistant") return []
-    if (!msg.info.summary || !msg.info.finish || msg.info.error) return []
+    if (msg.info.role !== "assistant" || !MessageV2.completedSummary(msg)) return []
     const userIndex = users.get(msg.info.parentID)
     if (userIndex === undefined) return []
     return [{ userIndex, assistantIndex, summary: summaryText(msg) }]
@@ -841,7 +831,7 @@ const layer = Layer.effect(
         model,
         // Sin respaldo, un modelo sin cuota dejaría la sesión llena aunque el turno ya siga con otro gratuito.
         respaldo: Respaldo.resolutor({ config, provider }),
-        esperarResumen: pausa.esperar,
+        pausa,
       })
       const result = yield* processor.process({
         user,
@@ -952,8 +942,6 @@ const layer = Layer.effect(
             output: processor.message.tokens.output,
             variante: variante ?? "(sin variantes)",
           })
-          // El intento vacío deja de contar como terminado mientras se reintenta. Si no, un corte en ese momento lo daría por bueno.
-          yield* session.updateMessage({ ...processor.message, finish: undefined })
           const otro = yield* generar(undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 =
             otro && otro.result === "continue" && !otro.processor.message.error && otro.processor.message.finish !== undefined

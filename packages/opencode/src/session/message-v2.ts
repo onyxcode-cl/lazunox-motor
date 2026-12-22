@@ -622,8 +622,28 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
   }
 })
 
-const completedSummary = (info: Info): info is Assistant =>
-  info.role === "assistant" && !!info.summary && !!info.finish && !info.error
+/** Lazunox (Ola 7, 7.9): un resumen sin contenido nunca sustituye al historial. `LAZUNOX_COMPACTACION_SEGURA=0` lo apaga. */
+export const compactacionSegura = () => process.env.LAZUNOX_COMPACTACION_SEGURA !== "0"
+
+/** Lo que escribió el modelo. El aviso de presupuesto lo pone el motor y no resume nada. */
+export function summaryText(msg: WithParts) {
+  const text = msg.parts
+    .flatMap((part) => (part.type === "text" && !part.ignored && !part.metadata?.lazunox_presupuesto ? [part.text.trim()] : []))
+    .filter(Boolean)
+    .join("\n\n")
+  return text || undefined
+}
+
+/**
+ * El proveedor puede cerrar un intento sin haber escrito nada, y ese cierre se guarda antes de validarlo. El contenido se comprueba
+ * también al leer: si el motor se corta en ese instante, sigue valiendo el resumen anterior o el historial completo.
+ */
+export const completedSummary = (msg: WithParts) =>
+  msg.info.role === "assistant" &&
+  !!msg.info.summary &&
+  !!msg.info.finish &&
+  !msg.info.error &&
+  (!compactacionSegura() || !!summaryText(msg))
 
 // One cursor per traversal, shared by the iterable and paginated readers.
 function compactionBoundary() {
@@ -632,7 +652,7 @@ function compactionBoundary() {
   return (msg: WithParts) => {
     if (retain) return msg.info.id === retain
     if (msg.info.role === "assistant") {
-      if (completedSummary(msg.info)) completed.add(msg.info.parentID)
+      if (completedSummary(msg)) completed.add(msg.info.parentID)
       return false
     }
     if (!completed.has(msg.info.id)) return false
@@ -657,7 +677,9 @@ function orderCompacted(result: WithParts[]) {
   result.reverse()
   // Only a completed summary replaces history. A pending marker or a failed attempt does not change the order.
   const summaries = new Map(
-    result.flatMap((msg, index) => (completedSummary(msg.info) ? [[msg.info.parentID, index] as const] : [])),
+    result.flatMap((msg, index) =>
+      msg.info.role === "assistant" && completedSummary(msg) ? [[msg.info.parentID, index] as const] : [],
+    ),
   )
   const compactionIndex = result.findLastIndex(
     (msg) => summaries.has(msg.info.id) && msg.parts.some((item) => item.type === "compaction"),
@@ -703,7 +725,13 @@ export function latest(msgs: WithParts[]) {
     const info = msg.info
     if (info.role === "user" && isAfter(info, user)) user = info
     if (info.role === "assistant" && isAfter(info, assistant)) assistant = info
-    if (info.role === "assistant" && info.finish && isAfter(info, finished)) finished = info
+    if (
+      info.role === "assistant" &&
+      info.finish &&
+      (!info.summary || info.error || completedSummary(msg)) &&
+      isAfter(info, finished)
+    )
+      finished = info
   }
   const tasks = msgs.flatMap((m) =>
     finished && !isAfter(m.info, finished)

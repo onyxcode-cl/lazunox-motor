@@ -2035,7 +2035,7 @@ describe("session.message-v2.latest", () => {
       finish: "stop",
       tokens: { input: 150_000, output: 1_500, reasoning: 0, cache: { read: 0, write: 0 }, total: 151_500 },
     } as SessionV1.Assistant,
-    parts: [],
+    parts: [{ ...basePart(SUMMARY_ASSISTANT, "p1"), type: "text", text: "## Objective" }] as SessionV1.Part[],
   }
 
   const continueUser: SessionV1.WithParts = {
