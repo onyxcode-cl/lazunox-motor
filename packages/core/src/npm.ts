@@ -90,7 +90,9 @@ const layer = Layer.effect(
         yield* flock.acquire(`npm-install:${input.dir}`)
         const { Arborist } = yield* Effect.promise(() => import("@npmcli/arborist"))
         const add = input.add ?? []
-        const npmOptions = yield* NpmConfig.load(input.dir)
+        // Lazunox: sin auditoría de npm. Nadie lee su informe y, si hay un aviso sobre un paquete con miles de versiones publicadas
+        // (como `@opencode-ai/plugin`), compararlas todas bloquea el motor y consume más de 20 GB.
+        const npmOptions = { ...(yield* NpmConfig.load(input.dir)), audit: false }
         const arborist = new Arborist({
           ...npmOptions,
           path: input.dir,

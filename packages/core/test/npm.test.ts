@@ -151,4 +151,59 @@ describe("Npm.install", () => {
     await expect(fs.stat(path.join(tmp.path, "node_modules", "prod-pkg"))).resolves.toBeDefined()
     await expect(fs.stat(path.join(tmp.path, "node_modules", "dev-pkg"))).rejects.toThrow()
   })
+
+  // La auditoría de npm compara cada versión publicada de cada paquete afectado: con `@opencode-ai/plugin` (miles de versiones)
+  // el motor llegó a más de 20 GB. Nadie lee su informe.
+  test("installs from the registry without requesting an npm audit", async () => {
+    await using tmp = await tmpdir()
+    const packed = path.join(tmp.path, "packed")
+    await writePackage(path.join(packed, "acme", "package"), { name: "acme", dependencies: { "acme-dep": "1.0.0" } })
+    await writePackage(path.join(packed, "acme-dep", "package"), { name: "acme-dep" })
+    for (const name of ["acme", "acme-dep"]) {
+      const tar = Bun.spawn(["tar", "-czf", path.join(packed, `${name}.tgz`), "-C", path.join(packed, name), "package"])
+      expect(await tar.exited).toBe(0)
+    }
+
+    const requests: string[] = []
+    await using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url)
+        requests.push(url.pathname)
+        if (url.pathname.startsWith("/-/npm/v1/security/")) return Response.json({})
+        if (url.pathname.endsWith(".tgz")) return new Response(Bun.file(path.join(packed, path.basename(url.pathname))))
+        const name = url.pathname.slice(1)
+        return Response.json({
+          name,
+          "dist-tags": { latest: "1.0.0" },
+          versions: {
+            "1.0.0": {
+              name,
+              version: "1.0.0",
+              dependencies: name === "acme" ? { "acme-dep": "1.0.0" } : {},
+              dist: { tarball: `${url.origin}/${name}.tgz` },
+            },
+          },
+        })
+      },
+    })
+    const dir = path.join(tmp.path, "config")
+    await fs.mkdir(dir)
+    await Bun.write(
+      path.join(dir, ".npmrc"),
+      `registry=${server.url.href}\ncache=${path.join(tmp.path, "npm-cache").replaceAll("\\", "/")}\n`,
+    )
+
+    // El preload apaga la auditoría por entorno; aquí se prueba el motor como corre de verdad.
+    const audit = process.env.NPM_CONFIG_AUDIT
+    delete process.env.NPM_CONFIG_AUDIT
+    await Npm.install(dir, { add: [{ name: "acme", version: "1.0.0" }] }).finally(() => {
+      if (audit !== undefined) process.env.NPM_CONFIG_AUDIT = audit
+    })
+
+    await expect(fs.stat(path.join(dir, "node_modules", "acme-dep", "package.json"))).resolves.toBeDefined()
+    expect(requests).toContain("/acme.tgz")
+    expect(requests.filter((item) => item.includes("/security/"))).toEqual([])
+  })
 })
