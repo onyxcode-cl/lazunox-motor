@@ -16,6 +16,7 @@ import { isOverflow } from "./overflow"
 import { PartID } from "./schema"
 import type { SessionID } from "./schema"
 import { SessionRetry } from "./retry"
+import { CorteRed } from "./corte-red"
 import * as Respaldo from "./respaldo"
 import * as Presupuesto from "./presupuesto"
 import type { PausaCompactacion } from "./pausa-compactacion"
@@ -353,6 +354,17 @@ const layer = Layer.effect(
         })
       })
 
+      /** Descuenta un paso del presupuesto. Solo se corta o se avisa si la ejecución iba a seguir (otro paso o continuación por longitud). */
+      const contarPaso = Effect.fn("SessionProcessor.contarPaso")(function* (tokens: number, seguiria: boolean) {
+        if (!ctx.presupuesto) return
+        const { cfg, est } = ctx.presupuesto
+        const nuevas = Presupuesto.registrarPaso(est, cfg, tokens)
+        const dim = seguiria ? Presupuesto.agotada(est, cfg) : undefined
+        if (dim) ctx.agotado = dim
+        else if (seguiria && nuevas.length)
+          yield* textoPresupuesto(Presupuesto.textoAviso(est, cfg, nuevas), "aviso")
+      })
+
       // Lazunox (6.10): aviso visible de que este turno se hizo con el modelo de respaldo; la app lo pinta con `lazunox_respaldo`.
       const avisoRespaldo = Effect.fn("SessionProcessor.avisoRespaldo")(function* (
         de: Provider.Model,
@@ -661,16 +673,10 @@ const layer = Layer.effect(
                 messageID: ctx.assistantMessage.parentID,
               })
               .pipe(Effect.ignore, Effect.forkIn(scope))
-            if (ctx.presupuesto) {
-              const { cfg, est } = ctx.presupuesto
-              const nuevas = Presupuesto.registrarPaso(est, cfg, Presupuesto.tokensDelPaso(usage.tokens))
-              // Solo se corta o se avisa si la ejecución iba a seguir (otro paso o continuación por longitud).
-              const seguiria = value.reason === "tool-calls" || (value.reason === "length" && cfg.continuar)
-              const dim = seguiria ? Presupuesto.agotada(est, cfg) : undefined
-              if (dim) ctx.agotado = dim
-              else if (seguiria && nuevas.length)
-                yield* textoPresupuesto(Presupuesto.textoAviso(est, cfg, nuevas), "aviso")
-            }
+            yield* contarPaso(
+              Presupuesto.tokensDelPaso(usage.tokens),
+              value.reason === "tool-calls" || (value.reason === "length" && ctx.presupuesto?.cfg.continuar === true),
+            )
             if (
               !ctx.assistantMessage.summary &&
               isOverflow({ cfg: yield* config.get(), tokens: usage.tokens, model: ctx.model })
@@ -918,6 +924,37 @@ const layer = Layer.effect(
           // Repetir todo el paso, también con otro modelo, podría ejecutar la misma operación una segunda vez.
           let herramientaEnviada = false
           let respuestaIniciada = false
+          const herramientas = CorteRed.seguimiento()
+          // Lazunox: la conexión se cortó cuando todas las herramientas del paso ya habían terminado. Sus resultados están guardados,
+          // así que el turno sigue con ellos en la petición siguiente en vez de acabar en error. Nada se ejecuta otra vez.
+          const recuperarCorte = Effect.fnUntraced(function* (e: unknown) {
+            if (
+              aborted ||
+              ctx.blocked ||
+              ctx.needsCompaction ||
+              ctx.assistantMessage.summary ||
+              !herramientas.completo() ||
+              !CorteRed.continuar(ctx.sessionID, parse(e), ctx.model.providerID)
+            )
+              return yield* Effect.fail(e)
+            yield* Effect.logWarning("corte de red tras las herramientas; el turno sigue", {
+              "session.id": ctx.sessionID,
+              messageID: ctx.assistantMessage.id,
+              error: errorMessage(e),
+            })
+            // El paso ocurrió aunque no llegara su cierre. Su uso de tokens no se conoce y no se inventa.
+            if (!herramientas.cerrado()) yield* contarPaso(0, true)
+            ctx.assistantMessage.finish = "tool-calls"
+            yield* cerrarPorPresupuesto()
+          })
+          const cerrarPorPresupuesto = Effect.fnUntraced(function* () {
+            if (!ctx.agotado || !ctx.presupuesto) return
+            yield* textoPresupuesto(
+              Presupuesto.textoAgotado(ctx.presupuesto.est, ctx.presupuesto.cfg, ctx.agotado),
+              "agotado",
+            )
+            ctx.assistantMessage.finish = "stop"
+          })
           // Lazunox (motor-respaldo): con respaldo disponible, un intento que no da NINGUNA señal (texto, razonamiento o llamada) en
           // `esperaPrimeraRespuesta()` se corta como «sin respuesta» y pasa al respaldo. Solo antes de la primera señal del paso.
           const espera = Respaldo.esperaPrimeraRespuesta()
@@ -960,6 +997,8 @@ const layer = Layer.effect(
                       respuestaIniciada = true
                     if (event.type === "tool-call" || event.type === "tool-result" || event.type === "tool-error")
                       herramientaEnviada = true
+                    herramientas.evento(event)
+                    if (event.type === "step-finish") CorteRed.limpio(ctx.sessionID)
                     return input.pausa
                       ? Effect.andThen(input.pausa.esperar, () => handleEvent(event))
                       : handleEvent(event)
@@ -997,13 +1036,7 @@ const layer = Layer.effect(
                   ],
                 }
               }
-              if (ctx.agotado && ctx.presupuesto) {
-                yield* textoPresupuesto(
-                  Presupuesto.textoAgotado(ctx.presupuesto.est, ctx.presupuesto.cfg, ctx.agotado),
-                  "agotado",
-                )
-                ctx.assistantMessage.finish = "stop"
-              }
+              yield* cerrarPorPresupuesto()
             }).pipe(
               Effect.onInterrupt(() =>
                 Effect.gen(function* () {
@@ -1034,6 +1067,7 @@ const layer = Layer.effect(
                   },
                 }),
               ),
+              Effect.catch(recuperarCorte),
             )
           // Solo una respuesta por turno. Agotar la cuota antes de responder no consume la lista de respaldos.
           // Con respaldo, la cuota y el «sin respuesta» no se reintentan con el mismo modelo: se pasa directamente al respaldo.
