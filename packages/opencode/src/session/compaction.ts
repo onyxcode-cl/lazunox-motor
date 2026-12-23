@@ -1155,7 +1155,7 @@ const layer = Layer.effect(
                 : input.overflow
                   ? "The previous request exceeded the provider's size limit. If a needed attachment is missing, ask for a smaller version.\n\n"
                   : "") +
-              "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
+              Continuidad.SEGUIR
             yield* session.updatePart({
               id: PartID.ascending(),
               messageID: continueMsg.id,

@@ -1150,10 +1150,16 @@ it.instance("a request compacted before it started is done in full even if it re
     expect(bodies[3]).toContain("Summary 737")
     expect(bodies[3]).toContain("todavía no se ha empezado: hazlo completo ahora")
     expect(bodies[3]).toContain("un resultado anterior no lo sustituye")
+    // The request itself closes the message: as a data field after "everything is complete", small models skipped it.
+    const last = JSON.stringify(((yield* llm.hits)[3]!.body.messages as unknown[]).at(-1))
+    expect(last).toMatch(/pedido nuevo de la persona:\\n\\nAudit 2: list the files again"/)
+    expect(bodies[3]).not.toContain("Continue if you have next steps")
     expect(bodies.join()).not.toContain("No repitas acciones")
     // Once the request has work of its own, the reminder becomes "resume without redoing finished steps".
     expect(bodies[4]).not.toContain("todavía no se ha empezado")
     expect(bodies[4]).toContain("sigue desde ahí, sin rehacerlos")
+    expect(bodies[4]).toContain("Continue if you have next steps")
+    expect(bodies[4]).not.toContain("pedido nuevo de la persona")
   }),
 )
 

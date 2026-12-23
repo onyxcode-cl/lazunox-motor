@@ -15,6 +15,10 @@ export function marcador(m: SessionV1.WithParts) {
   return m.info.role === "user" && m.parts.some((p) => p.type === "compaction")
 }
 
+/** Cierre genérico de la reanudación. Sobra cuando el pedido todavía no se ha empezado: invita a parar tras un resumen que cuenta todo hecho. */
+export const SEGUIR =
+  "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
+
 export function pedidoReal(m: SessionV1.WithParts) {
   return (
     m.info.role === "user" &&
@@ -61,6 +65,10 @@ export function referencia(m: SessionV1.WithParts) {
   return { provider: m.info.model.providerID, agent: m.info.agent, texto: sanitizar(texto.trim()) }
 }
 
+function recortar(s: string, max: number) {
+  return s.length <= max ? s : s.slice(0, Math.floor(max / 2)) + " […] " + s.slice(-Math.ceil(max / 2))
+}
+
 /** Solo en la copia destinada al modelo, dentro del turno sintético y antes de los filtros de complementos. */
 export function recordar(
   m: SessionV1.WithParts,
@@ -82,28 +90,35 @@ export function recordar(
   const pedidoInicial = primero && primero !== pedido ? primero : ""
   const hayDatos = !!pedido || !!condicion || !!pedidoInicial
   if (!hayDatos && !pendiente) return m
+  // Un pedido sin empezar va literal y al final, como lo que es: el mensaje al que hay que responder. Entre los datos, un modelo
+  // pequeño lo da por hecho con lo que cuenta el resumen.
+  const literal = pendiente && !!pedido
   const max = Math.min(2000, Math.floor((ventana || 32_000) / 10))
-  const acotar = (s: string) =>
-    s.length <= max ? s : s.slice(0, Math.floor(max / 2)) + " […] " + s.slice(-Math.ceil(max / 2))
+  const maxLiteral = Math.min(12_000, Math.floor((ventana || 32_000) / 2))
   const datos = JSON.stringify({
-    pedido_inicial: pedidoInicial ? acotar(pedidoInicial) : undefined,
-    pedido: pedido ? acotar(pedido) : undefined,
-    objetivo: condicion ? acotar(sanitizar(condicion)) : undefined,
+    pedido_inicial: pedidoInicial ? recortar(pedidoInicial, max) : undefined,
+    pedido: pedido && !literal ? recortar(pedido, max) : undefined,
+    objetivo: condicion ? recortar(sanitizar(condicion), max) : undefined,
   }).replaceAll("<", "\\u003c")
+  const conDatos = datos !== "{}"
   // «No repitas» se refiere a los pasos del pedido en curso, nunca a lo que la persona pide hacer otra vez.
   const avance = pendiente
     ? "El último pedido de la persona llegó justo antes del resumen y todavía no se ha empezado: hazlo completo ahora, tal como lo pide."
     : "Comprueba qué pasos del pedido en curso ya terminaron y sigue desde ahí, sin rehacerlos."
   const nota =
-    (hayDatos ? "Referencia vigente. Si el resumen discrepa, prevalecen estos datos. " : "") +
+    (conDatos ? "Referencia vigente. Si el resumen discrepa, prevalecen estos datos. " : "") +
     avance +
     " Si la persona pide repetir, releer o volver a comprobar algo, hazlo de nuevo: un resultado anterior no lo sustituye. No asumas permisos. Si falta un dato esencial, pregunta." +
-    (hayDatos ? "\n" + datos : "")
+    (conDatos ? "\n" + datos : "") +
+    (literal
+      ? "\n\nLo que el resumen da por terminado es de pedidos anteriores. Este es el pedido nuevo de la persona:\n\n" +
+        recortar(pedido, maxLiteral)
+      : "")
   return {
     ...m,
     parts: m.parts.map((p) =>
       p.type === "text" && p.synthetic && p.metadata?.compaction_continue === true
-        ? { ...p, text: p.text + "\n\n" + nota }
+        ? { ...p, text: ((pendiente ? p.text.replace(SEGUIR, "").trim() : p.text) + "\n\n" + nota).trim() }
         : p,
     ),
   }
