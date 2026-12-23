@@ -35,26 +35,38 @@ export function reanudacion(m: SessionV1.WithParts) {
   )
 }
 
+const trabajo = (m: SessionV1.WithParts) =>
+  m.info.role === "assistant" &&
+  !m.info.summary &&
+  m.parts.some((p) => p.type === "tool" || p.type === "subtask" || (p.type === "text" && p.text.trim().length > 0))
+
 /**
- * ¿El último pedido no tenía ni una respuesta ni una herramienta al llegar `reanudacion`? Pasa cuando la conversación se compacta justo al llegar: el resumen cuenta
- * trabajo de pedidos anteriores y el modelo puede darlo por hecho también para este. Espera el historial guardado, en orden: en el visible,
- * el resumen puede haber escondido el pedido o su trabajo.
+ * Pedidos sin una respuesta ni una herramienta propia al llegar `reanudacion`, en orden. Pasa cuando la conversación se compacta justo al
+ * llegar: el resumen cuenta trabajo de pedidos anteriores y el modelo puede darlo por hecho también para estos. Espera el historial
+ * guardado: en el visible, el resumen puede haber escondido un pedido o su trabajo.
  */
 export function sinEmpezar(msgs: SessionV1.WithParts[], reanudacion: SessionV1.WithParts["info"]["id"]) {
   const hasta = msgs.findIndex((m) => m.info.id === reanudacion)
   const previos = hasta < 0 ? msgs : msgs.slice(0, hasta)
-  const indice = previos.findLastIndex(pedidoReal)
-  if (indice < 0) return false
-  return !previos
-    .slice(indice + 1)
-    .some(
-      (m) =>
-        m.info.role === "assistant" &&
-        !m.info.summary &&
-        m.parts.some(
-          (p) => p.type === "tool" || p.type === "subtask" || (p.type === "text" && p.text.trim().length > 0),
-        ),
-    )
+  return previos.slice(previos.findLastIndex(trabajo) + 1).filter(pedidoReal)
+}
+
+/** Para leer el historial guardado de lo más nuevo a lo más viejo: basta con llegar al último pedido y a lo que haya sin empezar antes de él. */
+export function hastaPedido(reanudacion: SessionV1.WithParts["info"]["id"]) {
+  let pedido = false
+  let avance = false
+  let antes = false
+  return (m: SessionV1.WithParts) => {
+    // Tras un reinicio puede haber trabajo posterior a la reanudación: no dice nada de cómo estaba el pedido antes.
+    if (!antes) {
+      antes = m.info.id === reanudacion
+      return false
+    }
+    if (pedido) return trabajo(m)
+    pedido = pedidoReal(m)
+    if (!pedido) avance ||= trabajo(m)
+    return pedido && avance
+  }
 }
 
 /** Referencia efímera al pedido, sin archivos, resultados de herramientas ni instrucciones sintéticas. */
@@ -65,6 +77,15 @@ export function referencia(m: SessionV1.WithParts) {
     .map((p) => p.text)
     .join("\n")
   return { provider: m.info.model.providerID, agent: m.info.agent, texto: sanitizar(texto.trim()) }
+}
+
+/** Varios pedidos seguidos sin empezar se entregan juntos y en orden. Manda el más reciente: los de otro proveedor o agente no se mezclan. */
+export function referencias(ms: SessionV1.WithParts[]) {
+  const refs = ms.flatMap((m) => referencia(m) ?? [])
+  const ultima = refs.at(-1)
+  if (!ultima) return
+  const propias = refs.filter((r) => r.provider === ultima.provider && r.agent === ultima.agent)
+  return { ...ultima, texto: propias.map((r) => r.texto).join("\n\n") }
 }
 
 function recortar(s: string, max: number) {

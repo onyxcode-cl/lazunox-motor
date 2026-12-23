@@ -1170,6 +1170,91 @@ it.instance("a request compacted before it started is done in full even if it re
   }),
 )
 
+for (const tail of [undefined, 0])
+  it.instance(`requests queued while another one works survive a second compaction, tail ${tail ?? "default"}`, () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        compaction: { auto: true, ...(tail === undefined ? {} : { tail_turns: tail }) },
+      }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id } = yield* sessions.create({
+        title: "Queued requests",
+        permission: [{ permission: "glob", pattern: "*", action: "allow" }],
+      })
+      yield* writeText(path.join(dir, "queued-611.txt"), "probe")
+      const send = (text: string) =>
+        prompt.prompt({ sessionID: id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+      const saved = (text: string) =>
+        pollWithTimeout(
+          sessions.messages({ sessionID: id }).pipe(Effect.map((m) => (JSON.stringify(m).includes(text) ? true : undefined))),
+          `${text} was not saved`,
+        )
+      const gate = Promise.withResolvers<void>()
+      yield* llm.push(reply().text("History").usage({ input: 95_000, output: 50 }).stop())
+      yield* send("INTRO-611")
+      yield* llm.text("Summary one")
+      yield* llm.push(reply().wait(gate.promise).tool("glob", { pattern: "*.txt" }).usage({ input: 95_000, output: 50 }))
+      yield* llm.text("Summary two")
+      yield* llm.push(reply().tool("glob", { pattern: "*.md" }))
+      yield* llm.text("Done")
+      const first = yield* send("ALFA-612").pipe(Effect.forkChild)
+      yield* awaitWithTimeout(llm.wait(3), "ALFA never reached the model", "10 seconds")
+      const second = yield* send("BETA-613").pipe(Effect.forkChild)
+      yield* saved("BETA-613")
+      const third = yield* send("GAMMA-614").pipe(Effect.forkChild)
+      yield* saved("GAMMA-614")
+      gate.resolve()
+      yield* Effect.all([Fiber.join(first), Fiber.join(second), Fiber.join(third)])
+      const hits = yield* llm.hits
+      expect(hits).toHaveLength(6)
+      // Nothing was started for BETA and GAMMA: both reach the model word for word, in order, and ALFA is not sent as the new request.
+      for (const hit of hits.slice(4)) {
+        const users = (hit.body.messages as { role: string }[]).filter((m) => m.role === "user")
+        const last = JSON.stringify(users.at(-1))
+        expect(last).toMatch(/BETA-613\\n\\nGAMMA-614"/)
+        expect(last).not.toContain("ALFA-612")
+      }
+    }),
+  )
+
+it.instance("repeating a listing because the person asks again is not a loop, but repeating it alone still is", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id } = yield* sessions.create({
+      title: "Asked again",
+      permission: [{ permission: "glob", pattern: "*", action: "allow" }],
+    })
+    yield* writeText(path.join(dir, "again-621.txt"), "probe")
+    const send = (text: string) =>
+      prompt.prompt({ sessionID: id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    const full = { input: 95_000, output: 50 }
+    yield* llm.push(reply().tool("glob", { pattern: "*.txt" }))
+    yield* llm.push(reply().text("Listed").usage(full).stop())
+    yield* send("List the txt files")
+    yield* llm.text("Summary 622")
+    yield* llm.push(reply().tool("glob", { pattern: "*.txt" }).usage(full))
+    yield* llm.text("Summary 623")
+    yield* llm.text("Listed again")
+    const again = yield* send("List the txt files again, I added one")
+    expect(again.info.role === "assistant" && again.info.error).toBeFalsy()
+    expect(JSON.stringify(again.parts)).toContain("Listed again")
+    expect(yield* llm.hits).toHaveLength(6)
+
+    // Same request, same call and a full context after each summary: the guard still stops it.
+    for (let i = 0; i < 6; i++) {
+      yield* llm.push(reply().tool("glob", { pattern: "*.txt" }).usage(full))
+      yield* llm.text(`Summary 63${i}`)
+    }
+    const stuck = yield* send("List them once more")
+    expect(stuck.info.role === "assistant" ? JSON.stringify(stuck.info.error) : "").toContain("no avanza")
+    expect(yield* llm.hits).toHaveLength(9)
+  }),
+)
+
 it.instance("automatic compaction stops when the same actions refill the context after a summary", () =>
   Effect.gen(function* () {
     const { dir, llm } = yield* useServerConfig((url) => ({

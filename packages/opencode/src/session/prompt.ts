@@ -113,15 +113,17 @@ const STRUCTURED_OUTPUT_SYSTEM_PROMPT = `IMPORTANT: The user has requested struc
 const COMPACTACION_SIN_PROGRESO =
   "La compactación automática no avanza: después del resumen se repitieron las mismas acciones y el contexto volvió a llenarse. Se detuvo para no gastar cuota ni repetir herramientas. Reformula el pedido, divídelo o usa un modelo con más contexto."
 
-/** Herramientas (nombre y entrada) que el asistente pidió después del último resumen visible. */
-function accionesTrasResumen(msgs: SessionV1.WithParts[]) {
+/**
+ * Herramientas (nombre y entrada) que el asistente pidió después del último resumen visible. Las del pedido en curso se firman con él: repetir
+ * porque la persona lo pide otra vez no es un bucle. Si aún no tiene ninguna, cuentan las anteriores, con una firma que no se confunde.
+ */
+function accionesTrasResumen(msgs: SessionV1.WithParts[], pedido?: MessageID) {
   const desde = msgs.findLastIndex((m) => m.info.role === "assistant" && m.info.summary === true)
-  return JSON.stringify(
-    msgs
-      .slice(desde + 1)
-      .filter((m) => m.info.role === "assistant")
-      .flatMap((m) => m.parts.flatMap((p) => (p.type === "tool" ? [[p.tool, p.state.input]] : []))),
-  )
+  const acciones = (ms: SessionV1.WithParts[]) =>
+    ms.flatMap((m) => m.parts.flatMap((p) => (p.type === "tool" ? [[p.tool, p.state.input]] : [])))
+  const todas = msgs.slice(desde + 1).filter((m) => m.info.role === "assistant")
+  const propias = pedido ? acciones(todas.filter((m) => m.info.id > pedido)) : []
+  return JSON.stringify(propias.length ? [pedido, propias] : ["previas", acciones(todas)])
 }
 
 function mcpResourceBase64Size(value: string) {
@@ -1551,8 +1553,12 @@ const layer = Layer.effect(
         // Acciones del asistente desde el último resumen cuando se pidió la compactación automática anterior de este bucle.
         let firmaCompactada: string | undefined
         const sinProgreso = Effect.fn("SessionPrompt.sinProgreso")(function* (assistant: SessionV1.Assistant) {
+          const pedido = (yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
+            Effect.provideService(Database.Service, database),
+          )).findLast(Continuidad.pedidoReal)
           const firma = accionesTrasResumen(
             yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)),
+            pedido?.info.id,
           )
           if (firma !== firmaCompactada) {
             firmaCompactada = firma
@@ -1681,13 +1687,14 @@ const layer = Layer.effect(
           if (indice >= 0 && (!visible || msgs[indice]!.info.id === lastUser.id)) {
             const id = msgs[indice]!.info.id
             if (reanudado?.id !== id || (!visible && !origen)) {
-              // De lo más nuevo a lo más viejo, hasta el último pedido real.
-              const recientes = yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
+              const recientes = (yield* MessageV2.stream(sessionID, Continuidad.hastaPedido(id)).pipe(
                 Effect.provideService(Database.Service, database),
-              )
-              const pedido = recientes.at(-1)
-              if (pedido && !visible && !origen) origen = Continuidad.referencia(pedido)
-              reanudado = { id, pendiente: Continuidad.sinEmpezar(recientes.toReversed(), id) }
+              )).toReversed()
+              const nuevos = Continuidad.sinEmpezar(recientes, id)
+              const pedido = recientes.findLast(Continuidad.pedidoReal)
+              // Se renueva en cada reanudación: mientras se resumía o se trabajaba en otro pedido pudo llegar uno más reciente.
+              if (!visible) origen = nuevos.length ? Continuidad.referencias(nuevos) : pedido && Continuidad.referencia(pedido)
+              reanudado = { id, pendiente: nuevos.length > 0 }
             }
             if (!inicial) {
               // `stream` recorre de lo más nuevo a lo más viejo: el último pedido real de la lista es el primero de la sesión.
