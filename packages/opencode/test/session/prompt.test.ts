@@ -1148,18 +1148,25 @@ it.instance("a request compacted before it started is done in full even if it re
     const bodies = (yield* llm.hits).map((hit) => JSON.stringify(hit.body))
     expect(bodies).toHaveLength(5)
     expect(bodies[3]).toContain("Summary 737")
-    expect(bodies[3]).toContain("todavía no se ha empezado: hazlo completo ahora")
+    expect(bodies[3]).toContain("el resumen no lo incluye: hazlo completo, tal como lo pide")
     expect(bodies[3]).toContain("un resultado anterior no lo sustituye")
-    // The request itself closes the message: as a data field after "everything is complete", small models skipped it.
-    const last = JSON.stringify(((yield* llm.hits)[3]!.body.messages as unknown[]).at(-1))
-    expect(last).toMatch(/pedido nuevo de la persona:\\n\\nAudit 2: list the files again"/)
     expect(bodies[3]).not.toContain("Continue if you have next steps")
     expect(bodies.join()).not.toContain("No repitas acciones")
-    // Once the request has work of its own, the reminder becomes "resume without redoing finished steps".
-    expect(bodies[4]).not.toContain("todavía no se ha empezado")
-    expect(bodies[4]).toContain("sigue desde ahí, sin rehacerlos")
-    expect(bodies[4]).toContain("Continue if you have next steps")
-    expect(bodies[4]).not.toContain("pedido nuevo de la persona")
+    // The request itself closes the message: as a data field after "everything is complete", small models skipped it.
+    const sent = (yield* llm.hits).map((hit) => hit.body.messages as unknown[])
+    expect(JSON.stringify(sent[3]!.at(-1))).toMatch(/pedido nuevo de la persona:\\n\\nAudit 2: list the files again"/)
+    // It stays word for word while the work advances, so the request is not hidden again and the cached prefix is kept.
+    expect(sent[4]!.slice(0, sent[3]!.length)).toEqual(sent[3]!)
+
+    // A request compacted halfway resumes instead of starting over.
+    yield* llm.push(reply().tool("glob", { pattern: "*.txt" }).usage({ input: 95_000, output: 50 }))
+    yield* llm.text("Summary 738: audit 3 in progress")
+    yield* llm.text("Audit 3: OK")
+    yield* ask("Audit 3: list the files again")
+    const half = JSON.stringify((yield* llm.hits).at(-1)!.body)
+    expect(half).toContain("Summary 738")
+    expect(half).toContain("sigue desde ahí, sin rehacerlos")
+    expect(half).not.toContain("pedido nuevo de la persona")
   }),
 )
 

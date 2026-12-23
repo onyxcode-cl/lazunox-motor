@@ -36,14 +36,16 @@ export function reanudacion(m: SessionV1.WithParts) {
 }
 
 /**
- * ¿El último pedido sigue sin una sola respuesta ni herramienta? Pasa cuando la conversación se compacta justo al llegar: el resumen cuenta
+ * ¿El último pedido no tenía ni una respuesta ni una herramienta al llegar `reanudacion`? Pasa cuando la conversación se compacta justo al llegar: el resumen cuenta
  * trabajo de pedidos anteriores y el modelo puede darlo por hecho también para este. Espera el historial guardado, en orden: en el visible,
  * el resumen puede haber escondido el pedido o su trabajo.
  */
-export function sinEmpezar(msgs: SessionV1.WithParts[]) {
-  const indice = msgs.findLastIndex(pedidoReal)
+export function sinEmpezar(msgs: SessionV1.WithParts[], reanudacion: SessionV1.WithParts["info"]["id"]) {
+  const hasta = msgs.findIndex((m) => m.info.id === reanudacion)
+  const previos = hasta < 0 ? msgs : msgs.slice(0, hasta)
+  const indice = previos.findLastIndex(pedidoReal)
   if (indice < 0) return false
-  return !msgs
+  return !previos
     .slice(indice + 1)
     .some(
       (m) =>
@@ -77,7 +79,7 @@ export function recordar(
   ventana: number,
   /** Primer pedido de la sesión cuando ya no está en el historial visible: suele llevar el objetivo y las decisiones. */
   inicial?: ReturnType<typeof referencia>,
-  /** El último pedido todavía no tiene trabajo propio (`sinEmpezar`). */
+  /** El último pedido no tenía trabajo propio al reanudar (`sinEmpezar`). */
   pendiente = false,
 ) {
   if (m.info.role !== "user" || !reanudacion(m)) return m
@@ -103,7 +105,7 @@ export function recordar(
   const conDatos = datos !== "{}"
   // «No repitas» se refiere a los pasos del pedido en curso, nunca a lo que la persona pide hacer otra vez.
   const avance = pendiente
-    ? "El último pedido de la persona llegó justo antes del resumen y todavía no se ha empezado: hazlo completo ahora, tal como lo pide."
+    ? "El último pedido de la persona llegó justo antes del resumen y el resumen no lo incluye: hazlo completo, tal como lo pide."
     : "Comprueba qué pasos del pedido en curso ya terminaron y sigue desde ahí, sin rehacerlos."
   const nota =
     (conDatos ? "Referencia vigente. Si el resumen discrepa, prevalecen estos datos. " : "") +

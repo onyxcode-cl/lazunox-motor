@@ -1543,8 +1543,9 @@ const layer = Layer.effect(
         const environments = new Map<string, Effect.Effect<string[]>>()
         let origen: ReturnType<typeof Continuidad.referencia>
         let inicial: { id: MessageID; ref: ReturnType<typeof Continuidad.referencia> } | undefined
-        // El pedido en curso ya tiene trabajo propio. Se deja de consultar en cuanto lo tiene.
-        let empezado = false
+        // Si el pedido estaba sin empezar cuando se reanudó. Se fija por reanudación: cambiar la nota a mitad del trabajo volvería a
+        // esconder el pedido entre los datos y rompería la caché del historial.
+        let reanudado: { id: MessageID; pendiente: boolean } | undefined
         let structured: unknown
         let step = 0
         // Acciones del asistente desde el último resumen cuando se pidió la compactación automática anterior de este bucle.
@@ -1597,7 +1598,6 @@ const layer = Layer.effect(
           }
 
           const { user: lastUser, finished: lastFinished, tasks } = paso
-          if (msgs.some((m) => m.info.id === lastUser.id && Continuidad.pedidoReal(m))) empezado = false
           if (lastFinished && !tasks.length && Bucles.atascado(msgs)) {
             lastFinished.error = new NamedError.Unknown({ message: Bucles.ERROR_ATASCADO }).toObject()
             yield* sessions.updateMessage(lastFinished)
@@ -1679,14 +1679,15 @@ const layer = Layer.effect(
           if (visible) origen = undefined
           const indice = msgs.findLastIndex(Continuidad.reanudacion)
           if (indice >= 0 && (!visible || msgs[indice]!.info.id === lastUser.id)) {
-            if (!empezado || (!visible && !origen)) {
+            const id = msgs[indice]!.info.id
+            if (reanudado?.id !== id || (!visible && !origen)) {
               // De lo más nuevo a lo más viejo, hasta el último pedido real.
               const recientes = yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
                 Effect.provideService(Database.Service, database),
               )
               const pedido = recientes.at(-1)
               if (pedido && !visible && !origen) origen = Continuidad.referencia(pedido)
-              empezado = !Continuidad.sinEmpezar(recientes.toReversed())
+              reanudado = { id, pendiente: Continuidad.sinEmpezar(recientes.toReversed(), id) }
             }
             if (!inicial) {
               // `stream` recorre de lo más nuevo a lo más viejo: el último pedido real de la lista es el primero de la sesión.
@@ -1704,7 +1705,7 @@ const layer = Layer.effect(
               Objetivo.activo(sessionID)?.condicion,
               model.limit.context,
               primeroOculto,
-              !empezado,
+              reanudado?.pendiente,
             )
           }
           msgs = yield* SessionReminders.apply({
