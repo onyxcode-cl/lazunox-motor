@@ -1109,7 +1109,14 @@ const layer = Layer.effect(
                     Effect.match({ onFailure: (error) => ({ error }), onSuccess: () => undefined }),
                   )
                   if (!result) {
-                    if (ctx.agotado || ctx.assistantMessage.error) return
+                    if (ctx.assistantMessage.error) return
+                    // El presupuesto venció antes de que este modelo contestara: el mensaje no es suyo y no hay cambio que anunciar.
+                    if (ctx.agotado && !respuestaIniciada && !herramientaEnviada && !herramientas.cerrado()) {
+                      ctx.model = original
+                      ctx.assistantMessage.providerID = original.providerID
+                      ctx.assistantMessage.modelID = original.id
+                      return yield* guardar()
+                    }
                     Respaldo.recordar(ctx.sessionID, streamInput.user.id, otro)
                     return yield* avisoRespaldo(original, otro, motivo)
                   }

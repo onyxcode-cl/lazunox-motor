@@ -21,10 +21,10 @@ const pedir = (id: string, args: string, index = 0) =>
 const FIN = "data: [DONE]\n\n"
 const ANOTAR = "echo hecho >> efecto.txt"
 
-type Paso = { envia: string; corta?: number }
+type Paso = { envia: string; corta?: number; estado?: number }
 
 /** Proveedor local que sigue el guion; al acabarse, repite el último paso. `corta` mata la conexión sin el cierre de HTTP. */
-async function conGuion(guion: Paso[], sinCuota?: string) {
+async function conGuion(guion: Paso[], sinCuota?: string, alAgotar?: () => void) {
   const recibidos: { role: string; tool_call_id?: string }[][] = []
   const modelos: string[] = []
   const server = createServer(async (req, res) => {
@@ -33,11 +33,13 @@ async function conGuion(guion: Paso[], sinCuota?: string) {
     const pedido = JSON.parse(cuerpo)
     modelos.push(pedido.model)
     if (pedido.model === sinCuota) {
+      alAgotar?.()
       res.writeHead(429, { "content-type": "application/json", "retry-after": "36000" })
       return res.end('{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage exceeded"}}')
     }
     recibidos.push(pedido.messages)
     const paso = guion[Math.min(recibidos.length, guion.length) - 1]!
+    if (paso.estado) return res.writeHead(paso.estado, { "content-type": "application/json" }).end(paso.envia)
     res.writeHead(200, { "content-type": "text/event-stream" })
     res.write(paso.envia)
     if (paso.corta === undefined) res.end(FIN)
@@ -52,12 +54,14 @@ async function conGuion(guion: Paso[], sinCuota?: string) {
   }
 }
 
-type Opciones = { pasos?: number; respaldo?: boolean }
+type Opciones = { pasos?: number; minutos?: number; respaldo?: boolean; alAgotar?: (sesion: string) => void }
 
-const correr = (guion: Paso[], { pasos, respaldo }: Opciones = {}) =>
+const correr = (guion: Paso[], { pasos, minutos, respaldo, alAgotar }: Opciones = {}) =>
   Effect.gen(function* () {
+    let sesion = ""
+    const limites = pasos || minutos ? { pasos, minutos } : undefined
     const servidor = yield* Effect.acquireRelease(
-      Effect.promise(() => conGuion(guion, respaldo ? "test-model" : undefined)),
+      Effect.promise(() => conGuion(guion, respaldo ? "test-model" : undefined, () => alAgotar?.(sesion))),
       (s) => Effect.sync(() => void s.cerrar()),
     )
     const { directory: dir } = yield* TestInstance
@@ -66,7 +70,8 @@ const correr = (guion: Paso[], { pasos, respaldo }: Opciones = {}) =>
     Object.assign(models, { "free-b": { ...models["test-model"], id: "free-b", name: "Libre B" } })
     yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(base)))
     const { prompt, sessions, session } = yield* sesionConPeticion("añade una línea")
-    if (pasos) yield* sessions.setMetadata({ sessionID: session.id, metadata: { presupuesto: { pasos } } })
+    sesion = session.id
+    if (limites) yield* sessions.setMetadata({ sessionID: session.id, metadata: { presupuesto: limites } })
     yield* conEntorno(
       "OPENCODE_CONFIG_CONTENT",
       respaldo ? JSON.stringify({ respaldo: { modelos: ["test/free-b"] } }) : undefined,
@@ -75,7 +80,7 @@ const correr = (guion: Paso[], { pasos, respaldo }: Opciones = {}) =>
     const { msgs, partes } = yield* todasLasPartes(session.id)
     const final = msgs.at(-1)!
     const textos = (marca: string) => partes.flatMap((p) => (p.type === "text" && p.metadata?.[marca] ? [p.metadata[marca]] : []))
-    const cfg = pasos ? Presupuesto.leer({ presupuesto: { pasos } }) : undefined
+    const cfg = Presupuesto.leer({ presupuesto: limites })
     return {
       efecto: yield* Effect.promise(() => fs.readFile(path.join(dir, "efecto.txt"), "utf8").catch(() => "")),
       llamadas: servidor.recibidos.length,
@@ -84,6 +89,7 @@ const correr = (guion: Paso[], { pasos, respaldo }: Opciones = {}) =>
       herramientas: partes.flatMap((p) => (p.type === "tool" ? [p.state.status] : [])),
       texto: final.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join(""),
       error: final.info.role === "assistant" ? final.info.error : undefined,
+      firma: final.info.role === "assistant" ? String(final.info.modelID) : undefined,
       respaldos: textos("lazunox_respaldo"),
       gastado: cfg && Presupuesto.estado(session.id, cfg),
       tokens: msgs.flatMap((m) => (m.info.role === "assistant" ? [m.info.tokens.input + m.info.tokens.output] : [])),
@@ -192,6 +198,92 @@ describe("corte de red a mitad de un paso", () => {
         expect(r.ultima.some((m) => m.role === "tool")).toBe(true)
         expect(r.texto).toBe("listo")
         expect(r.error).toBeUndefined()
+      }),
+    { git: true },
+    30_000,
+  )
+
+  const AVISO = { de: "test/test-model", a: "test/free-b", motivo: "cuota" }
+
+  it.instance(
+    "el respaldo escribe, se corta y agota el presupuesto: se anuncia una vez, sin otra petición",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* correr([{ envia: pedir("call_1", orden(ANOTAR)), corta: 1500 }, listo], { respaldo: true, pasos: 1 })
+        expect(r.efecto).toBe("hecho\n")
+        expect(r.modelos).toEqual(["test-model", "free-b"])
+        expect(r.gastado).toMatchObject({ pasos: 1, tokens: 0 })
+        expect(r.respaldos).toEqual([AVISO])
+        expect(r.firma).toBe("free-b")
+        expect(r.texto.split("Presupuesto agotado (pasos 1/1)")).toHaveLength(2)
+        expect(r.error).toBeUndefined()
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "el respaldo cierra el paso con normalidad y agota el presupuesto: también se anuncia una vez",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* correr([{ envia: pedir("call_1", orden(ANOTAR)) + trozo({}, "tool_calls") }, listo], { respaldo: true, pasos: 1 })
+        expect(r.efecto).toBe("hecho\n")
+        expect(r.modelos).toEqual(["test-model", "free-b"])
+        expect(r.respaldos).toEqual([AVISO])
+        expect(r.texto.split("Presupuesto agotado (pasos 1/1)")).toHaveLength(2)
+        expect(r.error).toBeUndefined()
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "el respaldo termina el encargo con normalidad dentro del presupuesto: un aviso en todo el turno",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* correr([{ envia: pedir("call_1", orden(ANOTAR)) + trozo({}, "tool_calls") }, listo], { respaldo: true, pasos: 5 })
+        expect(r.efecto).toBe("hecho\n")
+        expect(r.modelos).toEqual(["test-model", "free-b", "free-b"])
+        expect(r.respaldos).toEqual([AVISO])
+        expect(r.texto).toBe("listo")
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "el tiempo se agota antes de llamar al respaldo: no se anuncia ni se le atribuye el mensaje",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* correr([listo], {
+          respaldo: true,
+          minutos: 1,
+          // El proveedor sin cuota tardó: al contestar, el minuto ya pasó.
+          alAgotar: (sesion) => {
+            const est = Presupuesto.estado(sesion, Presupuesto.leer({ presupuesto: { minutos: 1 } })!)
+            est.inicio -= 61_000
+          },
+        })
+        expect(r.modelos).toEqual(["test-model"])
+        expect(r.respaldos).toEqual([])
+        expect(r.firma).toBe("test-model")
+        expect(r.texto).toContain("Presupuesto agotado (minutos 1/1)")
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "el respaldo tampoco tiene cuota y no hace nada: hay error y no se anuncia que trabajó",
+    () =>
+      Effect.gen(function* () {
+        const cuota = '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage exceeded"}}'
+        const r = yield* correr([{ envia: cuota, estado: 429 }], { respaldo: true, pasos: 1 })
+        expect(r.efecto).toBe("")
+        expect(r.modelos).toEqual(["test-model", "free-b"])
+        expect(r.respaldos).toEqual([])
+        expect(r.gastado).toMatchObject({ pasos: 0 })
+        expect(r.error).toBeDefined()
       }),
     { git: true },
     30_000,
