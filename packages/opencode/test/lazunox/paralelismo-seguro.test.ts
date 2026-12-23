@@ -478,6 +478,14 @@ describe("7.3 con el motor", () => {
           permission.list().pipe(Effect.map((l) => l.find((x) => x.sessionID === chat.id))),
           "nunca se pidió el permiso",
           "10 seconds",
+        ).pipe(
+          // Falló una vez en la suite completa sin decir dónde se detuvo. Si se repite, queda escrito.
+          Effect.tapError(() =>
+            Effect.gen(function* () {
+              const herramientas = (yield* partesTool(chat.id)).map((h) => `${h.tool}:${h.state.status}`)
+              console.error("sin permiso tras 10 s", { peticiones: yield* llm.calls, herramientas, eventos: reg()?.ev, turno: fiber.pollUnsafe() })
+            }).pipe(Effect.ignore),
+          ),
         )
         // Las otras dos lecturas terminan mientras la primera sigue esperando a la persona.
         yield* pollWithTimeout(
