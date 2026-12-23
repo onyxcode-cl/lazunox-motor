@@ -89,38 +89,54 @@ export function avisoSinCambios(msgs: readonly SessionV1.WithParts[]) {
   }
 }
 
-const MARCAS_SIN_EFECTO = { aviso: 3, corte: 8 } as const
+// Para cortar hacen falta muchos cambios sin efecto Y varios pasos del modelo con el aviso delante: un solo paso puede traer un lote entero.
+const MARCAS_SIN_EFECTO = { aviso: 3, corte: 8, pasosAvisados: 3 } as const
 const CAMBIAN_ARCHIVOS = new Set(["write", "edit", "apply_patch"])
 
 /**
- * Escrituras y ediciones seguidas que no cambiaron nada: contenido idéntico al que ya había o reemplazo que no se pudo aplicar.
- * Leer entre medio no corta la serie, y los argumentos pueden variar. La corta cualquier cambio real, otro pedido o un resumen.
- * Devuelve 0 si el último mensaje hizo otra cosa: el modelo ya cambió de estrategia.
+ * Escrituras y ediciones seguidas que no cambiaron nada, agrupadas por paso del modelo y en orden: archivo que ya estaba igual o reemplazo
+ * que no se pudo aplicar. Leer entre medio no corta la serie, y los argumentos pueden variar. La corta cualquier cambio real, otro pedido o
+ * un resumen. Vacía si el último mensaje hizo otra cosa: el modelo ya cambió de estrategia.
  */
-function cambiosSinEfecto(msgs: readonly SessionV1.WithParts[]) {
-  if (!activo()) return 0
-  let total = 0
+function pasosSinEfecto(msgs: readonly SessionV1.WithParts[]) {
+  const pasos: SessionV1.ToolPart[][] = []
+  if (!activo()) return pasos
   let padre: string | undefined
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i]
-    if (m.info.role === "user" || m.info.summary || m.info.error || (padre && m.info.parentID !== padre)) return total
+    if (m.info.role === "user" || m.info.summary || m.info.error || (padre && m.info.parentID !== padre)) return pasos
     padre = m.info.parentID
-    if (m.parts.some((p) => p.type === "patch" && p.files.length)) return total
-    for (let j = m.parts.length - 1; j >= 0; j--) {
+    if (m.parts.some((p) => p.type === "patch" && p.files.length)) return pasos
+    const paso: SessionV1.ToolPart[] = []
+    let sigue = true
+    for (let j = m.parts.length - 1; j >= 0 && sigue; j--) {
       const p = m.parts[j]
       if (p.type !== "tool" || !CAMBIAN_ARCHIVOS.has(p.tool)) continue
       const s = p.state
-      if (s.status === "error" ? !s.metadata?.interrupted && !s.metadata?.lazunoxPermisoRechazado : s.status === "completed" && s.metadata?.sinCambios === true)
-        total++
-      else return total
+      sigue = s.status === "error" ? !s.metadata?.interrupted && !s.metadata?.lazunoxPermisoRechazado : s.status === "completed" && s.metadata?.sinCambios === true
+      if (sigue) paso.push(p)
     }
-    if (i === msgs.length - 1 && total === 0) return 0
+    if (paso.length) pasos.unshift(paso)
+    if (!sigue || (i === msgs.length - 1 && !paso.length)) return pasos
   }
+  return pasos
+}
+
+/** Comprobar que cada archivo de una lista ya está al día es avanzar. No lo es volver sobre el mismo archivo ni un cambio que falla. */
+function cuentaSinEfecto(pasos: readonly SessionV1.ToolPart[][]) {
+  let total = 0
+  const iguales = new Map<unknown, number>()
+  for (const p of pasos.flat()) {
+    const archivo = p.state.input.filePath
+    if (p.state.status === "error" || typeof archivo !== "string") total++
+    else iguales.set(archivo, (iguales.get(archivo) ?? 0) + 1)
+  }
+  for (const veces of iguales.values()) if (veces > 1) total += veces
   return total
 }
 
 export function avisoSinEfecto(msgs: readonly SessionV1.WithParts[]) {
-  const veces = cambiosSinEfecto(msgs)
+  const veces = cuentaSinEfecto(pasosSinEfecto(msgs))
   if (veces >= MARCAS_SIN_EFECTO.aviso)
     return (
       `Aviso del motor. Tus últimos ${veces} intentos de cambiar archivos no cambiaron nada. No repitas lo mismo. ` +
@@ -128,8 +144,13 @@ export function avisoSinEfecto(msgs: readonly SessionV1.WithParts[]) {
     )
 }
 
-/** Tras avisarlo varias veces, seguir solo gasta la cuota de la persona. */
-export const atascado = (msgs: readonly SessionV1.WithParts[]) => cambiosSinEfecto(msgs) >= MARCAS_SIN_EFECTO.corte
+/** Tras avisarlo en varios pasos, seguir solo gasta la cuota de la persona. */
+export function atascado(msgs: readonly SessionV1.WithParts[]) {
+  const pasos = pasosSinEfecto(msgs)
+  if (cuentaSinEfecto(pasos) < MARCAS_SIN_EFECTO.corte) return false
+  const avisados = pasos.filter((_, i) => cuentaSinEfecto(pasos.slice(0, i)) >= MARCAS_SIN_EFECTO.aviso)
+  return avisados.length >= MARCAS_SIN_EFECTO.pasosAvisados
+}
 
 export const ERROR_ATASCADO =
   "La tarea se detuvo porque el modelo repetía cambios de archivos que no tenían efecto. Lo hecho hasta aquí se conserva. Pide que continúe explicando qué falta, o prueba con otro modelo."

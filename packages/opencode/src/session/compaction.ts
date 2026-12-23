@@ -44,7 +44,6 @@ import { BackgroundJob } from "@/background/job"
 import { SessionStatus } from "./status"
 import { Trabajos } from "@/tool/trabajos"
 import {
-  inventaActividad,
   lineaHerramientas,
   RECORDATORIO_PLANTILLA,
   RECORDATORIO_SIN_ACTIVIDAD,
@@ -527,7 +526,10 @@ const layer = Layer.effect(
       /** Lazunox (6.4): mensajes antiguos que `ajustarConversacion` descartó del resumen. */
       descartados?: number
     }) {
-      const resumen = (yield* session.messages({ sessionID: input.sessionID, limit: 8 })).find((m) => m.info.id === input.summaryID)
+      const resumen = yield* MessageV2.get({ sessionID: input.sessionID, messageID: input.summaryID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.catchCause(() => Effect.succeed(undefined)),
+      )
       const textoResumen = resumen ? (summaryText(resumen) ?? "") : ""
       const cola = input.visible.slice(input.head.length)
       const tokensCola = cola.length ? yield* estimate({ messages: cola, model: input.model }) : 0
@@ -898,6 +900,14 @@ const layer = Layer.effect(
         aceptados.add(resumen.id)
       })
 
+      // Por identificador: entre los últimos mensajes puede no estar, si la persona siguió escribiendo. Sin lectura no hay nada que validar.
+      const leer = (id: MessageID) =>
+        MessageV2.get({ sessionID: input.sessionID, messageID: id }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.catchCause(() => Effect.succeed(undefined)),
+        )
+      const sirve = (m: SessionV1.WithParts | undefined) => !!m && !!summaryText(m) && !MessageV2.resumenInventado(m)
+
       const generar = Effect.fn("SessionCompaction.generar")(function* (recordatorio?: string, variante?: string) {
       yield* pausa.esperar
       // Lazunox (resumen vacío): el reintento puede pedir otra variante de razonamiento (la mínima que admita el modelo).
@@ -981,25 +991,17 @@ const layer = Layer.effect(
       // Lazunox (6.4, H7): si el resumen no sigue la plantilla, UN solo reintento con un recordatorio fijo. Nunca peor que antes:
       // si el reintento falla o también sale mal, se conserva el primer resumen (y se marca como incompleto).
       if (robusto && !compacting.prompt && result === "continue" && !processor.message.error) {
-        const textoDe = (id: MessageID) =>
-          session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
-            Effect.map((l) => {
-              const m = l.find((x) => x.info.id === id)
-              return m ? (summaryText(m) ?? "") : ""
-            }),
-            Effect.orElseSucceed(() => ""),
-          )
-        const t1 = yield* textoDe(processor.message.id)
+        const primera = yield* leer(processor.message.id)
         // Un resumen VACÍO o con actividad inventada no se acepta ni se reintenta aquí: lo trata la comprobación de más abajo.
-        if (t1.trim() !== "" && !inventaActividad(t1) && !resumenSigueLaPlantilla(t1)) {
+        if (primera && sirve(primera) && !resumenSigueLaPlantilla(summaryText(primera) ?? "")) {
           yield* Effect.logInfo("resumen robusto: el resumen no sigue la plantilla, un reintento")
           // El primero ya sirve. Se acepta antes de pedir otro, y un corte en el reintento no lo descarta.
           yield* aceptar(processor.message)
           const segundo = yield* generar(RECORDATORIO_PLANTILLA).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-          const t2 = segundo && segundo.result === "continue" && !segundo.processor.message.error ? yield* textoDe(segundo.processor.message.id) : undefined
+          const t2 = segundo && segundo.result === "continue" && !segundo.processor.message.error ? yield* leer(segundo.processor.message.id) : undefined
           const quitar = (id: MessageID) =>
             session.removeMessage({ sessionID: input.sessionID, messageID: id }).pipe(Effect.catchCause(() => Effect.void))
-          if (segundo && t2 !== undefined && resumenSigueLaPlantilla(t2) && !inventaActividad(t2)) {
+          if (segundo && t2 && sirve(t2) && resumenSigueLaPlantilla(summaryText(t2) ?? "")) {
             yield* aceptar(segundo.processor.message)
             yield* quitar(processor.message.id)
             processor = segundo.processor
@@ -1031,50 +1033,37 @@ const layer = Layer.effect(
       // Lazunox (23-12-2026): lo mismo si el resumen trae herramientas que nadie ejecutó. Un modelo de respaldo inventó así los totales de
       // tres archivos, y el resto de la conversación los habría tomado por ciertos.
       if (result === "continue" && compactacionSegura() && !processor.message.error && processor.message.finish !== undefined) {
-        const textoGuardado = (id: MessageID) =>
-          session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
-            Effect.map((l) => {
-              const m = l.find((x) => x.info.id === id)
-              // Si el mensaje del resumen no está entre los últimos (no debería pasar), no se juzga.
-              return m ? (summaryText(m) ?? "") : "x"
-            }),
-            Effect.orElseSucceed(() => "x"),
-          )
         const quitar = (id: MessageID) =>
           session.removeMessage({ sessionID: input.sessionID, messageID: id }).pipe(Effect.catchCause(() => Effect.void))
-        const sirve = (t: string) => t.trim() !== "" && !inventaActividad(t)
-        let texto = yield* textoGuardado(processor.message.id)
-        if (!sirve(texto) && !compacting.prompt) {
+        let guardado = yield* leer(processor.message.id)
+        const inventado = !!guardado && MessageV2.resumenInventado(guardado)
+        if (guardado && !sirve(guardado) && !compacting.prompt) {
           const variante = varianteMinima(model)
           yield* Effect.logWarning("compaction summary empty or with invented tool activity; one retry with minimal reasoning", {
-            inventado: inventaActividad(texto),
+            inventado,
             finish: processor.message.finish,
             reasoning: processor.message.tokens.reasoning,
             output: processor.message.tokens.output,
             variante: variante ?? "(sin variantes)",
           })
-          const otro = yield* generar(inventaActividad(texto) ? RECORDATORIO_SIN_ACTIVIDAD : undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          const otro = yield* generar(inventado ? RECORDATORIO_SIN_ACTIVIDAD : undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 =
             otro && otro.result === "continue" && !otro.processor.message.error && otro.processor.message.finish !== undefined
-              ? yield* textoGuardado(otro.processor.message.id)
-              : ""
+              ? yield* leer(otro.processor.message.id)
+              : undefined
           if (otro && sirve(t2)) {
             yield* quitar(processor.message.id)
             processor = otro.processor
             result = "continue"
-            texto = t2
+            guardado = t2
           } else if (otro) {
             yield* quitar(otro.processor.message.id)
           }
         }
-        if (!sirve(texto) && input.auto && !compacting.prompt) {
+        if (guardado && !sirve(guardado) && input.auto && !compacting.prompt) {
           yield* Effect.logWarning("compaction summary still unusable; accepting a deterministic summary marked as incomplete")
-          const prev = yield* session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
-            Effect.map((l) => l.find((x) => x.info.id === processor.message.id)),
-            Effect.orElseSucceed(() => undefined),
-          )
           // Se retiran las partes de texto vacías y el razonamiento del intento fallido: el resumen pasa a ser solo el texto determinista.
-          for (const parte of prev?.parts ?? []) {
+          for (const parte of guardado.parts) {
             if (parte.type !== "text" && parte.type !== "reasoning") continue
             yield* session.removePart({ sessionID: input.sessionID, messageID: processor.message.id, partID: parte.id }).pipe(Effect.catchCause(() => Effect.void))
           }
@@ -1096,11 +1085,18 @@ const layer = Layer.effect(
           })
           processor.message.finish = "stop"
           degradado = true
-          texto = "x"
+          guardado = yield* leer(processor.message.id)
         }
-        if (texto.trim() === "" || (!sirve(texto) && !compacting.prompt)) {
+        // Un plugin con su propia plantilla decide qué cita su resumen. Se marca para que la lectura posterior lo respete.
+        if (guardado && compacting.prompt && MessageV2.resumenInventado(guardado)) {
+          for (const parte of guardado.parts)
+            if (parte.type === "text" && !parte.synthetic) yield* session.updatePart({ ...parte, metadata: { ...parte.metadata, lazunox_resumen: "plugin" } })
+          guardado = yield* leer(processor.message.id)
+        }
+        if (!sirve(guardado)) {
+          const motivo = !guardado ? "que no se pudo leer" : summaryText(guardado) ? "con resultados inventados" : "vacío"
           processor.message.error = new NamedError.Unknown({
-            message: `La compactación produjo un resumen ${texto.trim() === "" ? "vacío" : "con resultados inventados"}; se descartó y la conversación quedó como estaba. Vuelve a intentarlo o sigue en una sesión nueva.`,
+            message: `La compactación produjo un resumen ${motivo}; se descartó y la conversación quedó como estaba. Vuelve a intentarlo o sigue en una sesión nueva.`,
           }).toObject()
           processor.message.finish = "error"
           yield* session.updateMessage(processor.message)
@@ -1115,11 +1111,8 @@ const layer = Layer.effect(
       const enviar = yield* pausa.confirmar
       if (enviar) {
         if (result !== "continue" || !processor.message.finish) return "stop"
-        const valido = yield* MessageV2.get({ sessionID: input.sessionID, messageID: processor.message.id }).pipe(
-          Effect.provideService(Database.Service, database),
-          Effect.map((m) => !!summaryText(m)),
-          Effect.orElseSucceed(() => false),
-        )
+        const m = yield* leer(processor.message.id)
+        const valido = compactacionSegura() ? sirve(m) : !!m && !!summaryText(m)
         if (!valido) return "stop"
       }
 
@@ -1190,9 +1183,10 @@ const layer = Layer.effect(
       if (result === "continue" && incompleto && !degradado) {
         // Marca (solo informativa) en el texto del resumen aceptado sin plantilla completa.
         yield* Effect.gen(function* () {
-          const m = (yield* session.messages({ sessionID: input.sessionID, limit: 8 })).find((x) => x.info.id === processor.message.id)
+          const m = yield* leer(processor.message.id)
           const parte = m?.parts.find((p): p is SessionV1.TextPart => p.type === "text")
-          if (parte) yield* session.updatePart({ ...parte, metadata: { ...parte.metadata, lazunox_resumen: "incompleto" } })
+          if (parte && !parte.metadata?.lazunox_resumen)
+            yield* session.updatePart({ ...parte, metadata: { ...parte.metadata, lazunox_resumen: "incompleto" } })
         }).pipe(Effect.catchCause(() => Effect.void))
       }
       if (result === "continue") {

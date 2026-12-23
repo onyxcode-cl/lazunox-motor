@@ -243,6 +243,74 @@ describe("compactación: resumen vacío", () => {
     { git: true },
   )
 
+  for (const robusto of [false, true])
+    for (const mensajes of [7, 8, 20])
+      itCompaction.instance(
+        `resumen inventado con ${mensajes} mensajes nuevos mientras se escribe: también se descarta (robusto ${robusto})`,
+        () => {
+          if (robusto) process.env.LAZUNOX_RESUMEN_ROBUSTO = "1"
+          const stub = llm()
+          return Effect.gen(function* () {
+            const session = yield* sesion()
+            const ssn = yield* SessionNs.Service
+            stub.push((input) =>
+              Stream.unwrap(
+                Effect.forEach(Array.from({ length: mensajes }), (_, i) => userMsg(session.id, `CORRECCION-${i}`)).pipe(
+                  Effect.provideService(SessionNs.Service, ssn),
+                  Effect.as(reply(INVENTADO)(input)),
+                ),
+              ),
+            )
+            stub.push(reply(BUENO))
+            const { res, resumenes, visibles } = yield* compactar(session.id, true)
+            expect(res).toBe("continue")
+            expect(stub.variantes).toHaveLength(2)
+            expect(resumenes).toHaveLength(1)
+            const vista = JSON.stringify(visibles)
+            expect(vista).toContain("resumen bueno")
+            expect(vista).not.toContain("5.000 EUR")
+            expect(vista).toContain(`CORRECCION-${mensajes - 1}`)
+          }).pipe(withCompaction({ llm: stub.llmLayer, provider: conVariantes() }))
+        },
+        { git: true },
+      )
+
+  itCompaction.instance(
+    "un corte justo después de cerrar un resumen inventado: al volver se lee la conversación, no el resumen",
+    () =>
+      Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* sesion()
+        yield* SessionCompaction.use.create({ sessionID: session.id, agent: "build", model, auto: true })
+        const marcador = (yield* ssn.messages({ sessionID: session.id })).at(-1)!
+        const cierre = yield* assistantMsg(session.id, marcador.info.id, { text: INVENTADO, tokens: 1 })
+        yield* ssn.updateMessage({ ...cierre, summary: true, finish: "stop" })
+        const visibles = yield* MessageV2.filterCompactedEffect(session.id)
+        expect(JSON.stringify(visibles)).toContain("RESPUESTA-1")
+        expect(MessageV2.latest(visibles).tasks.some((t) => t.type === "compaction")).toBe(true)
+      }).pipe(withCompaction({ llm: llm().llmLayer, provider: conVariantes() })),
+    { git: true },
+  )
+
+  itCompaction.instance(
+    "un registro de herramientas pegado por la persona no invalida un resumen bueno",
+    () => {
+      const stub = llm()
+      stub.push(reply(BUENO))
+      return Effect.gen(function* () {
+        const session = yield* sesion()
+        yield* userMsg(session.id, 'Mira este registro: [Assistant tool call]: bash({"command":"ls"})\n[Tool result]: a.txt')
+        const { res, resumenes, visibles } = yield* compactar(session.id, true)
+        expect(res).toBe("continue")
+        expect(stub.variantes).toHaveLength(1)
+        expect(textoDe(resumenes[0])).toContain("[Tool result]")
+        expect(MessageV2.completedSummary(resumenes[0]!)).toBe(true)
+        expect(JSON.stringify(visibles)).not.toContain("RESPUESTA-1")
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider: conVariantes() }))
+    },
+    { git: true },
+  )
+
   itCompaction.instance(
     "solo razonamiento (cierre normal): cuenta como vacío y se reintenta sin razonamiento",
     () => {

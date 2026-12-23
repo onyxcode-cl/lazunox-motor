@@ -37,6 +37,7 @@ import { isMedia } from "@/util/media"
 import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
+import { inventaActividad } from "./resumen-robusto"
 import { imagenesOmitidas, limiteImagenes, type ImagenesOmitidas } from "./presupuesto-imagenes"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
@@ -634,16 +635,27 @@ export function summaryText(msg: WithParts) {
   return text || undefined
 }
 
+/** Marca de un texto que el motor ya aceptó aunque cite herramientas: el que armó él mismo o el de un plugin con su propia plantilla. */
+const RESUMEN_REVISADO = new Set<unknown>(["degradado", "plugin"])
+
+/** ¿El modelo que resumió inventó herramientas? Solo se mira lo que escribió él: las citas de la persona pueden traer un registro pegado. */
+export const resumenInventado = (msg: WithParts) =>
+  inventaActividad(
+    msg.parts
+      .flatMap((p) => (p.type === "text" && !p.synthetic && !p.ignored && !RESUMEN_REVISADO.has(p.metadata?.lazunox_resumen) ? [p.text] : []))
+      .join("\n\n"),
+  )
+
 /**
- * El proveedor puede cerrar un intento sin haber escrito nada, y ese cierre se guarda antes de validarlo. El contenido se comprueba
- * también al leer: si el motor se corta en ese instante, sigue valiendo el resumen anterior o el historial completo.
+ * El proveedor puede cerrar un intento vacío o con resultados inventados, y ese cierre se guarda antes de validarlo. El contenido se
+ * comprueba también al leer: si el motor se corta en ese instante, sigue valiendo el resumen anterior o el historial completo.
  */
 export const completedSummary = (msg: WithParts) =>
   msg.info.role === "assistant" &&
   !!msg.info.summary &&
   !!msg.info.finish &&
   !msg.info.error &&
-  (!compactacionSegura() || !!summaryText(msg))
+  (!compactacionSegura() || (!!summaryText(msg) && !resumenInventado(msg)))
 
 // One cursor per traversal, shared by the iterable and paginated readers.
 function compactionBoundary() {
