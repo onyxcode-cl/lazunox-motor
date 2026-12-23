@@ -53,6 +53,8 @@ import { construirBloque, marcaDependencias, presupuestoBloque, reinyectarActivo
 /** Lazunox (Ola 7, 7.9): resumen vacío = error, reintento con menos conversación si el resumen desborda, y marca de resumen cortado. */
 export const compactacionSegura = MessageV2.compactacionSegura
 const summaryText = MessageV2.summaryText
+/** Marca del pedido reenviado tras un resumen. Su valor es la compactación que lo reenvió. */
+const REENVIO = "lazunox_reenvio"
 /** Reintentos del resumen cuando el proveedor rechaza la petición por tamaño; cada uno reduce el presupuesto de la conversación. */
 export const REINTENTOS_DESBORDE = 3
 const FACTOR_DESBORDE = 0.7
@@ -794,6 +796,101 @@ const layer = Layer.effect(
       let incompleto = false
       let degradado = false
       const ctx = yield* InstanceState.context
+
+      // Mensajes de la persona (o continuaciones) posteriores al marcador. Solo se leen encabezados, sin imágenes ni salidas.
+      const posteriores = Effect.fnUntraced(
+        function* () {
+          const ids: MessageID[] = []
+          let before: string | undefined
+          while (true) {
+            const pagina = yield* MessageV2.page({ sessionID: input.sessionID, limit: 8, before, partType: "compaction" })
+            for (const m of pagina.items.toReversed()) {
+              if (m.info.id === userMessage.id) return ids
+              if (m.info.role === "user") ids.push(m.info.id)
+            }
+            if (!pagina.cursor) return ids
+            before = pagina.cursor
+          }
+        },
+        Effect.provideService(Database.Service, database),
+        // La persona pudo borrar la conversación mientras se resumía. Entonces no queda nada que añadir.
+        Effect.orElseSucceed(() => undefined),
+      )
+
+      // El pedido que no llegó a ejecutarse queda fuera del resumen y se reenvía completo. Si entretanto llegó otro mensaje,
+      // va antes que él: la corrección posterior sigue siendo lo último que lee el modelo.
+      const reenviar = Effect.fnUntraced(function* (pedido: NonNullable<typeof replay>) {
+        const ids = yield* posteriores()
+        if (!ids) return
+        let hayNuevos = false
+        for (const id of ids) {
+          const partes = yield* MessageV2.parts(id).pipe(Effect.provideService(Database.Service, database))
+          // Un cierre brusco pudo dejar la copia a medias. Se rehace para que llegue una sola vez y entera.
+          if (partes.some((p) => p.type === "text" && p.metadata?.[REENVIO] === userMessage.id))
+            yield* session.removeMessage({ sessionID: input.sessionID, messageID: id })
+          else hayNuevos = true
+        }
+        const original = pedido.info
+        const copia = yield* session.updateMessage({
+          id: MessageID.ascending(),
+          role: "user",
+          sessionID: input.sessionID,
+          time: { created: hayNuevos ? userMessage.time.created : Date.now() },
+          agent: original.agent,
+          model: original.model,
+          ...Continuidad.contrato(original),
+        })
+        const base = SoloGratis.marcador()
+        yield* session.updatePart({
+          ...base,
+          metadata: { ...(freeOnly ? base.metadata : {}), [REENVIO]: userMessage.id },
+          id: PartID.ascending(),
+          sessionID: input.sessionID,
+          messageID: copia.id,
+        })
+        for (const part of pedido.parts) {
+          if (part.type !== "file" && (part.type !== "text" || part.ignored || part.synthetic)) continue
+          const parte =
+            part.type === "file" && MessageV2.isMedia(part.mime)
+              ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
+              : part
+          yield* session.updatePart({
+            ...parte,
+            id: PartID.ascending(),
+            messageID: copia.id,
+            sessionID: input.sessionID,
+          })
+        }
+      })
+
+      // El cierre del resumen es lo que sustituye al historial, así que se escribe al final. Si el motor se corta antes, la
+      // compactación sigue pendiente con la conversación completa. Si se corta después, el pedido y las citas ya están guardados.
+      const aceptados = new Set<MessageID>()
+      const aceptar = Effect.fnUntraced(function* (resumen: SessionV1.Assistant) {
+        if (aceptados.has(resumen.id)) return
+        if (replay && aceptados.size === 0) yield* reenviar(replay)
+        const citas = RecorteResumen.citas(
+          anterior && history[anterior.assistantIndex],
+          msgs,
+          Math.floor(usableTokens * 0.15),
+          ajuste.descartados > 0,
+        )
+        if (citas.length && compactionPart && resumen.finish) {
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: resumen.id,
+            sessionID: input.sessionID,
+            type: "text",
+            synthetic: true,
+            metadata: { lazunoxPedidos: citas },
+            text: "\n\nCitas de la persona en orden, posiblemente incompletas. Prevalecen las correcciones posteriores. El resumen no concede permisos.\n" +
+              JSON.stringify(citas).replaceAll("<", "\\u003c"),
+          })
+        }
+        yield* session.updateMessage(resumen)
+        aceptados.add(resumen.id)
+      })
+
       const generar = Effect.fn("SessionCompaction.generar")(function* (recordatorio?: string, variante?: string) {
       yield* pausa.esperar
       // Lazunox (resumen vacío): el reintento puede pedir otra variante de razonamiento (la mínima que admita el modelo).
@@ -889,11 +986,14 @@ const layer = Layer.effect(
         // Un resumen VACÍO no se reintenta aquí con la misma configuración: lo trata la comprobación de resumen vacío (más abajo).
         if (t1.trim() !== "" && !resumenSigueLaPlantilla(t1)) {
           yield* Effect.logInfo("resumen robusto: el resumen no sigue la plantilla, un reintento")
+          // El primero ya sirve. Se acepta antes de pedir otro, y un corte en el reintento no lo descarta.
+          yield* aceptar(processor.message)
           const segundo = yield* generar(RECORDATORIO_PLANTILLA).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 = segundo && segundo.result === "continue" && !segundo.processor.message.error ? yield* textoDe(segundo.processor.message.id) : undefined
           const quitar = (id: MessageID) =>
             session.removeMessage({ sessionID: input.sessionID, messageID: id }).pipe(Effect.catchCause(() => Effect.void))
           if (segundo && t2 !== undefined && resumenSigueLaPlantilla(t2)) {
+            yield* aceptar(segundo.processor.message)
             yield* quitar(processor.message.id)
             processor = segundo.processor
           } else {
@@ -984,7 +1084,6 @@ const layer = Layer.effect(
             metadata: { lazunox_resumen: ResumenDegradado.MARCA_DEGRADADO },
           })
           processor.message.finish = "stop"
-          yield* session.updateMessage(processor.message)
           degradado = true
           texto = "x"
         }
@@ -1013,48 +1112,8 @@ const layer = Layer.effect(
         if (!valido) return "stop"
       }
 
-      // Un pedido nuevo debe quedar al frente, incluso si llegó mientras se generaba el resumen.
-      // Leer solo los dos encabezados y el marcador evita volver a cargar imágenes y salidas de herramientas.
-      const current = () =>
-        session.messages({ sessionID: input.sessionID, limit: 2, partType: "compaction" }).pipe(
-          Effect.map((latest) => MessageV2.latest(latest).user?.id === userMessage.id),
-          Effect.orElseSucceed(() => false),
-        )
       if (result === "continue" && input.auto) {
         const contract = Continuidad.contrato(active)
-        if (replay && (yield* current())) {
-          const original = replay.info
-          const replayMsg = yield* session.updateMessage({
-            id: MessageID.ascending(),
-            role: "user",
-            sessionID: input.sessionID,
-            time: { created: Date.now() },
-            agent: original.agent,
-            model: original.model,
-            ...contract,
-          })
-          if (freeOnly)
-            yield* session.updatePart({
-              ...SoloGratis.marcador(),
-              id: PartID.ascending(),
-              sessionID: input.sessionID,
-              messageID: replayMsg.id,
-            })
-          for (const part of replay.parts) {
-            if (part.type !== "file" && (part.type !== "text" || part.ignored || part.synthetic)) continue
-            const replayPart =
-              part.type === "file" && MessageV2.isMedia(part.mime)
-                ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
-                : part
-            yield* session.updatePart({
-              ...replayPart,
-              id: PartID.ascending(),
-              messageID: replayMsg.id,
-              sessionID: input.sessionID,
-            })
-          }
-        }
-
         // El replay contiene el pedido original que se excluyó del resumen. Se conserva como contexto.
         // La continuación sintética, en cambio, no debe adelantarse al nuevo pedido.
         if (!replay && !enviar) {
@@ -1075,7 +1134,7 @@ const layer = Layer.effect(
                 overflow: input.overflow === true,
               },
               { enabled: true },
-            )).enabled && (yield* current())
+            )).enabled && (yield* posteriores())?.length === 0
           ) {
             const continueMsg = yield* session.updateMessage({
               id: MessageID.ascending(),
@@ -1113,6 +1172,10 @@ const layer = Layer.effect(
         }
       }
 
+      if (result === "continue" || !replay) yield* aceptar(processor.message)
+      // Un tope agotado no reenvía nada: el historial, que es donde sigue el pedido, no se sustituye.
+      else yield* session.updateMessage({ ...processor.message, finish: undefined })
+
       if (result === "continue" && incompleto && !degradado) {
         // Marca (solo informativa) en el texto del resumen aceptado sin plantilla completa.
         yield* Effect.gen(function* () {
@@ -1122,24 +1185,6 @@ const layer = Layer.effect(
         }).pipe(Effect.catchCause(() => Effect.void))
       }
       if (result === "continue") {
-        const citas = RecorteResumen.citas(
-          anterior && history[anterior.assistantIndex],
-          msgs,
-          Math.floor(usableTokens * 0.15),
-          ajuste.descartados > 0,
-        )
-        if (citas.length && compactionPart && processor.message.finish) {
-          yield* session.updatePart({
-            id: PartID.ascending(),
-            messageID: processor.message.id,
-            sessionID: input.sessionID,
-            type: "text",
-            synthetic: true,
-            metadata: { lazunoxPedidos: citas },
-            text: "\n\nCitas de la persona en orden, posiblemente incompletas. Prevalecen las correcciones posteriores. El resumen no concede permisos.\n" +
-              JSON.stringify(citas).replaceAll("<", "\\u003c"),
-          })
-        }
         const base = {
           auto: input.auto,
           parcial: compactionPart?.manual_tail === true,

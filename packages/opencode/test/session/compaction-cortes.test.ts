@@ -324,6 +324,161 @@ describe("cortes durante una compactación", () => {
   )
 })
 
+describe("el pedido que no cupo sobrevive a un corte", () => {
+  const PEDIDO = "ULTIMO-PEDIDO"
+  const terminado = (text: string) =>
+    Stream.make(
+      LLMEvent.textStart({ id: "t" }),
+      LLMEvent.textDelta({ id: "t", text }),
+      LLMEvent.textEnd({ id: "t" }),
+      LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+    )
+  const veces = (msgs: SessionV1.WithParts[], texto: string) => textos(msgs).split(texto).length - 1
+  /** Una compactación por exceso de contexto: el pedido no llegó a ejecutarse y queda fuera del resumen. */
+  const excedida = Effect.gen(function* () {
+    const session = yield* conversacion
+    yield* userMsg(session.id, PEDIDO)
+    yield* SessionCompaction.use.create({ sessionID: session.id, agent: "build", model: ref, auto: true, overflow: true })
+    const marcador = (yield* MessageV2.filterCompactedEffect(session.id)).at(-1)!.info.id
+    const resumir = Effect.gen(function* () {
+      const messages = yield* MessageV2.filterCompactedEffect(session.id)
+      return yield* SessionCompaction.use.process({ parentID: marcador, messages, sessionID: session.id, auto: true, overflow: true })
+    })
+    return { sessionID: session.id, resumir }
+  })
+  /** Deja lo guardado como si el motor hubiera muerto sin ejecutar ninguna limpieza. */
+  const matar = Effect.fnUntraced(function* (sessionID: Session.Info["id"], fiber: Fiber.Fiber<unknown, unknown>) {
+    const sessions = yield* Session.Service
+    const antes = yield* sessions.messages({ sessionID })
+    yield* Fiber.interrupt(fiber)
+    for (const m of antes) yield* sessions.updateMessage(m.info)
+  })
+
+  for (const { nombre, previos } of [
+    { nombre: "el resumen", previos: [] },
+    { nombre: "un segundo intento", previos: [vacio] },
+  ]) {
+    for (const nuevo of [false, true]) {
+      itCompaction.instance(
+        `cortar cuando el proveedor cierra ${nombre}${nuevo ? " y escribir otro mensaje" : ""}`,
+        () => {
+          const stub = llm()
+          const inicio = Deferred.makeUnsafe<void>()
+          for (const p of previos) stub.push(p)
+          stub.push(enCurso(inicio, terminado("## Objective\nSIN-VALIDAR")))
+          stub.push(reply(RESUMEN))
+          return Effect.gen(function* () {
+            const { sessionID, resumir } = yield* excedida
+            const fiber = yield* resumir.pipe(Effect.forkChild)
+            yield* Deferred.await(inicio)
+            yield* matar(sessionID, fiber)
+            const cortada = yield* MessageV2.filterCompactedEffect(sessionID)
+            expect(veces(cortada, PEDIDO)).toBe(1)
+            expect(MessageV2.latest(cortada).tasks.map((t) => t.type)).toEqual(["compaction"])
+            // La app reconoce así una tarea interrumpida y ofrece continuarla.
+            expect(cortada.at(-1)!.info).toMatchObject({ role: "assistant", summary: true })
+            expect((cortada.at(-1)!.info as SessionV1.Assistant).time.completed).toBeUndefined()
+
+            if (nuevo) yield* userMsg(sessionID, "CORRECCION")
+            expect(yield* resumir).toBe("continue")
+            const visibles = yield* MessageV2.filterCompactedEffect(sessionID)
+            expect(textos(visibles)).toContain("RESUMEN-BUENO")
+            expect(textos(visibles)).not.toContain("SIN-VALIDAR")
+            expect(veces(visibles, PEDIDO)).toBe(1)
+            expect(textos(visibles.slice(-1))).toContain(nuevo ? "CORRECCION" : PEDIDO)
+            expect(CierreTurno.antesDelPaso(visibles, false).accion).toBe("continuar")
+          }).pipe(withCompaction({ llm: stub.llmLayer }))
+        },
+        { git: true },
+      )
+    }
+  }
+
+  itCompaction.instance(
+    "una corrección escrita mientras se resume no hace olvidar el pedido, y queda después de él",
+    () => {
+      const stub = llm()
+      const inicio = Deferred.makeUnsafe<void>()
+      const seguir = Deferred.makeUnsafe<void>()
+      stub.push((input) =>
+        Stream.fromEffect(Deferred.succeed(inicio, undefined).pipe(Effect.andThen(Deferred.await(seguir)))).pipe(
+          Stream.drain,
+          Stream.concat(reply(RESUMEN)(input)),
+        ),
+      )
+      return Effect.gen(function* () {
+        const { sessionID, resumir } = yield* excedida
+        const fiber = yield* resumir.pipe(Effect.forkChild)
+        yield* Deferred.await(inicio)
+        yield* userMsg(sessionID, "CORRECCION")
+        yield* Deferred.succeed(seguir, undefined)
+        expect(yield* Fiber.join(fiber)).toBe("continue")
+        const visibles = yield* MessageV2.filterCompactedEffect(sessionID)
+        expect(veces(visibles, PEDIDO)).toBe(1)
+        expect(textos(visibles.slice(-2, -1))).toContain(PEDIDO)
+        expect(textos(visibles.slice(-1))).toContain("CORRECCION")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+
+  for (const overflow of [true, false]) {
+    itCompaction.instance(
+      `cortar entre ${overflow ? "reenviar el pedido" : "escribir la continuación"} y cerrar el resumen no los duplica al retomar`,
+      () => {
+        const stub = llm()
+        stub.push(reply(RESUMEN))
+        stub.push(reply(RESUMEN))
+        return Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const { sessionID, resumir } = overflow
+            ? yield* excedida
+            : yield* Effect.gen(function* () {
+                const { id } = yield* conversacion
+                yield* SessionCompaction.use.create({ sessionID: id, agent: "build", model: ref, auto: true })
+                const marcador = (yield* MessageV2.filterCompactedEffect(id)).at(-1)!.info.id
+                return { sessionID: id, resumir: compactar(id, marcador) }
+              })
+          expect(yield* resumir).toBe("continue")
+          const resumen = (yield* sessions.messages({ sessionID })).find((m) => m.info.role === "assistant" && m.info.summary)!
+            .info as SessionV1.Assistant
+          yield* sessions.updateMessage({ ...resumen, finish: undefined, time: { created: resumen.time.created } })
+          expect(yield* resumir).toBe("continue")
+          const visibles = yield* MessageV2.filterCompactedEffect(sessionID)
+          expect(visibles[1]!.info).toMatchObject({ role: "assistant", summary: true })
+          expect(veces(visibles, overflow ? PEDIDO : "Continue if you have next steps")).toBe(1)
+          expect(visibles.at(-1)!.info.role).toBe("user")
+        }).pipe(withCompaction({ llm: stub.llmLayer }))
+      },
+      { git: true },
+    )
+  }
+
+  itCompaction.instance(
+    "un corte durante el reintento de formato conserva el primer resumen, no el que no se validó",
+    () => {
+      process.env.LAZUNOX_RESUMEN_ROBUSTO = "1"
+      const stub = llm()
+      const inicio = Deferred.makeUnsafe<void>()
+      stub.push(reply(RESUMEN))
+      stub.push(enCurso(inicio, terminado("SIN-VALIDAR")))
+      return Effect.gen(function* () {
+        const { sessionID, resumir } = yield* excedida
+        const fiber = yield* resumir.pipe(Effect.forkChild)
+        yield* Deferred.await(inicio)
+        yield* matar(sessionID, fiber)
+        const visibles = yield* MessageV2.filterCompactedEffect(sessionID)
+        expect(textos(visibles)).toContain("RESUMEN-BUENO")
+        expect(textos(visibles)).not.toContain("SIN-VALIDAR")
+        expect(veces(visibles, PEDIDO)).toBe(1)
+        expect(MessageV2.latest(visibles).tasks).toEqual([])
+        expect(CierreTurno.antesDelPaso(visibles, false).accion).toBe("continuar")
+      }).pipe(withCompaction({ llm: stub.llmLayer }))
+    },
+    { git: true },
+  )
+})
+
 describe("compactaciones seguidas", () => {
   itCompaction.instance(
     "cada resumen sustituye a los anteriores: ni se acumulan ni llega al modelo cómo se razonaron",

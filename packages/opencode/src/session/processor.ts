@@ -327,6 +327,15 @@ const layer = Layer.effect(
       }
 
       // Lazunox (3B): texto visible de la propia sesión (aviso al 80 % y «presupuesto agotado»), marcado en metadata para que la app lo pinte.
+      // Un resumen con cierre sustituye al historial. Aquí se guarda abierto y lo cierra la compactación, cuando ya lo validó y dejó a
+      // salvo el pedido pendiente. Así un corte entre medio no deja una conversación sin instrucciones.
+      const guardar = () => {
+        const msg = ctx.assistantMessage
+        return session.updateMessage(
+          msg.summary && !msg.error ? { ...msg, finish: undefined, time: { created: msg.time.created } } : msg,
+        )
+      }
+
       const textoPresupuesto = Effect.fn("SessionProcessor.textoPresupuesto")(function* (
         texto: string,
         tipo: "aviso" | "agotado",
@@ -363,7 +372,7 @@ const layer = Layer.effect(
               lazunox_respaldo: { de: `${de.providerID}/${de.id}`, a: `${a.providerID}/${a.id}`, motivo },
             },
           })
-        yield* session.updateMessage(ctx.assistantMessage)
+        yield* guardar()
       })
 
       // Lazunox (7.4): el paso terminó por límite de salida. Cada llamada cuyos argumentos quedaron incompletos se cierra como ERROR con un
@@ -627,7 +636,7 @@ const layer = Layer.effect(
               tokens: usage.tokens,
               cost: usage.cost,
             })
-            yield* session.updateMessage(ctx.assistantMessage)
+            yield* guardar()
             if (ctx.snapshot) {
               const patch = yield* snapshot.patch(ctx.snapshot)
               if (patch.files.length) {
@@ -816,7 +825,7 @@ const layer = Layer.effect(
         }
         ctx.toolcalls = {}
         ctx.assistantMessage.time.completed = Date.now()
-        yield* session.updateMessage(ctx.assistantMessage)
+        yield* guardar()
       })
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
