@@ -161,6 +161,17 @@ export function mensajes(prompt: string, conversation: string, npm: string): Mod
   return bloques.map(({ role, text }) => ({ role, content: [{ type: "text", text }] }))
 }
 
+const CORTE = " […] "
+
+/** El mismo texto, o una copia que un resumen anterior recortó por el medio. */
+function mismoPedido(previo: string, posterior: string) {
+  const a = previo.trim()
+  const b = posterior.trim()
+  if (a === b) return true
+  const corte = a.indexOf(CORTE)
+  return corte >= 0 && b.length > a.length && b.startsWith(a.slice(0, corte)) && b.endsWith(a.slice(corte + CORTE.length))
+}
+
 // El modelo puede omitir correcciones incluso al resumir una transcripción completa. Conservar por
 // separado citas acotadas del historial real, sin reutilizar como fuente el texto que escribió el modelo.
 export function citas(
@@ -171,10 +182,12 @@ export function citas(
 ) {
   const parte = previo?.parts.find((p) => p.type === "text" && p.synthetic && p.metadata?.lazunoxPedidos)
   const antes: unknown = parte?.type === "text" ? parte.metadata?.lazunoxPedidos : undefined
-  const pedidos = [
+  const todos = [
     ...(Array.isArray(antes) ? antes.filter((s): s is string => typeof s === "string") : []),
     ...nuevos.map(humano).filter(Boolean),
   ]
+  // Un pedido repetido («continúa», la misma pregunta) vale por el último: sus copias ocupaban el espacio de las correcciones.
+  const pedidos = todos.filter((p, i) => i === 0 || !todos.slice(i + 1).some((q) => mismoPedido(p, q)))
   if (!recortado && !parte && !pedidos.some((p) => correccion.test(p))) return []
   if (!pedidos.length) return []
   const elegidos = new Map<number, string>()
@@ -186,7 +199,7 @@ export function citas(
     let texto = limpio
     for (let largo = Math.min(1200, libre); largo >= 16; largo = Math.floor(largo / 2)) {
       const mitad = Math.floor((largo - 5) / 2)
-      texto = limpio.length <= largo ? limpio : limpio.slice(0, mitad) + " […] " + limpio.slice(-mitad)
+      texto = limpio.length <= largo ? limpio : limpio.slice(0, mitad) + CORTE + limpio.slice(-mitad)
       if (JSON.stringify(texto).length < libre) break
     }
     const coste = JSON.stringify(texto).length + 1

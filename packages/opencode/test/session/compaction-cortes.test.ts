@@ -545,3 +545,23 @@ test("las citas conservan el primer pedido aunque haya muchas correcciones despu
     expect(citas.length).toBeLessThanOrEqual(16)
   }
 })
+
+test("un pedido repetido se cita una sola vez y no desplaza una corrección anterior", () => {
+  const user = (text: string) => ({ info: { role: "user" }, parts: [{ type: "text", text }] }) as unknown as SessionV1.WithParts
+  const resumen = (citas: string[]) =>
+    ({
+      info: { role: "assistant" },
+      parts: [{ type: "text", synthetic: true, text: "", metadata: { lazunoxPedidos: citas } }],
+    }) as unknown as SessionV1.WithParts
+  const pregunta = `Responde solo con el estado, no uses herramientas. ${"campo ".repeat(80)}`
+  let citas = RecorteResumen.citas(undefined, [user("OBJETIVO: preparar el informe")], 4000, true)
+  citas = RecorteResumen.citas(resumen(citas), [user("CORRECCIÓN: pon encima la línea ENT-5521"), user(pregunta)], 4000, true)
+  // Una copia recortada por un resumen anterior tampoco cuenta como otro pedido.
+  citas = [...citas, `${pregunta.slice(0, 40)} […] ${pregunta.trim().slice(-40)}`]
+  for (let vuelta = 0; vuelta < 12; vuelta++)
+    citas = RecorteResumen.citas(resumen(citas), [user(`Sigue con la parte ${vuelta}`), user(pregunta)], 4000, true)
+  expect(citas[0]).toContain("OBJETIVO")
+  expect(citas.join()).toContain("ENT-5521")
+  expect(citas.filter((c) => c.startsWith("Responde solo con el estado"))).toHaveLength(1)
+  expect(citas.at(-1)).toStartWith("Responde solo con el estado")
+})
