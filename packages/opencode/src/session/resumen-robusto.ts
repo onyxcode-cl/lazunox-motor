@@ -29,6 +29,18 @@ export function resumenSigueLaPlantilla(texto: string): boolean {
   return true
 }
 
+/** Texto fijo del reintento cuando el resumen anterior inventó herramientas. */
+export const RECORDATORIO_SIN_ACTIVIDAD =
+  "Your previous attempt wrote tool calls and tool results that never happened. You have no tools here: do not continue the task, " +
+  "do not write tool calls or results, and do not state any figure that is not in the conversation. " +
+  "Respond with ONLY the Markdown structure from the template."
+
+/**
+ * ¿El resumen trae llamadas a herramientas con su resultado? Quien resume no tiene herramientas: imitó el formato en que se le pasa la
+ * conversación, y esos resultados son inventados. Se mira en cualquier parte de la línea: los modelos las pegan a la frase anterior.
+ */
+export const inventaActividad = (texto: string) => /\[Assistant tool call\]:/i.test(texto) && /\[Tool (?:result|error)\]:/i.test(texto)
+
 const NOMBRE_SEGURO = /^[A-Za-z0-9_.-]{1,64}$/
 const MAX_NOMBRES = 30
 

@@ -43,7 +43,14 @@ import { Instruction } from "./instruction"
 import { BackgroundJob } from "@/background/job"
 import { SessionStatus } from "./status"
 import { Trabajos } from "@/tool/trabajos"
-import { lineaHerramientas, RECORDATORIO_PLANTILLA, resumenRobustoActivo, resumenSigueLaPlantilla } from "./resumen-robusto"
+import {
+  inventaActividad,
+  lineaHerramientas,
+  RECORDATORIO_PLANTILLA,
+  RECORDATORIO_SIN_ACTIVIDAD,
+  resumenRobustoActivo,
+  resumenSigueLaPlantilla,
+} from "./resumen-robusto"
 import { RecorteResumen, contenido } from "./recorte-resumen"
 import { ResumenDegradado } from "./resumen-degradado"
 import { Objetivo } from "./objetivo"
@@ -983,8 +990,8 @@ const layer = Layer.effect(
             Effect.orElseSucceed(() => ""),
           )
         const t1 = yield* textoDe(processor.message.id)
-        // Un resumen VACÍO no se reintenta aquí con la misma configuración: lo trata la comprobación de resumen vacío (más abajo).
-        if (t1.trim() !== "" && !resumenSigueLaPlantilla(t1)) {
+        // Un resumen VACÍO o con actividad inventada no se acepta ni se reintenta aquí: lo trata la comprobación de más abajo.
+        if (t1.trim() !== "" && !inventaActividad(t1) && !resumenSigueLaPlantilla(t1)) {
           yield* Effect.logInfo("resumen robusto: el resumen no sigue la plantilla, un reintento")
           // El primero ya sirve. Se acepta antes de pedir otro, y un corte en el reintento no lo descarta.
           yield* aceptar(processor.message)
@@ -992,7 +999,7 @@ const layer = Layer.effect(
           const t2 = segundo && segundo.result === "continue" && !segundo.processor.message.error ? yield* textoDe(segundo.processor.message.id) : undefined
           const quitar = (id: MessageID) =>
             session.removeMessage({ sessionID: input.sessionID, messageID: id }).pipe(Effect.catchCause(() => Effect.void))
-          if (segundo && t2 !== undefined && resumenSigueLaPlantilla(t2)) {
+          if (segundo && t2 !== undefined && resumenSigueLaPlantilla(t2) && !inventaActividad(t2)) {
             yield* aceptar(segundo.processor.message)
             yield* quitar(processor.message.id)
             processor = segundo.processor
@@ -1021,6 +1028,8 @@ const layer = Layer.effect(
       // longitud o «solo razonamiento»). Entonces: UN reintento con la variante de razonamiento mínima que admita el modelo; si también sale
       // vacío, la compactación AUTOMÁTICA acepta un resumen determinista (marcado como incompleto) en vez de dejar la sesión atascada.
       // La manual sigue terminando en error (la persona puede repetirla). Como mucho, 1 petición más por compactación.
+      // Lazunox (23-12-2026): lo mismo si el resumen trae herramientas que nadie ejecutó. Un modelo de respaldo inventó así los totales de
+      // tres archivos, y el resto de la conversación los habría tomado por ciertos.
       if (result === "continue" && compactacionSegura() && !processor.message.error && processor.message.finish !== undefined) {
         const textoGuardado = (id: MessageID) =>
           session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
@@ -1033,21 +1042,23 @@ const layer = Layer.effect(
           )
         const quitar = (id: MessageID) =>
           session.removeMessage({ sessionID: input.sessionID, messageID: id }).pipe(Effect.catchCause(() => Effect.void))
+        const sirve = (t: string) => t.trim() !== "" && !inventaActividad(t)
         let texto = yield* textoGuardado(processor.message.id)
-        if (texto.trim() === "" && !compacting.prompt) {
+        if (!sirve(texto) && !compacting.prompt) {
           const variante = varianteMinima(model)
-          yield* Effect.logWarning("compaction summary empty; one retry with minimal reasoning", {
+          yield* Effect.logWarning("compaction summary empty or with invented tool activity; one retry with minimal reasoning", {
+            inventado: inventaActividad(texto),
             finish: processor.message.finish,
             reasoning: processor.message.tokens.reasoning,
             output: processor.message.tokens.output,
             variante: variante ?? "(sin variantes)",
           })
-          const otro = yield* generar(undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          const otro = yield* generar(inventaActividad(texto) ? RECORDATORIO_SIN_ACTIVIDAD : undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 =
             otro && otro.result === "continue" && !otro.processor.message.error && otro.processor.message.finish !== undefined
               ? yield* textoGuardado(otro.processor.message.id)
               : ""
-          if (otro && t2.trim() !== "") {
+          if (otro && sirve(t2)) {
             yield* quitar(processor.message.id)
             processor = otro.processor
             result = "continue"
@@ -1056,8 +1067,8 @@ const layer = Layer.effect(
             yield* quitar(otro.processor.message.id)
           }
         }
-        if (texto.trim() === "" && input.auto && !compacting.prompt) {
-          yield* Effect.logWarning("compaction summary still empty; accepting a deterministic summary marked as incomplete")
+        if (!sirve(texto) && input.auto && !compacting.prompt) {
+          yield* Effect.logWarning("compaction summary still unusable; accepting a deterministic summary marked as incomplete")
           const prev = yield* session.messages({ sessionID: input.sessionID, limit: 8 }).pipe(
             Effect.map((l) => l.find((x) => x.info.id === processor.message.id)),
             Effect.orElseSucceed(() => undefined),
@@ -1087,9 +1098,9 @@ const layer = Layer.effect(
           degradado = true
           texto = "x"
         }
-        if (texto.trim() === "") {
+        if (texto.trim() === "" || (!sirve(texto) && !compacting.prompt)) {
           processor.message.error = new NamedError.Unknown({
-            message: "La compactación produjo un resumen vacío; se descartó y la conversación quedó como estaba. Vuelve a intentarlo o sigue en una sesión nueva.",
+            message: `La compactación produjo un resumen ${texto.trim() === "" ? "vacío" : "con resultados inventados"}; se descartó y la conversación quedó como estaba. Vuelve a intentarlo o sigue en una sesión nueva.`,
           }).toObject()
           processor.message.finish = "error"
           yield* session.updateMessage(processor.message)

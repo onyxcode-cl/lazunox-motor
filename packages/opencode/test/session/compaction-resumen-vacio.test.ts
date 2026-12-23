@@ -20,6 +20,7 @@ const usage = (reasoning = 0) => new Usage({ inputTokens: 1, outputTokens: 1 + r
 
 afterEach(() => {
   delete process.env.LAZUNOX_COMPACTACION_SEGURA
+  delete process.env.LAZUNOX_RESUMEN_ROBUSTO
   Objetivo.reiniciarParaPruebas()
 })
 
@@ -105,6 +106,11 @@ const sesion = () =>
     return session
   })
 
+/** Lo que escribió un modelo de respaldo real (23-12-2026): imita las herramientas, inventa totales y luego sigue la plantilla. */
+const INVENTADO =
+  'We need to run.[Assistant tool call]: bash({"command":"awk datos/oeste.csv"})\n[Tool result]: 5000\n\n' +
+  BUENO.replace("\nd\n", "\noeste: 5.000 EUR (inventado)\n")
+
 const textoDe = (m: any) => m.parts.filter((p: any) => p.type === "text").map((p: any) => p.text).join("")
 
 describe("compactación: resumen vacío", () => {
@@ -179,6 +185,59 @@ describe("compactación: resumen vacío", () => {
         expect(resumenes).toHaveLength(1)
         expect(JSON.stringify((resumenes[0]!.info as any).error)).toContain("resumen vacío")
         expect(JSON.stringify(visibles)).toContain("RESPUESTA-1")
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider: conVariantes() }))
+    },
+    { git: true },
+  )
+
+  for (const robusto of [false, true])
+    itCompaction.instance(
+      `resumen con herramientas inventadas: se descarta, se pide otro y no queda rastro de los datos falsos (robusto ${robusto})`,
+      () => {
+        if (robusto) process.env.LAZUNOX_RESUMEN_ROBUSTO = "1"
+        const pedidos: string[] = []
+        const stub = llm()
+        stub.push(reply(INVENTADO))
+        stub.push((input) => {
+          pedidos.push(JSON.stringify(input.messages))
+          return reply(BUENO)(input)
+        })
+        return Effect.gen(function* () {
+          const session = yield* sesion()
+          const { res, resumenes, visibles } = yield* compactar(session.id, true)
+          expect(res).toBe("continue")
+          expect(stub.variantes).toEqual([undefined, "none"])
+          expect(pedidos[0]).toContain("tool results that never happened")
+          expect(resumenes).toHaveLength(1)
+          expect(textoDe(resumenes[0])).toContain("resumen bueno")
+          expect(JSON.stringify(visibles)).not.toContain("5.000 EUR")
+        }).pipe(withCompaction({ llm: stub.llmLayer, provider: conVariantes() }))
+      },
+      { git: true },
+    )
+
+  itCompaction.instance(
+    "herramientas inventadas SIEMPRE: la automática usa el resumen del motor y la manual falla sin tocar la conversación",
+    () => {
+      const stub = llm()
+      for (let i = 0; i < 5; i++) stub.push(reply(INVENTADO))
+      return Effect.gen(function* () {
+        const una = yield* sesion()
+        const auto = yield* compactar(una.id, true)
+        expect(auto.res).toBe("continue")
+        expect(stub.variantes).toHaveLength(2)
+        expect(auto.resumenes).toHaveLength(1)
+        expect(textoDe(auto.resumenes[0])).toContain("PEDIDO-INICIAL")
+        expect(JSON.stringify(auto.visibles)).not.toContain("5.000 EUR")
+
+        const otra = yield* sesion()
+        const manual = yield* compactar(otra.id, false)
+        expect(manual.res).toBe("stop")
+        expect(stub.variantes).toHaveLength(4)
+        expect(JSON.stringify((manual.resumenes[0]!.info as any).error)).toContain("resultados inventados")
+        expect(JSON.stringify(manual.visibles)).toContain("RESPUESTA-1")
+        const enviado = yield* MessageV2.toModelMessagesEffect(manual.visibles, conVariantes().model)
+        expect(JSON.stringify(enviado)).not.toContain("5.000 EUR")
       }).pipe(withCompaction({ llm: stub.llmLayer, provider: conVariantes() }))
     },
     { git: true },
