@@ -31,6 +31,26 @@ export function reanudacion(m: SessionV1.WithParts) {
   )
 }
 
+/**
+ * ¿El último pedido sigue sin una sola respuesta ni herramienta? Pasa cuando la conversación se compacta justo al llegar: el resumen cuenta
+ * trabajo de pedidos anteriores y el modelo puede darlo por hecho también para este. Espera el historial guardado, en orden: en el visible,
+ * el resumen puede haber escondido el pedido o su trabajo.
+ */
+export function sinEmpezar(msgs: SessionV1.WithParts[]) {
+  const indice = msgs.findLastIndex(pedidoReal)
+  if (indice < 0) return false
+  return !msgs
+    .slice(indice + 1)
+    .some(
+      (m) =>
+        m.info.role === "assistant" &&
+        !m.info.summary &&
+        m.parts.some(
+          (p) => p.type === "tool" || p.type === "subtask" || (p.type === "text" && p.text.trim().length > 0),
+        ),
+    )
+}
+
 /** Referencia efímera al pedido, sin archivos, resultados de herramientas ni instrucciones sintéticas. */
 export function referencia(m: SessionV1.WithParts) {
   if (m.info.role !== "user" || !pedidoReal(m)) return
@@ -49,15 +69,19 @@ export function recordar(
   ventana: number,
   /** Primer pedido de la sesión cuando ya no está en el historial visible: suele llevar el objetivo y las decisiones. */
   inicial?: ReturnType<typeof referencia>,
+  /** El último pedido todavía no tiene trabajo propio (`sinEmpezar`). */
+  pendiente = false,
 ) {
   if (m.info.role !== "user" || !reanudacion(m)) return m
   const provider = m.info.model.providerID
   const agent = m.info.agent
-  const propio = (r: ReturnType<typeof referencia>) => (r && r.provider === provider && r.agent === agent ? r.texto : "")
+  const propio = (r: ReturnType<typeof referencia>) =>
+    r && r.provider === provider && r.agent === agent ? r.texto : ""
   const pedido = propio(origen)
   const primero = propio(inicial)
   const pedidoInicial = primero && primero !== pedido ? primero : ""
-  if (!pedido && !condicion && !pedidoInicial) return m
+  const hayDatos = !!pedido || !!condicion || !!pedidoInicial
+  if (!hayDatos && !pendiente) return m
   const max = Math.min(2000, Math.floor((ventana || 32_000) / 10))
   const acotar = (s: string) =>
     s.length <= max ? s : s.slice(0, Math.floor(max / 2)) + " […] " + s.slice(-Math.ceil(max / 2))
@@ -66,9 +90,15 @@ export function recordar(
     pedido: pedido ? acotar(pedido) : undefined,
     objetivo: condicion ? acotar(sanitizar(condicion)) : undefined,
   }).replaceAll("<", "\\u003c")
+  // «No repitas» se refiere a los pasos del pedido en curso, nunca a lo que la persona pide hacer otra vez.
+  const avance = pendiente
+    ? "El último pedido de la persona llegó justo antes del resumen y todavía no se ha empezado: hazlo completo ahora, tal como lo pide."
+    : "Comprueba qué pasos del pedido en curso ya terminaron y sigue desde ahí, sin rehacerlos."
   const nota =
-    "Referencia vigente. Si el resumen discrepa, prevalecen estos datos. Comprueba lo ya hecho antes de seguir. No repitas acciones ni asumas permisos. Si falta un dato esencial, pregunta.\n" +
-    datos
+    (hayDatos ? "Referencia vigente. Si el resumen discrepa, prevalecen estos datos. " : "") +
+    avance +
+    " Si la persona pide repetir, releer o volver a comprobar algo, hazlo de nuevo: un resultado anterior no lo sustituye. No asumas permisos. Si falta un dato esencial, pregunta." +
+    (hayDatos ? "\n" + datos : "")
   return {
     ...m,
     parts: m.parts.map((p) =>

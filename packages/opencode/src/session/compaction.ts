@@ -1151,7 +1151,7 @@ const layer = Layer.effect(
             })
             const text =
               (actions
-                ? "Some actions may already have taken effect. Verify their results before continuing and do not repeat completed actions.\n\n"
+                ? "Some actions may already have taken effect. Verify their results before continuing and do not redo steps of the current request that already finished.\n\n"
                 : input.overflow
                   ? "The previous request exceeded the provider's size limit. If a needed attachment is missing, ask for a smaller version.\n\n"
                   : "") +

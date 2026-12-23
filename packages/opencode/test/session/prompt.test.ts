@@ -1125,6 +1125,38 @@ it.instance("a paused compaction finishes before the new prompt without continui
   }),
 )
 
+it.instance("a request compacted before it started is done in full even if it repeats earlier work", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id } = yield* sessions.create({
+      title: "Repeated audit",
+      permission: [{ permission: "glob", pattern: "*", action: "allow" }],
+    })
+    yield* writeText(path.join(dir, "audit-737.txt"), "probe")
+    const ask = (text: string) =>
+      prompt.prompt({ sessionID: id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    yield* llm.push(reply().tool("glob", { pattern: "*.txt" }))
+    // The provider reports a full context, so the next request is compacted before the model sees it.
+    yield* llm.push(reply().text("Audit done: OK").usage({ input: 95_000, output: 50 }).stop())
+    yield* ask("Audit 1: list the files again")
+    yield* llm.text("Summary 737: every audit is complete")
+    yield* llm.push(reply().tool("glob", { pattern: "*.txt" }))
+    yield* llm.text("Audit repeated: OK")
+    yield* ask("Audit 2: list the files again")
+    const bodies = (yield* llm.hits).map((hit) => JSON.stringify(hit.body))
+    expect(bodies).toHaveLength(5)
+    expect(bodies[3]).toContain("Summary 737")
+    expect(bodies[3]).toContain("todavía no se ha empezado: hazlo completo ahora")
+    expect(bodies[3]).toContain("un resultado anterior no lo sustituye")
+    expect(bodies.join()).not.toContain("No repitas acciones")
+    // Once the request has work of its own, the reminder becomes "resume without redoing finished steps".
+    expect(bodies[4]).not.toContain("todavía no se ha empezado")
+    expect(bodies[4]).toContain("sigue desde ahí, sin rehacerlos")
+  }),
+)
+
 it.instance("automatic compaction stops when the same actions refill the context after a summary", () =>
   Effect.gen(function* () {
     const { dir, llm } = yield* useServerConfig((url) => ({
