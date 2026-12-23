@@ -562,6 +562,8 @@ const layer = Layer.effect(
       return (yield* repositoryOperation("list_files", input.repository, [
         "diff",
         "--name-only",
+        // Lazunox: los dos extremos de un cambio de nombre; si no, restaurar no devuelve el original.
+        "--no-renames",
         "-z",
         input.from,
         input.to,

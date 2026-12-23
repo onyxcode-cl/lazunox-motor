@@ -67,6 +67,40 @@ describe("Snapshot", () => {
     ),
   )
 
+  testEffect(Layer.empty).live("lists both ends of a rename so it can be undone", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) =>
+        Effect.gen(function* () {
+          const project = path.join(tmp.path, "project")
+          const content = "same content\n".repeat(8)
+          yield* Effect.promise(async () => {
+            await fs.mkdir(project)
+            await fs.writeFile(path.join(project, "original.txt"), content)
+            await $`git init`.cwd(project).quiet()
+          })
+          yield* Effect.gen(function* () {
+            const snapshot = yield* Snapshot.Service
+            const before = (yield* snapshot.capture())!
+            yield* Effect.promise(() =>
+              fs.rename(path.join(project, "original.txt"), path.join(project, "renamed.txt")),
+            )
+            const after = (yield* snapshot.capture())!
+            const files = yield* snapshot.files({ from: before, to: after })
+            expect(files).toEqual([RelativePath.make("original.txt"), RelativePath.make("renamed.txt")])
+            expect((yield* snapshot.diff({ from: before, to: after })).map((item) => item.status)).toEqual([
+              "deleted",
+              "added",
+            ])
+            yield* snapshot.restore({ files: new Map(files.map((file) => [file, before])) })
+            expect(yield* read(path.join(project, "original.txt"))).toBe(content)
+            expect(yield* Effect.promise(() => Bun.file(path.join(project, "renamed.txt")).exists())).toBe(false)
+          }).pipe(Effect.provide(snapshotLayer(tmp.path, project)))
+        }),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
   testEffect(Layer.empty).live("treats capture outside Git as unavailable", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
