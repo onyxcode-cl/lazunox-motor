@@ -1,6 +1,7 @@
 import WebSocket from "ws"
 import { ProviderError } from "@/provider/error"
 import { isRecord } from "@/util/record"
+import { LatenciaMotor } from "@/util/latencia-motor"
 import { OpenAIWebSocket } from "./ws"
 
 export const TITLE_HEADER = "x-opencode-title"
@@ -96,12 +97,20 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
         resolveFirstEvent = resolve
         rejectFirstEvent = reject
       })
+      const medida = LatenciaMotor.actual()
+      let salida = 0
       const response = OpenAIWebSocket.streamResponsesWebSocket({
         socket: entry.socket,
         body,
         idleTimeout,
         signal: init?.signal ?? undefined,
-        onFirstEvent: (error) => resolveFirstEvent(error ?? true),
+        onSend: () => {
+          if (medida) salida = medida.salida("websocket")
+        },
+        onFirstEvent: (error) => {
+          medida?.respuesta("primer_evento", salida, error?.status)
+          resolveFirstEvent(error ?? true)
+        },
         onTerminal: (event) => {
           entry.busy = false
           entry.lastUsedAt = Date.now()

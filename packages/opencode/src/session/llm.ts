@@ -24,6 +24,7 @@ import { HistorialSeguro } from "./historial-seguro"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Wildcard } from "@/util/wildcard"
+import { LatenciaMotor } from "@/util/latencia-motor"
 import { SessionID } from "@/session/schema"
 import { Auth } from "@/auth"
 import { EffectBridge } from "@/effect/bridge"
@@ -51,6 +52,8 @@ export type StreamInput = {
   tools: Record<string, Tool>
   retries?: number
   toolChoice?: "auto" | "required" | "none"
+  /** Lazunox: medición optativa de este intento (util/latencia-motor.ts). */
+  medida?: LatenciaMotor.Intento
 }
 
 export type StreamRequest = StreamInput & {
@@ -355,6 +358,7 @@ const live: Layer.Layer<
           model: wrapLanguageModel({
             model: language,
             middleware: [
+              ...LatenciaMotor.capas(input.medida),
               {
                 specificationVersion: "v3" as const,
                 async transformParams(args) {

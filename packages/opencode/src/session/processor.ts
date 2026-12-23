@@ -28,6 +28,7 @@ import type { Provider } from "@/provider/provider"
 import { Question } from "@/question"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
+import { LatenciaMotor } from "@/util/latencia-motor"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
@@ -946,8 +947,10 @@ const layer = Layer.effect(
               while (!ctx.agotado) {
                 ctx.textoPaso = ""
                 if (input.pausa) yield* input.pausa.esperar
-                const flujo = llm.stream(entrada).pipe(
+                const medida = LatenciaMotor.abrir(entrada, ctx.assistantMessage)
+                const flujo = llm.stream(medida ? { ...entrada, medida } : entrada).pipe(
                   Stream.tap((event) => {
+                    medida?.evento(event)
                     if (
                       event.type === "tool-input-start" ||
                       event.type === "tool-input-delta" ||
@@ -964,7 +967,7 @@ const layer = Layer.effect(
                   Stream.takeUntil(() => ctx.needsCompaction || ctx.agotado !== undefined),
                   Stream.runDrain,
                 )
-                yield* conVigia(flujo, vigilar && !respuestaIniciada && !herramientaEnviada)
+                yield* conVigia(flujo, vigilar && !respuestaIniciada && !herramientaEnviada).pipe(LatenciaMotor.cerrar(medida))
                 // Lazunox (3B, P11): respuesta cortada por longitud -> continuar (máx. 2) con un mensaje fijo.
                 if (
                   !ctx.presupuesto?.cfg.continuar ||

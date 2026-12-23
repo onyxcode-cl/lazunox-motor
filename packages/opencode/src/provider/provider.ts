@@ -35,6 +35,7 @@ import { ProviderError } from "./error"
 import { admiteAuxiliar, destinoGratis, isFree } from "./free"
 import { cabecerasOpenRouter, rutaProveedorGratis } from "./proxy-overdrive"
 import { Politica } from "@/permission/politica"
+import { LatenciaMotor } from "@/util/latencia-motor"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
 const validarRutaGratis = rutaProveedorGratis(process.env)
@@ -105,7 +106,7 @@ function timeoutFetch(options: Record<string, any>) {
   const timeout = options["timeout"]
 
   return async (input: any, init?: BunFetchRequestInit) => {
-    const fetchFn = customFetch ?? fetch
+    const fetchFn = customFetch ?? LatenciaMotor.red(fetch)
     const opts = init ?? {}
     const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
     const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
@@ -127,6 +128,7 @@ function timeoutFetch(options: Record<string, any>) {
       if (revisado.problemas.length > 0) opts.body = revisado.body as BodyInit
     }
 
+    LatenciaMotor.actual()?.peticion()
     const res = await fetchFn(input, {
       ...opts,
       // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
@@ -1833,6 +1835,7 @@ const layer = Layer.effect(
           }
         }
 
+        LatenciaMotor.acreditar(providers, catalog, cfg.provider)
         return {
           models: languages,
           providers,

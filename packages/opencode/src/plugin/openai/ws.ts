@@ -23,6 +23,8 @@ export interface StreamResponsesWebSocketOptions {
   body: Record<string, unknown>
   idleTimeout?: number
   signal?: AbortSignal
+  /** Justo antes de enviar por el socket ya abierto. */
+  onSend?: () => void
   onFirstEvent?: (error?: WrappedError) => void
   onComplete?: (event: Record<string, unknown>) => void
   onTerminal?: (event: Record<string, unknown>) => void
@@ -310,7 +312,9 @@ export function streamResponsesWebSocket(options: StreamResponsesWebSocketOption
     }
     const { stream: _stream, background: _background, ...payload } = options.body
     resetIdleTimeout("idle timeout sending websocket request")
-    socket.send(JSON.stringify({ type: "response.create", ...payload }), (error) => {
+    const message = JSON.stringify({ type: "response.create", ...payload })
+    options.onSend?.()
+    socket.send(message, (error) => {
       if (completed) return
       resetIdleTimeout("idle timeout waiting for websocket")
       if (error) invalidate(new ProviderError.ResponseStreamError(error.message, { cause: error }))
