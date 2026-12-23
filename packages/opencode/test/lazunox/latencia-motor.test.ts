@@ -79,8 +79,9 @@ const opencodeLocal = Effect.fn("test.opencodeLocal")(function* () {
       const local = async (input: string | URL | Request, init?: RequestInit) => {
         const url = input instanceof Request ? input.url : String(input)
         if (url.startsWith("http://127.0.0.1")) return real(input, init)
-        urls.push(url)
+        // Las tareas de fondo del motor también usan `fetch`: se bloquean y no cuentan como llamadas al modelo.
         if (!url.startsWith("https://opencode.ai/zen/v1/")) throw new Error("red externa no permitida en esta prueba")
+        urls.push(url)
         return real(url.replace("https://opencode.ai/zen/v1", llm.url), init)
       }
       globalThis.fetch = Object.assign(local, { preconnect: real.preconnect })
