@@ -504,6 +504,29 @@ describe("skills con el motor", () => {
     }),
   )
 
+  // La lista de archivos es solo una muestra: el buscador puede faltar o quedarse esperando un permiso del sistema o un disco de red.
+  for (const [caso, find] of [
+    ["no responde ni se deja cancelar", () => Effect.never.pipe(Effect.uninterruptible)],
+    ["falla", () => Effect.die(new Error("spawn rg ENOENT"))],
+  ] as const) {
+    it.instance(`la skill se carga aunque el buscador de archivos ${caso}`, () =>
+      Effect.gen(function* () {
+        const dir = (yield* TestInstance).directory
+        yield* escribirSkill(dir, "guia", "description: siempre.", "# Guía\npaso uno")
+        const real = yield* Ripgrep.Service
+        const def = yield* (yield* SkillTool.pipe(
+          Effect.provideService(Ripgrep.Service, Ripgrep.Service.of({ ...real, find })),
+        )).init()
+        const { chat, assistant } = yield* seed()
+        const inicio = Date.now()
+        const r = yield* def.execute({ name: "guia" }, ctxDe(chat, assistant))
+        expect(Date.now() - inicio).toBeLessThan(15_000)
+        expect(r.output).toContain("paso uno")
+        expect(r.output).toContain("file list unavailable")
+      }),
+    )
+  }
+
   it.instance("en línea: model se ignora y se avisa; una skill sin restricciones no toca los permisos", () =>
     Effect.gen(function* () {
       const dir = (yield* TestInstance).directory

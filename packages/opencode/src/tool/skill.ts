@@ -1,5 +1,5 @@
 import path from "path"
-import { Effect, Exit, Schema } from "effect"
+import { Cause, Effect, Exit, Fiber, Option, Schema } from "effect"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Skill } from "../skill"
 import * as Tool from "./tool"
@@ -40,6 +40,9 @@ export const Parameters = Schema.Struct({
 
 /** Agente con el que corre una skill `context: fork`: el ayudante general (nunca otro con más permisos). */
 export const AGENTE_FORK = "general"
+
+/** Tope para listar los archivos de una skill: es una muestra orientativa y nunca debe retener la tarea. */
+const PLAZO_ARCHIVOS = "5 seconds"
 
 /** Texto de las restricciones activas, para que el modelo sepa por qué una herramienta ya no está. */
 export function avisoDeRestricciones(meta: SkillMeta): string | undefined {
@@ -240,14 +243,30 @@ export const SkillTool = Tool.define(
       const meta = yield* skill.meta(info.name)
       const dir = path.dirname(info.location)
       const base = dir
-      const files = yield* ripgrep.find({
-        cwd: dir,
-        pattern: "!**/SKILL.md",
-        hidden: true,
-        follow: false,
-        signal: ctx.abort,
-        limit: 10,
-      })
+      // El buscador puede faltar o quedarse esperando un permiso del sistema o un disco de red, incluso al cancelarlo. Corre aparte
+      // para soltarlo sin esperar su cierre: la guía se entrega igual, sin la lista.
+      const busqueda = yield* ripgrep
+        .find({
+          cwd: dir,
+          pattern: "!**/SKILL.md",
+          hidden: true,
+          follow: false,
+          signal: ctx.abort,
+          limit: 10,
+        })
+        .pipe(Effect.forkDetach)
+      const files = yield* Fiber.join(busqueda).pipe(
+        Effect.timeoutOption(PLAZO_ARCHIVOS),
+        Effect.map(Option.getOrUndefined),
+        Effect.catchCause((causa) =>
+          ctx.abort.aborted
+            ? Effect.failCause(causa)
+            : Effect.logWarning("skill sin lista de archivos", { skill: info.name, causa: Cause.pretty(causa) }).pipe(
+                Effect.as(undefined),
+              ),
+        ),
+        Effect.ensuring(Effect.forkDetach(Fiber.interrupt(busqueda))),
+      )
       const cuerpo = (notas: string[]) =>
         [
           `<skill_content name="${info.name}">`,
@@ -257,11 +276,15 @@ export const SkillTool = Tool.define(
           "",
           `Base directory for this skill: ${base}`,
           "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.",
-          "Note: file list is sampled.",
-          "",
-          "<skill_files>",
-          files.map((file) => `<file>${path.resolve(dir, file.path)}</file>`).join("\n"),
-          "</skill_files>",
+          ...(files
+            ? [
+                "Note: file list is sampled.",
+                "",
+                "<skill_files>",
+                files.map((file) => `<file>${path.resolve(dir, file.path)}</file>`).join("\n"),
+                "</skill_files>",
+              ]
+            : ["Note: file list unavailable right now. Open the files this skill mentions by their path."]),
           ...(notas.length ? ["", ...notas] : []),
           "</skill_content>",
         ].join("\n")
