@@ -587,7 +587,7 @@ const layer = Layer.effect(
                 )
                 .pipe(Effect.catchCause(() => Effect.void))
             }
-            const completedSnapshot = yield* snapshot.track()
+            const final = yield* snapshot.capturar()
             yield* Effect.forEach(Object.keys(ctx.reasoningMap), finishReasoning)
             // Anthropic reports thinking blocks it removed before the model saw the
             // prompt. Prefix mismatches mean opencode changed history behind a signed
@@ -629,7 +629,7 @@ const layer = Layer.effect(
             yield* session.updatePart({
               id: PartID.ascending(),
               reason: value.reason,
-              snapshot: completedSnapshot,
+              snapshot: final.hash,
               messageID: ctx.assistantMessage.id,
               sessionID: ctx.assistantMessage.sessionID,
               type: "step-finish",
@@ -638,7 +638,8 @@ const layer = Layer.effect(
             })
             yield* guardar()
             if (ctx.snapshot) {
-              const patch = yield* snapshot.patch(ctx.snapshot)
+              // Lazunox: la captura final de este paso se acaba de tomar; se comparan los dos árboles en vez de barrer otra vez.
+              const patch = yield* snapshot.patchHasta(ctx.snapshot, final)
               if (patch.files.length) {
                 yield* session.updatePart({
                   id: PartID.ascending(),

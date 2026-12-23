@@ -59,13 +59,29 @@ interface GitResult {
   readonly stderr: string
 }
 
+/**
+ * Lazunox: una instantánea y si midió toda la carpeta. Cuando git no puede listar o indexar, `write-tree` devuelve igual el árbol
+ * anterior: el mismo hash no prueba que no cambiara nada, y por eso el dato va con la captura y no con el árbol.
+ */
+export interface Captura {
+  readonly hash: string | undefined
+  readonly completa: boolean
+}
+
 type State = Omit<Interface, "init">
 
 export interface Interface {
   readonly init: () => Effect.Effect<void>
   readonly cleanup: () => Effect.Effect<void>
   readonly track: () => Effect.Effect<string | undefined>
+  /** Lazunox: como `track`, y además dice si la captura fue completa. */
+  readonly capturar: () => Effect.Effect<Captura>
   readonly patch: (hash: string) => Effect.Effect<Patch>
+  /**
+   * Lazunox: archivos que cambiaron desde `from` hasta una captura ya tomada, sin volver a barrer la carpeta. Si la captura no fue
+   * completa o git no puede comparar los árboles, vuelve a medir con `patch(from)`: nunca da por hecho que no cambió nada.
+   */
+  readonly patchHasta: (from: string, captura: Captura) => Effect.Effect<Patch>
   /** Lazunox: como `patch` pero si el árbol no existe o git falla FALLA (ExpiredError) en vez de devolver `files: []`. Para decisiones de seguridad (conflictos). */
   readonly patchEstricto: (hash: string) => Effect.Effect<Patch, ExpiredError>
   readonly restore: (snapshot: string) => Effect.Effect<void, ExpiredError>
@@ -199,8 +215,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         const drop = Effect.fnUntraced(function* (files: string[]) {
-          if (!files.length) return
-          yield* git(
+          if (!files.length) return true
+          const result = yield* git(
             [
               ...cfg,
               ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
@@ -210,10 +226,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               stdin: encodeTopLevelLiteralPathspecs(files),
             },
           )
+          return result.code === 0
         })
 
         const stage = Effect.fnUntraced(function* (files: string[]) {
-          if (!files.length) return
+          if (!files.length) return true
           const result = yield* git(
             [...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])],
             {
@@ -221,11 +238,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               stdin: encodeTopLevelLiteralPathspecs(files),
             },
           )
-          if (result.code === 0) return
+          if (result.code === 0) return true
           yield* Effect.logWarning("failed to add snapshot files", {
             exitCode: result.code,
             stderr: result.stderr,
           })
+          return false
         })
 
         const exists = (file: string) => fs.exists(file).pipe(Effect.orDie)
@@ -300,6 +318,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
+        /** Pone al día el índice. Devuelve si pudo medir toda la carpeta. */
         const add = Effect.fnUntraced(function* () {
           yield* sync()
           const [diff, other] = yield* Effect.all(
@@ -320,27 +339,28 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               otherCode: other.code,
               otherStderr: other.stderr,
             })
-            return
+            return false
           }
 
           const tracked = diff.text.split("\0").filter(Boolean)
           const untracked = other.text.split("\0").filter(Boolean)
           const all = Array.from(new Set([...tracked, ...untracked]))
-          if (!all.length) return
+          if (!all.length) return true
 
           // Resolve source-repo ignore rules against the exact candidate set.
           // --no-index keeps this pattern-based even when a path is already tracked.
           const ignored = yield* ignore(all)
 
           // Remove newly-ignored files from snapshot index to prevent re-adding
+          let completa = true
           if (ignored.size > 0) {
             const ignoredFiles = Array.from(ignored)
             yield* Effect.logInfo("removing gitignored files from snapshot", { count: ignoredFiles.length })
-            yield* drop(ignoredFiles)
+            completa = yield* drop(ignoredFiles)
           }
 
           const allow = all.filter((item) => !ignored.has(item))
-          if (!allow.length) return
+          if (!allow.length) return completa
 
           const large = new Set(
             (yield* Effect.all(
@@ -362,7 +382,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const block = new Set(untracked.filter((item) => large.has(item)))
           yield* sync(Array.from(block))
           // Stage only the allowed candidate paths so snapshot updates stay scoped.
-          yield* stage(allow.filter((item) => !block.has(item)))
+          return (yield* stage(allow.filter((item) => !block.has(item)))) && completa
         })
 
         const cleanup = Effect.fnUntraced(function* () {
@@ -383,10 +403,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        const track = Effect.fnUntraced(function* () {
+        const capturar = Effect.fnUntraced(function* () {
           return yield* locked(
-            Effect.gen(function* () {
-              if (!(yield* enabled())) return
+            Effect.gen(function* (): Effect.fn.Return<Captura> {
+              if (!(yield* enabled())) return { hash: undefined, completa: false }
               const existed = yield* exists(state.gitdir)
               yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
               if (!existed) {
@@ -411,14 +431,15 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 yield* seed()
                 yield* Effect.logInfo("initialized")
               }
-              yield* add()
+              const medida = yield* add()
               const result = yield* git(args(["write-tree"]), { cwd: state.directory })
               const hash = result.text.trim()
               yield* Effect.logInfo("tracking", { hash, cwd: state.directory, git: state.gitdir })
-              return hash
+              return { hash, completa: medida && result.code === 0 }
             }),
           )
         })
+        const track = () => capturar().pipe(Effect.map((c) => c.hash))
 
         const patchBase = Effect.fnUntraced(function* (hash: string) {
           return yield* locked(
@@ -438,25 +459,39 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 yield* Effect.logWarning("failed to get diff", { hash, exitCode: result.code })
                 return { hash, files: [] as string[], fallo: true }
               }
-              const files = result.text.split("\0").filter(Boolean)
-
-              // Hide ignored-file removals from the user-facing patch output.
-              const ignored = yield* ignore(files)
-
-              return {
-                hash,
-                fallo: false,
-                files: files
-                  .filter((item) => !ignored.has(item))
-                  .map((x) => path.join(state.worktree, x).replaceAll("\\", "/")),
-              }
+              return { hash, fallo: false, files: yield* visibles(result.text) }
             }),
           )
+        })
+
+        const visibles = Effect.fnUntraced(function* (salida: string) {
+          const files = salida.split("\0").filter(Boolean)
+
+          // Hide ignored-file removals from the user-facing patch output.
+          const ignored = yield* ignore(files)
+
+          return files
+            .filter((item) => !ignored.has(item))
+            .map((x) => path.join(state.worktree, x).replaceAll("\\", "/"))
         })
 
         const patch = Effect.fnUntraced(function* (hash: string) {
           const r = yield* patchBase(hash)
           return { hash: r.hash, files: r.files }
+        })
+
+        const patchHasta = Effect.fnUntraced(function* (from: string, captura: Captura) {
+          if (!captura.completa || !captura.hash) return yield* patch(from)
+          if (captura.hash === from) return { hash: from, files: [] as string[] }
+          const result = yield* git(
+            [
+              ...quote,
+              ...args(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, captura.hash, "--", "."]),
+            ],
+            { cwd: state.directory },
+          )
+          if (result.code !== 0) return yield* patch(from)
+          return { hash: from, files: yield* visibles(result.text) }
         })
 
         const validHash = (hash: string) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(hash)
@@ -1124,7 +1159,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         return {
           cleanup,
           track,
+          capturar,
           patch,
+          patchHasta,
           patchEstricto,
           restore,
           restoreFiles,
@@ -1153,8 +1190,14 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       track: Effect.fn("Snapshot.track")(function* () {
         return yield* InstanceState.useEffect(state, (s) => s.track())
       }),
+      capturar: Effect.fn("Snapshot.capturar")(function* () {
+        return yield* InstanceState.useEffect(state, (s) => s.capturar())
+      }),
       patch: Effect.fn("Snapshot.patch")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.patch(hash))
+      }),
+      patchHasta: Effect.fn("Snapshot.patchHasta")(function* (from: string, captura: Captura) {
+        return yield* InstanceState.useEffect(state, (s) => s.patchHasta(from, captura))
       }),
       patchEstricto: Effect.fn("Snapshot.patchEstricto")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.patchEstricto(hash))
