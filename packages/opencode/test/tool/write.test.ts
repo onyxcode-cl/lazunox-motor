@@ -59,6 +59,22 @@ const run = Effect.fn("WriteToolTest.run")(function* (
 })
 
 describe("tool.write", () => {
+  it.instance("dice que no cambió nada cuando el archivo ya tenía ese contenido, y no lo confunde con uno nuevo o distinto", () =>
+    Effect.gen(function* () {
+      const filePath = path.join((yield* TestInstance).directory, "lista.md")
+      expect((yield* run({ filePath, content: "a\nb\n" })).metadata).not.toHaveProperty("sinCambios")
+      const igual = yield* run({ filePath, content: "a\nb\n" })
+      expect(igual.output).toContain("Nothing changed")
+      expect(igual.output).toContain("(2 lines)")
+      expect(igual.output).not.toContain("successfully")
+      expect(igual.metadata).toMatchObject({ sinCambios: true })
+      const distinto = yield* run({ filePath, content: "a\nb\nc\n" })
+      expect(distinto.output).toContain("Updated an existing file")
+      expect(distinto.metadata).not.toHaveProperty("sinCambios")
+      expect(yield* Effect.promise(() => fs.readFile(filePath, "utf-8"))).toBe("a\nb\nc\n")
+    }),
+  )
+
   describe("new file creation", () => {
     it.instance("writes content to new file", () =>
       Effect.gen(function* () {

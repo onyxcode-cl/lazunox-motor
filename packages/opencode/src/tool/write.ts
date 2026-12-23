@@ -19,6 +19,8 @@ import * as Bom from "@/util/bom"
 
 const MAX_PROJECT_DIAGNOSTICS_FILES = 5
 
+const contarLineas = (texto: string) => (texto ? texto.split("\n").length - (texto.endsWith("\n") ? 1 : 0) : 0)
+
 export const Parameters = Schema.Struct({
   content: Schema.String.annotate({ description: "The content to write to the file" }),
   filePath: Schema.String.annotate({
@@ -72,16 +74,21 @@ export const WriteTool = Tool.define(
           })
 
           yield* fs.writeWithDirs(filepath, Bom.salida(contentNew, desiredBom, source.utf16))
+          let final = contentNew
           if ((yield* format.file(filepath)) && !source.utf16) {
-            yield* Bom.syncFile(fs, filepath, desiredBom)
+            final = yield* Bom.syncFile(fs, filepath, desiredBom)
           }
+          const sinCambios = exists && final === contentOld && desiredBom === source.bom
           yield* events.publish(FileSystem.Event.Edited, { file: filepath })
           yield* events.publish(Watcher.Event.Updated, {
             file: filepath,
             event: exists ? "change" : "add",
           })
 
-          let output = exists
+          // Decir «actualizado» cuando el archivo queda igual hace que el modelo lo relea, crea que falló la escritura y la repita.
+          let output = sinCambios
+            ? `Nothing changed. The file already had exactly this content (${contarLineas(final)} lines), so writing it again has no effect. If you meant to change it, the content you sent does not include that change yet.`
+            : exists
             ? "Wrote file successfully. Updated an existing file."
             : "Wrote file successfully. Created a new file; no existing file was overwritten."
           yield* lsp.touchFile(filepath, "document")
@@ -107,6 +114,7 @@ export const WriteTool = Tool.define(
               diagnostics,
               filepath,
               exists: exists,
+              ...(sinCambios ? { sinCambios: true } : {}),
             },
             output,
           }

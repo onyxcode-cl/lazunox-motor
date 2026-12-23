@@ -212,7 +212,11 @@ export const EditTool = Tool.define(
             },
           })
 
-          let output = "Edit applied successfully."
+          // El formateador del proyecto puede deshacer el cambio. Se dice, para que no se repita la misma edición.
+          const sinCambios = contentOld === contentNew
+          let output = sinCambios
+            ? "Nothing changed. After applying the edit and formatting, the file is identical to what it was."
+            : "Edit applied successfully."
           if (unicodeTolerant)
             output +=
               "\nNote: oldString matched with typographic quotes/dashes/spaces normalized; newString was written exactly as given (the file's original characters outside the replaced span were kept)."
@@ -224,6 +228,7 @@ export const EditTool = Tool.define(
 
           return {
             metadata: {
+              ...(sinCambios ? { sinCambios: true } : {}),
               diagnostics,
               diff,
               filediff,
@@ -799,7 +804,24 @@ export function replaceDetailed(
       "Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.",
     )
   }
-  throw new Error("Found multiple matches for oldString. Provide more surrounding context to make the match unique.")
+  throw new Error(
+    "Found multiple matches for oldString. Provide more surrounding context to make the match unique." +
+      dondeCoincide(content, oldString),
+  )
+}
+
+/** Sin saber dónde están las coincidencias, el modelo prueba textos a ciegas. En archivos con líneas repetidas no acaba nunca. */
+function dondeCoincide(content: string, oldString: string) {
+  const lineas: number[] = []
+  let total = 0
+  let linea = 1
+  let desde = 0
+  for (let i = content.indexOf(oldString); i !== -1; i = content.indexOf(oldString, i + oldString.length)) {
+    for (; desde < i; desde++) if (content.charCodeAt(desde) === 10) linea++
+    if (++total <= 5) lineas.push(linea)
+  }
+  if (total < 2) return ""
+  return ` It starts at lines ${lineas.join(", ")}${total > lineas.length ? ` and ${total - lineas.length} more` : ""}. To add text at the end of the file, append it with a shell command or write the whole file including the new text.`
 }
 
 function isDisproportionateMatch(search: string, oldString: string) {

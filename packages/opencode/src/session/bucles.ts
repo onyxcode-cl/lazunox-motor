@@ -89,6 +89,51 @@ export function avisoSinCambios(msgs: readonly SessionV1.WithParts[]) {
   }
 }
 
+const MARCAS_SIN_EFECTO = { aviso: 3, corte: 8 } as const
+const CAMBIAN_ARCHIVOS = new Set(["write", "edit", "apply_patch"])
+
+/**
+ * Escrituras y ediciones seguidas que no cambiaron nada: contenido idéntico al que ya había o reemplazo que no se pudo aplicar.
+ * Leer entre medio no corta la serie, y los argumentos pueden variar. La corta cualquier cambio real, otro pedido o un resumen.
+ * Devuelve 0 si el último mensaje hizo otra cosa: el modelo ya cambió de estrategia.
+ */
+function cambiosSinEfecto(msgs: readonly SessionV1.WithParts[]) {
+  if (!activo()) return 0
+  let total = 0
+  let padre: string | undefined
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m.info.role === "user" || m.info.summary || m.info.error || (padre && m.info.parentID !== padre)) return total
+    padre = m.info.parentID
+    if (m.parts.some((p) => p.type === "patch" && p.files.length)) return total
+    for (let j = m.parts.length - 1; j >= 0; j--) {
+      const p = m.parts[j]
+      if (p.type !== "tool" || !CAMBIAN_ARCHIVOS.has(p.tool)) continue
+      const s = p.state
+      if (s.status === "error" ? !s.metadata?.interrupted && !s.metadata?.lazunoxPermisoRechazado : s.status === "completed" && s.metadata?.sinCambios === true)
+        total++
+      else return total
+    }
+    if (i === msgs.length - 1 && total === 0) return 0
+  }
+  return total
+}
+
+export function avisoSinEfecto(msgs: readonly SessionV1.WithParts[]) {
+  const veces = cambiosSinEfecto(msgs)
+  if (veces >= MARCAS_SIN_EFECTO.aviso)
+    return (
+      `Aviso del motor. Tus últimos ${veces} intentos de cambiar archivos no cambiaron nada. No repitas lo mismo. ` +
+      "Lee el archivo, compara línea por línea con lo que quieres dejar y usa otra vía. Si no puedes, explica qué falta y detente."
+    )
+}
+
+/** Tras avisarlo varias veces, seguir solo gasta la cuota de la persona. */
+export const atascado = (msgs: readonly SessionV1.WithParts[]) => cambiosSinEfecto(msgs) >= MARCAS_SIN_EFECTO.corte
+
+export const ERROR_ATASCADO =
+  "La tarea se detuvo porque el modelo repetía cambios de archivos que no tenían efecto. Lo hecho hasta aquí se conserva. Pide que continúe explicando qué falta, o prueba con otro modelo."
+
 function seRepite(pasos: readonly Paso[]) {
   for (let largo = 1; largo <= MAX_CICLO; largo++) {
     if (pasos.length !== largo * repeticionesPara(largo)) continue

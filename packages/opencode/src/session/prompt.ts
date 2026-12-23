@@ -1595,6 +1595,12 @@ const layer = Layer.effect(
           }
 
           const { user: lastUser, finished: lastFinished, tasks } = paso
+          if (lastFinished && !tasks.length && Bucles.atascado(msgs)) {
+            lastFinished.error = new NamedError.Unknown({ message: Bucles.ERROR_ATASCADO }).toObject()
+            yield* sessions.updateMessage(lastFinished)
+            yield* events.publish(Session.Event.Error, { sessionID, error: lastFinished.error })
+            break
+          }
           const freeOnly = SoloGratis.activo(msgs, lastUser.id)
           step++
           if (step === 1)
@@ -1791,7 +1797,9 @@ const layer = Layer.effect(
               yield* summary.summarize({ sessionID, messageID: lastUser.id }).pipe(Effect.ignore, Effect.forkIn(scope))
 
             const notaCiclo =
-              !isLastStep && !closeTodo && lastUser.format?.type !== "json_schema" ? Bucles.avisoSinCambios(msgs) : undefined
+              !isLastStep && !closeTodo && lastUser.format?.type !== "json_schema"
+                ? (Bucles.avisoSinEfecto(msgs) ?? Bucles.avisoSinCambios(msgs))
+                : undefined
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
             // Lazunox (6.3): contexto mínimo para ayudantes de solo lectura (apagado por defecto). Solo recorta contexto fijo;

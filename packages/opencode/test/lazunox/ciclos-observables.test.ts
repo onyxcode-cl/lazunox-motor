@@ -3,6 +3,9 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect } from "effect"
+import fs from "fs/promises"
+import path from "path"
+import { TestInstance } from "../fixture/fixture"
 import { Bucles } from "@/session/bucles"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
@@ -191,6 +194,50 @@ describe("aviso entre respuestas del modelo", () => {
       ])
       const { msgs } = yield* todasLasPartes(session.id)
       expect(JSON.stringify(msgs)).not.toContain(marca)
+    }),
+  )
+
+  const escribir = "Tus últimos"
+  it.instance("reescribir lo mismo y releerlo se avisa a la tercera y se corta a la octava, sin perder el archivo", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { session, prompt } = yield* sesionConPeticion("Añade tres líneas")
+      const filePath = path.join((yield* TestInstance).directory, "auditoria.md")
+      yield* Effect.promise(() => fs.writeFile(filePath, "Norte\nSur\n"))
+      for (let n = 0; n < 12; n++) {
+        yield* llm.tool("write", { filePath, content: "Norte\nSur\n" })
+        yield* llm.tool("read", { filePath })
+      }
+      yield* prompt.loop({ sessionID: session.id })
+      const entradas = (yield* llm.inputs).filter((i) => ((i as { tools?: unknown[] }).tools ?? []).length)
+      const avisos = entradas.map((i) => JSON.stringify(i.messages).includes(escribir))
+      // Pasos impares: escritura. El aviso sale en la petición que sigue a la tercera escritura sin efecto.
+      expect(avisos.indexOf(true)).toBe(5)
+      expect(entradas).toHaveLength(15)
+      const { msgs } = yield* todasLasPartes(session.id)
+      expect(JSON.stringify(msgs.at(-1)!.info)).toContain("La tarea se detuvo")
+      expect(JSON.stringify(msgs)).not.toContain(escribir)
+      expect(yield* Effect.promise(() => fs.readFile(filePath, "utf-8"))).toBe("Norte\nSur\n")
+    }),
+  )
+
+  it.instance("un cambio real entre escrituras iguales reinicia la cuenta", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { session, prompt } = yield* sesionConPeticion("Alterna")
+      const filePath = path.join((yield* TestInstance).directory, "nota.md")
+      yield* Effect.promise(() => fs.writeFile(filePath, "0"))
+      for (let n = 1; n <= 5; n++) {
+        yield* llm.tool("write", { filePath, content: String(n) })
+        yield* llm.tool("write", { filePath, content: String(n) })
+        yield* llm.tool("write", { filePath, content: String(n) })
+      }
+      yield* llm.text("Fin")
+      yield* prompt.loop({ sessionID: session.id })
+      expect(JSON.stringify(yield* llm.inputs)).not.toContain(escribir)
+      const { msgs } = yield* todasLasPartes(session.id)
+      expect(JSON.stringify(msgs)).not.toContain("La tarea se detuvo")
+      expect(yield* Effect.promise(() => fs.readFile(filePath, "utf-8"))).toBe("5")
     }),
   )
 })

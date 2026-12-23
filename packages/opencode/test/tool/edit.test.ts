@@ -208,6 +208,17 @@ describe("tool.edit", () => {
       }),
     )
 
+    it.instance("dice en qué líneas coincide un texto repetido y cómo añadir al final", () =>
+      Effect.gen(function* () {
+        const filepath = path.join((yield* TestInstance).directory, "auditoria.md")
+        yield* put(filepath, "Norte\nSur\n".repeat(8))
+        const { message } = yield* fail({ filePath: filepath, oldString: "Sur\n", newString: "Sur\nEste\n" })
+        expect(message).toContain("Found multiple matches")
+        expect(message).toContain("lines 2, 4, 6, 8, 10 and 3 more")
+        expect(message).toContain("end of the file")
+      }),
+    )
+
     it.instance("rejects loose block-anchor matches and leaves content unchanged", () =>
       Effect.gen(function* () {
         const test = yield* TestInstance
