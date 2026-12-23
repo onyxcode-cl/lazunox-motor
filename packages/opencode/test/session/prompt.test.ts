@@ -54,6 +54,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
+import { Continuidad } from "../../src/session/continuidad"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -1192,6 +1193,8 @@ for (const tail of [undefined, 0])
           `${text} was not saved`,
         )
       const gate = Promise.withResolvers<void>()
+      // The first request already ran the same listing ALFA asks for: that is not ALFA (or BETA) going in circles.
+      yield* llm.push(reply().tool("glob", { pattern: "*.txt" }))
       yield* llm.push(reply().text("History").usage({ input: 95_000, output: 50 }).stop())
       yield* send("INTRO-611")
       yield* llm.text("Summary one")
@@ -1200,7 +1203,7 @@ for (const tail of [undefined, 0])
       yield* llm.push(reply().tool("glob", { pattern: "*.md" }))
       yield* llm.text("Done")
       const first = yield* send("ALFA-612").pipe(Effect.forkChild)
-      yield* awaitWithTimeout(llm.wait(3), "ALFA never reached the model", "10 seconds")
+      yield* awaitWithTimeout(llm.wait(4), "ALFA never reached the model", "10 seconds")
       const second = yield* send("BETA-613").pipe(Effect.forkChild)
       yield* saved("BETA-613")
       const third = yield* send("GAMMA-614").pipe(Effect.forkChild)
@@ -1208,9 +1211,9 @@ for (const tail of [undefined, 0])
       gate.resolve()
       yield* Effect.all([Fiber.join(first), Fiber.join(second), Fiber.join(third)])
       const hits = yield* llm.hits
-      expect(hits).toHaveLength(6)
+      expect(hits).toHaveLength(7)
       // Nothing was started for BETA and GAMMA: both reach the model word for word, in order, and ALFA is not sent as the new request.
-      for (const hit of hits.slice(4)) {
+      for (const hit of hits.slice(5)) {
         const users = (hit.body.messages as { role: string }[]).filter((m) => m.role === "user")
         const last = JSON.stringify(users.at(-1))
         expect(last).toMatch(/BETA-613\\n\\nGAMMA-614"/)
@@ -1219,7 +1222,8 @@ for (const tail of [undefined, 0])
     }),
   )
 
-it.instance("repeating a listing because the person asks again is not a loop, but repeating it alone still is", () =>
+for (const messageID of [undefined, MessageID.make("msg_z_user")])
+  it.instance(`repeating a listing because the person asks again is not a loop, but repeating it alone still is, id ${messageID ?? "own"}`, () =>
   Effect.gen(function* () {
     const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true } }))
     const prompt = yield* SessionPrompt.Service
@@ -1229,8 +1233,8 @@ it.instance("repeating a listing because the person asks again is not a loop, bu
       permission: [{ permission: "glob", pattern: "*", action: "allow" }],
     })
     yield* writeText(path.join(dir, "again-621.txt"), "probe")
-    const send = (text: string) =>
-      prompt.prompt({ sessionID: id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    const send = (text: string, messageID?: MessageID) =>
+      prompt.prompt({ sessionID: id, messageID, model: ref, agent: "build", parts: [{ type: "text", text }] })
     const full = { input: 95_000, output: 50 }
     yield* llm.push(reply().tool("glob", { pattern: "*.txt" }))
     yield* llm.push(reply().text("Listed").usage(full).stop())
@@ -1239,7 +1243,7 @@ it.instance("repeating a listing because the person asks again is not a loop, bu
     yield* llm.push(reply().tool("glob", { pattern: "*.txt" }).usage(full))
     yield* llm.text("Summary 623")
     yield* llm.text("Listed again")
-    const again = yield* send("List the txt files again, I added one")
+    const again = yield* send("List the txt files again, I added one", messageID)
     expect(again.info.role === "assistant" && again.info.error).toBeFalsy()
     expect(JSON.stringify(again.parts)).toContain("Listed again")
     expect(yield* llm.hits).toHaveLength(6)
@@ -1252,6 +1256,37 @@ it.instance("repeating a listing because the person asks again is not a loop, bu
     const stuck = yield* send("List them once more")
     expect(stuck.info.role === "assistant" ? JSON.stringify(stuck.info.error) : "").toContain("no avanza")
     expect(yield* llm.hits).toHaveLength(9)
+  }),
+)
+
+it.instance("a request resent automatically after each summary still stops when it never fits", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true, tail_turns: 0 } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id } = yield* sessions.create({
+      title: "Never fits",
+      permission: [{ permission: "glob", pattern: "*", action: "allow" }],
+    })
+    yield* writeText(path.join(dir, "fits-641.txt"), "probe")
+    const send = (text: string) =>
+      prompt.prompt({ sessionID: id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    yield* llm.push(reply().tool("glob", { pattern: "*.txt" }))
+    yield* llm.text("Listed")
+    yield* send("List the txt files")
+    for (let i = 0; i < 8; i++) {
+      yield* llm.error(413, { error: { message: "request entity too large" } })
+      yield* llm.text(`Summary 64${i}`)
+    }
+    const result = yield* send("HUGE-642")
+    expect(result.info.role === "assistant" ? JSON.stringify(result.info.error) : "").toContain("no avanza")
+    const rows = yield* sessions.messages({ sessionID: id })
+    const marks = rows.flatMap((m) => m.parts).filter((p) => p.type === "compaction")
+    expect(marks.length).toBeLessThanOrEqual(2)
+    // Every copy keeps the identity of what the person wrote.
+    const copies = rows.filter((m) => m.info.role === "user" && JSON.stringify(m.parts).includes("HUGE-642"))
+    expect(copies.length).toBeGreaterThan(1)
+    expect(new Set(copies.map(Continuidad.identidad)).size).toBe(1)
   }),
 )
 

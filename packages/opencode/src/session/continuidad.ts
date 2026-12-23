@@ -35,6 +35,18 @@ export function reanudacion(m: SessionV1.WithParts) {
   )
 }
 
+/** Marca, en la copia que se reenvía tras un resumen, del mensaje que escribió la persona. */
+export const ORIGINAL = "lazunox_pedido_original"
+
+/** Un pedido y sus reenvíos automáticos son el mismo pedido aunque cada copia tenga su propio id. */
+export function identidad(m: SessionV1.WithParts): string {
+  for (const p of m.parts) {
+    const original = p.type === "text" && p.synthetic ? p.metadata?.[ORIGINAL] : undefined
+    if (typeof original === "string") return original
+  }
+  return m.info.id
+}
+
 const trabajo = (m: SessionV1.WithParts) =>
   m.info.role === "assistant" &&
   !m.info.summary &&
@@ -48,7 +60,9 @@ const trabajo = (m: SessionV1.WithParts) =>
 export function sinEmpezar(msgs: SessionV1.WithParts[], reanudacion: SessionV1.WithParts["info"]["id"]) {
   const hasta = msgs.findIndex((m) => m.info.id === reanudacion)
   const previos = hasta < 0 ? msgs : msgs.slice(0, hasta)
-  return previos.slice(previos.findLastIndex(trabajo) + 1).filter(pedidoReal)
+  const nuevos = previos.slice(previos.findLastIndex(trabajo) + 1).filter(pedidoReal)
+  // De un pedido y su reenvío queda solo la copia, que es la última.
+  return nuevos.filter((m, i) => !nuevos.slice(i + 1).some((n) => identidad(n) === identidad(m)))
 }
 
 /** Para leer el historial guardado de lo más nuevo a lo más viejo: basta con llegar al último pedido y a lo que haya sin empezar antes de él. */

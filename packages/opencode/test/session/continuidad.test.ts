@@ -43,6 +43,14 @@ describe("pedidos sin empezar al reanudar tras un resumen", () => {
     const h = [pide("1", "A"), hace("2"), pide("3", "B"), resume("4"), sigue("5"), hace("6"), resume("7"), sigue("8")]
     expect(nuevos(h, "8")).toEqual([])
   })
+  test("un pedido y su reenvío automático cuentan una sola vez", () => {
+    const copia = m("4", "user", [texto("", { synthetic: true, metadata: { [Continuidad.ORIGINAL]: "2" } }), texto("B")])
+    const h = [hace("1"), pide("2", "B"), resume("3"), copia, pide("5", "C"), resume("6"), sigue("7")]
+    expect(nuevos(h, "7")).toEqual(["4", "5"])
+  })
+  test("el orden es el de llegada, no el de los ids", () => {
+    expect(nuevos([pide("m5", "A"), hace("m6"), pide("z9", "B"), resume("m7"), sigue("m8")], "m8")).toEqual(["z9"])
+  })
   test("juntos, sin mezclar los de otro agente o proveedor", () => {
     const otro = { agent: "plan" }
     expect(Continuidad.referencias([pide("1", "A"), pide("2", "B", otro), pide("3", "C")])?.texto).toBe("A\n\nC")

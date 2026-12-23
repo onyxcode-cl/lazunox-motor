@@ -114,16 +114,23 @@ const COMPACTACION_SIN_PROGRESO =
   "La compactación automática no avanza: después del resumen se repitieron las mismas acciones y el contexto volvió a llenarse. Se detuvo para no gastar cuota ni repetir herramientas. Reformula el pedido, divídelo o usa un modelo con más contexto."
 
 /**
- * Herramientas (nombre y entrada) que el asistente pidió después del último resumen visible. Las del pedido en curso se firman con él: repetir
- * porque la persona lo pide otra vez no es un bucle. Si aún no tiene ninguna, cuentan las anteriores, con una firma que no se confunde.
+ * Firma de lo que hizo el asistente después del último resumen visible: herramientas (nombre y entrada) junto al pedido al que sirven. Repetir
+ * porque la persona lo pide otra vez no es un bucle. Un reenvío automático conserva la identidad del pedido, así que no lo disimula.
+ * `recientes` es el historial guardado desde el último pedido. El dueño de una acción sale de su mensaje padre: los ids los puede poner el
+ * cliente y no siempre siguen el orden de llegada.
  */
-function accionesTrasResumen(msgs: SessionV1.WithParts[], pedido?: MessageID) {
+function accionesTrasResumen(msgs: SessionV1.WithParts[], recientes: SessionV1.WithParts[]) {
+  const pedido = recientes.find(Continuidad.pedidoReal)
+  const turnos = new Set<string>(recientes.flatMap((m) => (m.info.role === "user" ? [m.info.id] : [])))
   const desde = msgs.findLastIndex((m) => m.info.role === "assistant" && m.info.summary === true)
-  const acciones = (ms: SessionV1.WithParts[]) =>
-    ms.flatMap((m) => m.parts.flatMap((p) => (p.type === "tool" ? [[p.tool, p.state.input]] : [])))
-  const todas = msgs.slice(desde + 1).filter((m) => m.info.role === "assistant")
-  const propias = pedido ? acciones(todas.filter((m) => m.info.id > pedido)) : []
-  return JSON.stringify(propias.length ? [pedido, propias] : ["previas", acciones(todas)])
+  const acciones = (propias: boolean) =>
+    msgs
+      .slice(desde + 1)
+      .filter((m) => m.info.role === "assistant" && (!propias || turnos.has(m.info.parentID)))
+      .flatMap((m) => m.parts.flatMap((p) => (p.type === "tool" ? [[p.tool, p.state.input]] : [])))
+  const propias = acciones(true)
+  // Sin acciones propias cuentan las visibles, con otra etiqueta: sirven para notar que ni resumiendo cabe el pedido.
+  return JSON.stringify([pedido && Continuidad.identidad(pedido), propias.length > 0, propias.length ? propias : acciones(false)])
 }
 
 function mcpResourceBase64Size(value: string) {
@@ -1553,12 +1560,12 @@ const layer = Layer.effect(
         // Acciones del asistente desde el último resumen cuando se pidió la compactación automática anterior de este bucle.
         let firmaCompactada: string | undefined
         const sinProgreso = Effect.fn("SessionPrompt.sinProgreso")(function* (assistant: SessionV1.Assistant) {
-          const pedido = (yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
+          const recientes = yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
             Effect.provideService(Database.Service, database),
-          )).findLast(Continuidad.pedidoReal)
+          )
           const firma = accionesTrasResumen(
             yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)),
-            pedido?.info.id,
+            recientes.toReversed(),
           )
           if (firma !== firmaCompactada) {
             firmaCompactada = firma

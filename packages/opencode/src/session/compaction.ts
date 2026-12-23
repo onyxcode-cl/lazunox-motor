@@ -852,7 +852,7 @@ const layer = Layer.effect(
         const base = SoloGratis.marcador()
         yield* session.updatePart({
           ...base,
-          metadata: { ...(freeOnly ? base.metadata : {}), [REENVIO]: userMessage.id },
+          metadata: { ...(freeOnly ? base.metadata : {}), [REENVIO]: userMessage.id, [Continuidad.ORIGINAL]: Continuidad.identidad(pedido) },
           id: PartID.ascending(),
           sessionID: input.sessionID,
           messageID: copia.id,
