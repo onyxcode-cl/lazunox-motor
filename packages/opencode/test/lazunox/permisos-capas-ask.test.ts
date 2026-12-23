@@ -7,7 +7,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Permission } from "../../src/permission"
 import { InstanceBootstrap } from "../../src/project/bootstrap"
 import { InstanceStore } from "../../src/project/instance-store"
-import { testEffect } from "../lib/effect"
+import { testEffect, pollWithTimeout } from "../lib/effect"
 import { SessionID } from "../../src/session/schema"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -58,13 +58,19 @@ it.instance(
         const hija = [r("*", "*", "allow")]
         const p = yield* Permission.Service
         const fiber = yield* pedir({ ruleset: hija, piso: [], padre: [r("bash", "*", "ask")] }).pipe(Effect.forkScoped)
-        yield* Effect.sleep("50 millis")
+        yield* pollWithTimeout(
+          p.list().pipe(Effect.map((x) => (x.length > 0 ? x : undefined))),
+          "la pregunta no apareció",
+        )
         expect((yield* p.list()).length).toBe(1)
         yield* Effect.forEach(yield* p.list(), (x) => p.reply({ requestID: x.id, reply: "reject" }))
         yield* Fiber.join(fiber).pipe(Effect.exit)
         // el padre permite y la hija pregunta: manda la hija
         const fiber2 = yield* pedir({ ruleset: [r("*", "*", "ask")], piso: [], padre: [r("bash", "*", "allow")] }).pipe(Effect.forkScoped)
-        yield* Effect.sleep("50 millis")
+        yield* pollWithTimeout(
+          p.list().pipe(Effect.map((x) => (x.length > 0 ? x : undefined))),
+          "la pregunta no apareció",
+        )
         expect((yield* p.list()).length).toBe(1)
         yield* Effect.forEach(yield* p.list(), (x) => p.reply({ requestID: x.id, reply: "reject" }))
         yield* Fiber.join(fiber2).pipe(Effect.exit)
