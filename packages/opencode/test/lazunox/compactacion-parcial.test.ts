@@ -1,3 +1,4 @@
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { describe, expect } from "bun:test"
 import { Effect, Exit } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -34,6 +35,10 @@ const sesionConCuatroTurnos = (relleno = "") =>
     return { session, u }
   })
 
+const esCita = (p: SessionV1.Part) => p.type === "text" && p.synthetic === true && p.metadata?.lazunoxPedidos !== undefined
+const citas = (msgs: SessionV1.WithParts[]) =>
+  msgs.flatMap((m) => m.parts.flatMap((p) => (p.type === "text" && esCita(p) ? [p.metadata!.lazunoxPedidos] : [])))
+
 describe("compactar hasta aquí (upTo)", () => {
   itCompaction.instance(
     "resume exactamente lo anterior a upTo y conserva la cola intacta, sin llamar a select",
@@ -63,12 +68,14 @@ describe("compactar hasta aquí (upTo)", () => {
 
         // Lo que verá el modelo después: [compaction, resumen, u3, a3, u4, a4] (la cola íntegra y en orden).
         const visibles = yield* MessageV2.filterCompactedEffect(session.id)
-        const texto = visibles.map((m) => m.parts.map((p) => (p.type === "text" ? p.text : p.type)).join("|"))
+        const texto = visibles.map((m) => m.parts.filter((p) => !esCita(p)).map((p) => (p.type === "text" ? p.text : p.type)).join("|"))
         expect(visibles[0]!.info.id).toBe(parent.info.id)
         expect(texto[1]).toContain("RESUMEN-PARCIAL")
         expect(texto.slice(2).join("\n")).toContain("TURNO-3")
         expect(texto.slice(2).join("\n")).toContain("RESPUESTA-4")
         expect(texto.join("\n")).not.toContain("TURNO-1")
+        // De lo resumido quedan citados el primer pedido y el último, nunca sus respuestas.
+        expect(citas(visibles)).toEqual([["TURNO-1 ", "TURNO-2 "]])
       }).pipe(withCompaction({ llm: stub.llmLayer }))
     },
     { git: true },
@@ -204,10 +211,13 @@ describe("compactar hasta aquí (upTo)", () => {
         expect(segundo).toContain("RESUMEN-UNO")
         expect(segundo).toContain("TURNO-2")
         expect(segundo).not.toContain("TURNO-3")
-        const vistos = (yield* MessageV2.filterCompactedEffect(session.id)).map((m) => m.parts.map((p) => (p.type === "text" ? p.text : "")).join(" ")).join("\n")
+        const finales = yield* MessageV2.filterCompactedEffect(session.id)
+        const vistos = finales.map((m) => m.parts.map((p) => (p.type === "text" && !esCita(p) ? p.text : "")).join(" ")).join("\n")
         expect(vistos).toContain("RESUMEN-DOS")
         expect(vistos).toContain("TURNO-3")
         expect(vistos).not.toContain("TURNO-1")
+        // Sin correcciones, las citas no se acumulan de una compactación a otra.
+        expect(citas(finales)).toEqual([["TURNO-1 ", "TURNO-2 "]])
       }).pipe(withCompaction({ llm: stub.llmLayer }))
     },
     { git: true },

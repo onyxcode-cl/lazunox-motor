@@ -345,8 +345,10 @@ describe("reinyección <contexto-vigente> tras compactar", () => {
         expect(finales.map((m) => m.info.id)).not.toContain(antiguo.id)
         const resumenes = (yield* sessions.messages({ sessionID: session.id }))
           .filter((m) => m.info.role === "assistant" && m.info.summary)
-          .flatMap((m) => m.parts.filter((p) => p.type === "text").map((p) => p.text))
-        expect(resumenes).toEqual(["RESUMEN", "RESUMEN"])
+          .flatMap((m) => m.parts.filter((p) => p.type === "text"))
+        // El campo no aparece ni en los resúmenes ni en las citas de la persona que los acompañan.
+        expect(resumenes.filter((p) => !p.metadata?.lazunoxPedidos).map((p) => p.text)).toEqual(["RESUMEN", "RESUMEN"])
+        expect(JSON.stringify(resumenes)).not.toContain("verificacion-v25")
         const peticion = JSON.stringify(yield* MessageV2.toModelMessagesEffect(finales, modelo))
         expect(peticion.split("<contexto-vigente>").length - 1).toBe(1)
         expect(peticion.split("echo verificacion-v25").length - 1).toBe(1)

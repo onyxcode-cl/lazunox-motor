@@ -5,7 +5,7 @@ import { SessionCompaction } from "@/session/compaction"
 import { MessageV2 } from "@/session/message-v2"
 import { Session } from "@/session/session"
 import { PartID, type SessionID } from "@/session/schema"
-import { assistantMsg, cfg, itCompaction, llm, plano, ref, reply, userMsg, withCompaction } from "./compactacion-util"
+import { assistantMsg, cfg, createModel, itCompaction, llm, plano, ref, reply, userMsg, withCompaction } from "./compactacion-util"
 
 const rules = {
   system: "Conservar las rutas elegidas por el usuario",
@@ -160,6 +160,23 @@ itCompaction.instance("la cola no duplica la solicitud al reintentar un turno si
     expect(messages.at(-1)?.info).toMatchObject(persisted)
     expect(plano(model.peticiones[0])).toContain("Paso previo")
   }).pipe(withCompaction({ llm: model.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 2_000 }) }))
+})
+
+itCompaction.instance("un pedido inicial corriente sobrevive a un resumen que lo omite y a los mensajes siguientes", () => {
+  const model = llm()
+  for (let i = 0; i < 2; i++) model.push(reply("Todo en curso."))
+  return Effect.gen(function* () {
+    const session = yield* Session.Service
+    const { id } = yield* session.create({})
+    yield* userMsg(id, "Prepara el catálogo de aves de Chiloé en catalogo.md")
+    const visto = plano(yield* MessageV2.toModelMessagesEffect(yield* compact(id), createModel({ context: 100_000, output: 32_000 })))
+    expect(visto).toContain("catálogo de aves de Chiloé")
+    // Llega otro mensaje y se vuelve a compactar: el objetivo sigue ahí, una sola vez.
+    yield* userMsg(id, "Agrega el chucao")
+    const despues = plano(yield* MessageV2.toModelMessagesEffect(yield* compact(id), createModel({ context: 100_000, output: 32_000 })))
+    expect(despues.split("catálogo de aves de Chiloé")).toHaveLength(2)
+    expect(despues).toContain("Agrega el chucao")
+  }).pipe(withCompaction({ llm: model.llmLayer, config: cfg({ tail_turns: 0 }) }))
 })
 
 itCompaction.instance("tres resúmenes conservan los cambios humanos sin elevar una autorización de herramienta", () => {

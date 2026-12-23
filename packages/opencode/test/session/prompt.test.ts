@@ -3555,7 +3555,11 @@ it.instance(
       expect(result.parts.some((p) => p.type === "text" && p.text === "order verified")).toBe(true)
       const rows = yield* sessions.messages({ sessionID: chat.id })
       const parts = rows.flatMap((m) => m.parts)
-      expect(parts.filter((p) => p.type === "text" && p.text.includes(goal))).toHaveLength(1)
+      // The request is stored once. Each summary keeps one bounded quote of it, and a request carries only the latest quote.
+      const quotes = parts.filter((p) => p.type === "text" && !!p.metadata?.lazunoxPedidos)
+      expect(quotes).toHaveLength(cycles)
+      expect(parts.filter((p) => p.type === "text" && !quotes.includes(p) && p.text.includes(goal))).toHaveLength(1)
+      expect(JSON.stringify((yield* llm.hits).at(-1)!.body.messages).split("Citas de la persona")).toHaveLength(2)
       const markers = parts.filter((p) => p.type === "compaction")
       expect(markers).toHaveLength(cycles)
       expect(markers.every((p) => p.auto && !p.overflow && !p.tail_start_id)).toBe(true)

@@ -182,13 +182,13 @@ export function citas(
 ) {
   const parte = previo?.parts.find((p) => p.type === "text" && p.synthetic && p.metadata?.lazunoxPedidos)
   const antes: unknown = parte?.type === "text" ? parte.metadata?.lazunoxPedidos : undefined
-  const todos = [
-    ...(Array.isArray(antes) ? antes.filter((s): s is string => typeof s === "string") : []),
-    ...nuevos.map(humano).filter(Boolean),
-  ]
+  const previas = Array.isArray(antes) ? antes.filter((s): s is string => typeof s === "string") : []
+  const todos = [...previas, ...nuevos.map(humano).filter(Boolean)]
   // Un pedido repetido («continúa», la misma pregunta) vale por el último: sus copias ocupaban el espacio de las correcciones.
-  const pedidos = todos.filter((p, i) => i === 0 || !todos.slice(i + 1).some((q) => mismoPedido(p, q)))
-  if (!recortado && !parte && !pedidos.some((p) => correccion.test(p))) return []
+  const unicos = todos.filter((p, i) => i === 0 || !todos.slice(i + 1).some((q) => mismoPedido(p, q)))
+  // Sin recortes ni correcciones bastan el primero, que fija el objetivo, y el último: un modelo modesto puede omitirlos al resumir.
+  const bastan = !recortado && previas.length <= 2 && !unicos.some((p) => correccion.test(p))
+  const pedidos = bastan ? unicos.filter((_, i) => i === 0 || i === unicos.length - 1) : unicos
   if (!pedidos.length) return []
   const elegidos = new Map<number, string>()
   let libre = Math.min(4000, max)
