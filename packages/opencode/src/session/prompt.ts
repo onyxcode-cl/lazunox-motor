@@ -67,6 +67,7 @@ import { Bucles } from "./bucles"
 import { proximaEntrada } from "./proxima-entrada"
 import { Continuidad } from "./continuidad"
 import { SoloGratis } from "./solo-gratis"
+import { Afirmaciones } from "./afirmaciones"
 import { EvidenciaTurno } from "./evidencia-turno"
 import { Todo } from "./todo"
 import { finalTitle, tituloBreve } from "./title"
@@ -1526,6 +1527,15 @@ const layer = Layer.effect(
       if (sinGancho || rechazo) return { seguir: false, detener: true }
       if ((obj && Objetivo.obtener(id) !== obj) || Presupuesto.estaAgotado(id, session.metadata))
         return { seguir: false }
+      // Lazunox: la respuesta afirma una comprobación que no se hizo en este pedido. Un solo turno para hacerla o corregir lo dicho.
+      // Con objetivo decide su propio revisor; un ayudante responde a quien lo llamó.
+      if (!obj && session.parentID === undefined && cierre.assistant.finish === "stop" && Afirmaciones.activo()) {
+        const aviso = Afirmaciones.aviso(historial, cierre.parts)
+        if (aviso) {
+          yield* mensajeSintetico(sessionID, lastUser, aviso, { [Afirmaciones.MARCA]: "aviso" })
+          return { seguir: true, ganchos }
+        }
+      }
       if (ganchos >= MAX_CONTINUACIONES_GANCHO) return { seguir: false }
       const salida = yield* plugin.trigger(
         "experimental.session.stop",
