@@ -2,25 +2,32 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { test, expect } from "bun:test"
 import os from "os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { SiempreDisco } from "@/permission/siempre-disco"
 import { ShellAnalysis } from "@opencode-ai/core/permission/shell-analysis"
 import { provideInstance } from "../fixture/fixture"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { Npm } from "@opencode-ai/core/npm"
 import { Permission } from "../../src/permission"
+import { Plugin } from "../../src/plugin"
 import { InstanceBootstrap } from "../../src/project/bootstrap"
 import { InstanceStore } from "../../src/project/instance-store"
 import { TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { NpmTest } from "../fake/npm"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 
 const noopBootstrap = Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))
 const env = AppNodeBuilder.build(
-  LayerNode.group([Permission.node, EventV2Bridge.node, CrossSpawnSpawner.node, InstanceStore.node]),
-  [[InstanceStore.bootstrapNode, noopBootstrap]],
+  LayerNode.group([Permission.node, Plugin.node, EventV2Bridge.node, CrossSpawnSpawner.node, InstanceStore.node]),
+  [
+    [InstanceStore.bootstrapNode, noopBootstrap],
+    [Npm.node, NpmTest.noop],
+  ],
 )
 const it = testEffect(env)
 
@@ -39,6 +46,9 @@ const rejectAll = (message?: string) =>
 const waitForPending = (count: number) =>
   Effect.gen(function* () {
     const permission = yield* Permission.Service
+    // El motor carga los complementos al abrir la carpeta, antes de cualquier permiso; aquí el arranque está simulado y los carga el
+    // primer `ask`. Se espera esa carga aparte para que el segundo de plazo mida solo cuánto tarda en aparecer el permiso.
+    yield* (yield* Plugin.Service).init()
     return yield* Effect.gen(function* () {
       while (true) {
         const list = yield* permission.list()
@@ -1253,6 +1263,50 @@ it.instance(
     }),
   { git: true },
 )
+
+const conComplementoLento = <A, E, R>(ms: number, self: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    const file = path.join(directory, "lento.ts")
+    yield* Effect.promise(async () => {
+      await Bun.write(file, `export default async () => { await Bun.sleep(${ms}); return {} }\n`)
+      await Bun.write(path.join(directory, "opencode.json"), JSON.stringify({ plugin: [pathToFileURL(file).href] }))
+    })
+    return yield* self
+  })
+
+for (const action of ["ask", "deny"] as const) {
+  it.instance(`un complemento lento retrasa el permiso sin perderlo ni concederlo (${action})`, () =>
+    conComplementoLento(
+      1500,
+      Effect.gen(function* () {
+        const permission = yield* Permission.Service
+        const fiber = yield* permission
+          .ask({
+            sessionID: SessionID.make("ses_complemento_lento"),
+            permission: "bash",
+            patterns: ["ls"],
+            always: [],
+            metadata: {},
+            ruleset: [{ permission: "bash", pattern: "*", action }],
+          })
+          .pipe(Effect.forkScoped)
+        yield* Effect.sleep("300 millis")
+        expect(yield* permission.list()).toEqual([])
+        expect(fiber.pollUnsafe()).toBeUndefined()
+        if (action === "deny") {
+          expect(yield* fail(Fiber.join(fiber))).toBeInstanceOf(PermissionV1.DeniedError)
+          expect(yield* permission.list()).toEqual([])
+          return
+        }
+        const pending = (yield* waitForPending(1))[0]!
+        expect(fiber.pollUnsafe()).toBeUndefined()
+        yield* permission.reply({ requestID: pending.id, reply: "reject" })
+        expect(yield* fail(Fiber.join(fiber))).toBeInstanceOf(PermissionV1.CorrectedError)
+      }),
+    ),
+  )
+}
 
 it.live("V29 migrates folder rules to their project and shares them across subdirectories", () =>
   Effect.gen(function* () {
