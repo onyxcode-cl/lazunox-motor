@@ -92,7 +92,8 @@ const layer = Layer.effect(
         const add = input.add ?? []
         // Lazunox: sin auditoría de npm. Nadie lee su informe y, si hay un aviso sobre un paquete con miles de versiones publicadas
         // (como `@opencode-ai/plugin`), compararlas todas bloquea el motor y consume más de 20 GB.
-        const npmOptions = { ...(yield* NpmConfig.load(input.dir)), audit: false }
+        const cancelar = new AbortController()
+        const npmOptions = { ...(yield* NpmConfig.load(input.dir)), audit: false, signal: cancelar.signal }
         const arborist = new Arborist({
           ...npmOptions,
           path: input.dir,
@@ -101,21 +102,33 @@ const layer = Layer.effect(
           savePrefix: "",
           ignoreScripts: true,
         })
-        return yield* Effect.tryPromise({
-          try: () =>
+        // Lazunox: interrumpir la fibra no detiene a npm. Seguía descargando sin dueño, con el candado ya libre, y volvía a crear una
+        // carpeta recién borrada. Se corta la descarga y se espera a que npm deshaga lo suyo antes de soltar el candado.
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
             arborist.reify({
               ...npmOptions,
               add,
               save: true,
               saveType: "prod",
             }),
-          catch: (cause) =>
-            new InstallFailedError({
-              cause,
-              add,
-              dir: input.dir,
+          ),
+          (trabajo) =>
+            Effect.tryPromise({
+              try: () => trabajo,
+              catch: (cause) =>
+                new InstallFailedError({
+                  cause,
+                  add,
+                  dir: input.dir,
+                }),
             }),
-        }) as Effect.Effect<ArboristTree, InstallFailedError>
+          (trabajo) =>
+            Effect.promise(() => {
+              cancelar.abort()
+              return Promise.allSettled([trabajo])
+            }),
+        ) as Effect.Effect<ArboristTree, InstallFailedError>
       }).pipe(
         Effect.withSpan("Npm.reify", {
           attributes: input,

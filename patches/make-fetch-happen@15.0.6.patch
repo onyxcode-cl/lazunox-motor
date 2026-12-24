@@ -1,0 +1,51 @@
+diff --git a/lib/index.js b/lib/index.js
+index 2f12e8e..dfb4ae5 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -6,6 +6,11 @@ const fetch = require('./fetch.js')
+ const makeFetchHappen = (url, opts) => {
+   const options = configureOptions(opts)
+ 
++  // cached responses never reach the network, so check here too
++  if (options.signal?.aborted) {
++    return Promise.reject(options.signal.reason)
++  }
++
+   const request = new Request(url, options)
+   return fetch(request, options)
+ }
+diff --git a/lib/remote.js b/lib/remote.js
+index 0617596..90b1782 100644
+--- a/lib/remote.js
++++ b/lib/remote.js
+@@ -54,7 +54,18 @@ const remoteFetch = (request, options) => {
+     redirect: 'manual',
+   }
+ 
+-  return promiseRetry(async (retryHandler, attemptNum) => {
++  // An aborted request is not a network failure: do not retry it, and do not
++  // sit out a pending backoff either.
++  const { signal } = _opts
++  const aborted = signal && new Promise((_, reject) => {
++    const abort = () => reject(signal.reason)
++    if (signal.aborted) {
++      return abort()
++    }
++    signal.addEventListener('abort', abort, { once: true })
++  })
++
++  const attempts = promiseRetry(async (retryHandler, attemptNum) => {
+     const req = new fetch.Request(request, _opts)
+     const url = cleanUrl(req.url)
+     try {
+@@ -121,7 +132,9 @@ const remoteFetch = (request, options) => {
+       log.http('fetch', `${req.method} ${url} attempt ${attemptNum} failed with ${err.code}`)
+       return retryHandler(err)
+     }
+-  }, options.retry).catch((err) => {
++  }, options.retry)
++
++  return (aborted ? Promise.race([attempts, aborted]) : attempts).catch((err) => {
+     // don't reject for http errors, just return them
+     if (err.status >= 400 && err.type !== 'system') {
+       return err

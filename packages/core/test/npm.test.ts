@@ -2,7 +2,7 @@ import fs from "fs/promises"
 import path from "path"
 import { pathToFileURL } from "url"
 import { describe, expect, test } from "bun:test"
-import { Effect, Option } from "effect"
+import { Effect, Fiber, Option } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Global } from "@opencode-ai/core/global"
 import { Npm } from "@opencode-ai/core/npm"
@@ -205,5 +205,132 @@ describe("Npm.install", () => {
     await expect(fs.stat(path.join(dir, "node_modules", "acme-dep", "package.json"))).resolves.toBeDefined()
     expect(requests).toContain("/acme.tgz")
     expect(requests.filter((item) => item.includes("/security/"))).toEqual([])
+  })
+
+  // Interrumpir a quien pidió la instalación tiene que detener npm. Antes seguía sin dueño y volvía a crear carpetas ya borradas.
+  describe("cancelar", () => {
+    /** Registro local con un paquete. `retener` decide qué peticiones se quedan sin respuesta hasta `soltar`. */
+    const registro = async (raiz: string, retener: (ruta: string) => boolean, aMedias = false) => {
+      await writePackage(path.join(raiz, "acme", "package"), { name: "acme" })
+      const tar = Bun.spawn(["tar", "-czf", path.join(raiz, "acme.tgz"), "-C", path.join(raiz, "acme"), "package"])
+      expect(await tar.exited).toBe(0)
+      const llegada = Promise.withResolvers<void>()
+      const puerta = Promise.withResolvers<void>()
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url)
+          if (retener(url.pathname)) {
+            llegada.resolve()
+            await puerta.promise
+          }
+          if (url.pathname.endsWith(".tgz")) {
+            const bytes = await Bun.file(path.join(raiz, "acme.tgz")).bytes()
+            if (!aMedias) return new Response(bytes)
+            return new Response(
+              new ReadableStream({
+                async start(salida) {
+                  salida.enqueue(bytes.slice(0, 40))
+                  llegada.resolve()
+                  await puerta.promise
+                  salida.close()
+                },
+              }),
+            )
+          }
+          return Response.json({
+            name: "acme",
+            "dist-tags": { latest: "1.0.0" },
+            versions: { "1.0.0": { name: "acme", version: "1.0.0", dist: { tarball: `${url.origin}/acme.tgz` } } },
+          })
+        },
+      })
+      const carpeta = async (nombre: string) => {
+        const dir = path.join(raiz, nombre)
+        await fs.mkdir(dir)
+        await Bun.write(
+          path.join(dir, ".npmrc"),
+          `registry=${server.url.href}\ncache=${path.join(raiz, "npm-cache").replaceAll("\\", "/")}\n`,
+        )
+        return dir
+      }
+      return {
+        carpeta,
+        retenida: llegada.promise,
+        soltar: puerta.resolve,
+        [Symbol.asyncDispose]: async () => {
+          puerta.resolve()
+          await server.stop(true)
+        },
+      }
+    }
+    const instalar = (raiz: string, dir: string) =>
+      Npm.Service.use((npm) => npm.install(dir, { add: [{ name: "acme", version: "1.0.0" }] })).pipe(
+        Effect.provide(npmLayer(path.join(raiz, "cache"))),
+      )
+    const existe = (ruta: string) =>
+      fs.stat(ruta).then(
+        () => true,
+        () => false,
+      )
+
+    for (const [fase, retener] of [
+      ["al leer el paquete", (ruta: string) => ruta === "/acme"],
+      ["al pedir la descarga", (ruta: string) => ruta.endsWith(".tgz")],
+      ["con la descarga a medias", () => false],
+    ] as const)
+      test(`${fase}: npm ya terminó cuando la cancelación vuelve`, async () => {
+        await using tmp = await tmpdir()
+        await using npm = await registro(tmp.path, retener, fase === "con la descarga a medias")
+        const dir = await npm.carpeta("config")
+        const fibra = Effect.runFork(instalar(tmp.path, dir))
+        await npm.retenida
+        await Effect.runPromise(Fiber.interrupt(fibra))
+        expect(await existe(path.join(dir, "node_modules", "acme"))).toBe(false)
+        await fs.rm(dir, { recursive: true })
+        npm.soltar()
+        // Tiempo de sobra para que una instalación huérfana termine: tarda décimas con este registro.
+        await Bun.sleep(1_000)
+        expect(await existe(dir)).toBe(false)
+      })
+
+    test("quien esperaba la misma carpeta la instala completa", async () => {
+      await using tmp = await tmpdir()
+      const primera = { retener: true }
+      await using npm = await registro(tmp.path, (ruta) => ruta.endsWith(".tgz") && primera.retener)
+      const dir = await npm.carpeta("config")
+      const cancelada = Effect.runFork(instalar(tmp.path, dir))
+      await npm.retenida
+      const otra = Effect.runFork(instalar(tmp.path, dir))
+      primera.retener = false
+      await Effect.runPromise(Fiber.interrupt(cancelada))
+      await Effect.runPromise(Fiber.join(otra))
+      expect(await Bun.file(path.join(dir, "node_modules", "acme", "package.json")).json()).toMatchObject({
+        name: "acme",
+      })
+    })
+
+    test("se puede volver a instalar después de cancelar", async () => {
+      await using tmp = await tmpdir()
+      const red = { lenta: true }
+      await using npm = await registro(tmp.path, (ruta) => ruta.endsWith(".tgz") && red.lenta)
+      const dir = await npm.carpeta("config")
+      const fibra = Effect.runFork(instalar(tmp.path, dir))
+      await npm.retenida
+      await Effect.runPromise(Fiber.interrupt(fibra))
+      red.lenta = false
+      await Effect.runPromise(instalar(tmp.path, dir))
+      expect(await existe(path.join(dir, "node_modules", "acme", "package.json"))).toBe(true)
+    })
+
+    test("un fallo de npm sigue llegando como InstallFailedError", async () => {
+      await using tmp = await tmpdir()
+      const dir = path.join(tmp.path, "config")
+      await fs.mkdir(dir)
+      await Bun.write(path.join(dir, ".npmrc"), "registry=http://127.0.0.1:9/\nfetch-retries=0\n")
+      const error = await Effect.runPromise(instalar(tmp.path, dir).pipe(Effect.flip))
+      expect(error).toBeInstanceOf(Npm.InstallFailedError)
+    })
   })
 })

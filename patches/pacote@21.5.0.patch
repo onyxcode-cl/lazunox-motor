@@ -1,3 +1,16 @@
+diff --git a/lib/fetcher.js b/lib/fetcher.js
+index 8324f46..cf98934 100644
+--- a/lib/fetcher.js
++++ b/lib/fetcher.js
+@@ -356,6 +356,8 @@ class FetcherBase {
+   // extraction is always the same.  the only difference is where
+   // the tarball comes from.
+   async extract (dest) {
++    // a cached tarball is extracted without fetching anything
++    this.opts.signal?.throwIfAborted()
+     await this.#mkdir(dest)
+     return this.tarballStream((tarball) => this.#extract(dest, tarball))
+   }
 diff --git a/lib/git.js b/lib/git.js
 index 000ee9fc..a2a6cbb7 100644
 --- a/lib/git.js

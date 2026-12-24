@@ -610,7 +610,8 @@ const layer = Layer.effect(
                     : Effect.void,
                 ),
                 Effect.asVoid,
-                Effect.forkDetach,
+                // Lazunox: la instalación es de esta instancia. Al cerrarla se cancela y se espera; antes quedaba suelta en el proceso.
+                Effect.forkScoped,
               )
             deps.push(dep)
           }
