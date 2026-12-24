@@ -110,6 +110,40 @@ describe("el proveedor cierra la conexión sin terminar la respuesta", () => {
   )
 })
 
+describe("el modelo anuncia una herramienta y no la pide", () => {
+  const anuncio = (previo = "") => ({ envia: previo + trozo({}, "tool_calls") + "data: [DONE]\n\n" })
+  for (const [nombre, paso] of [
+    ["sin nada", anuncio()],
+    ["con texto", anuncio(texto("Voy a leerlo"))],
+  ] as const) {
+    it.instance(
+      `${nombre}, siempre igual: se detiene a la tercera y lo dice`,
+      () =>
+        Effect.gen(function* () {
+          const r = yield* correr([paso])
+          expect(r.terminado).toBe(true)
+          expect(r.peticiones).toBe(CierreTurno.MAX_SIN_CIERRE)
+          expect(r.error?.data).toMatchObject({ message: CierreTurno.ERROR_SIN_LLAMADA })
+        }),
+      { git: true },
+      30_000,
+    )
+    it.instance(
+      `${nombre}, una vez: se le avisa y el trabajo sigue`,
+      () =>
+        Effect.gen(function* () {
+          const r = yield* correr([paso, { envia: orden("call_1", ANOTAR) }, listo])
+          expect(r.error).toBeUndefined()
+          expect(r.efecto).toBe("hecho\n")
+          expect(r.textos.at(-1)).toBe("listo")
+          expect(r.peticiones).toBe(3)
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+})
+
 describe("la conexión se cae a mitad de la respuesta", () => {
   it.instance(
     "si los reintentos fracasan, se conserva el texto más largo que llegó",

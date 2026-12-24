@@ -13,10 +13,20 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
   if (activo(env) && assistant?.finish === "length" && !assistant.error && racha(msgs) >= MAX_RACHA)
     return { accion: "error-racha", assistant, mensaje: errorRacha(msgs) } as const
   if (assistant && !assistant.error && sinCierre(msgs, user.id) >= MAX_SIN_CIERRE)
-    return { accion: "error-racha", assistant, mensaje: ERROR_SIN_CIERRE } as const
+    return {
+      accion: "error-racha",
+      assistant,
+      mensaje: sinLlamada(msgs.at(-1)) ? ERROR_SIN_LLAMADA : ERROR_SIN_CIERRE,
+    } as const
 
   // Un resumen que se cerró sin contenido no termina el turno: su compactación sigue pendiente.
-  if (assistant && assistant === finished && finalizo(assistant.finish) && assistant.parentID === user.id && !closeTodo) {
+  if (
+    assistant &&
+    assistant === finished &&
+    finalizo(assistant.finish) &&
+    assistant.parentID === user.id &&
+    !closeTodo
+  ) {
     const parts = msgs.findLast((msg) => msg.info.role === "assistant" && msg.info.id === assistant.id)?.parts
     // Algunos proveedores devuelven stop con llamadas locales. El modelo debe recibir sus resultados.
     const pendientes = parts?.some(
@@ -36,13 +46,31 @@ function interrumpida(part: SessionV1.ToolPart) {
 }
 
 /**
- * Respuestas seguidas de este pedido que el proveedor dio por terminadas sin cierre y sin ninguna herramienta ejecutada. Volver a pedir
+ * Respuestas seguidas de este pedido que el proveedor dio por terminadas sin cierre, o anunciando una herramienta que no llegó. Volver a pedir
  * el paso tiene sentido una vez o dos; un proveedor que siempre corta así repetiría la petición sin fin. Ejecutar algo rompe la cuenta,
  * y un error ya mostrado también: reanudar después empieza de nuevo.
  */
 export const MAX_SIN_CIERRE = 3
 export const ERROR_SIN_CIERRE =
   "El proveedor cortó la respuesta 3 veces seguidas sin terminarla. Lo recibido está guardado. Pide que continúe o prueba con otro modelo."
+export const ERROR_SIN_LLAMADA =
+  "El modelo anunció 3 veces seguidas que usaría una herramienta y no llegó a pedir ninguna. Lo recibido está guardado. Pide que continúe o prueba con otro modelo."
+
+/** El proveedor cerró con «tool-calls», pero la respuesta no trae ninguna llamada. */
+function sinLlamada(msg?: SessionV1.WithParts) {
+  return (
+    msg?.info.role === "assistant" &&
+    msg.info.finish === "tool-calls" &&
+    !msg.info.error &&
+    !msg.parts.some((part) => part.type === "tool")
+  )
+}
+
+/** Sin esto el modelo recibe la misma petición otra vez y no sabe que su llamada se perdió. */
+export function avisoSinLlamada(msgs: SessionV1.WithParts[]) {
+  if (!sinLlamada(msgs.at(-1))) return
+  return "Aviso del motor. Tu respuesta anterior anunció una herramienta, pero no llegó ninguna llamada. Si la necesitas, envía ahora la llamada completa. Si ya terminaste, responde con el resultado."
+}
 
 function sinCierre(msgs: SessionV1.WithParts[], pedido: SessionV1.User["id"]) {
   const otro = msgs.findLastIndex(
@@ -52,8 +80,10 @@ function sinCierre(msgs: SessionV1.WithParts[], pedido: SessionV1.User["id"]) {
       info.error ||
       info.summary ||
       finalizo(info.finish) ||
-      info.finish === "tool-calls" ||
-      parts.some((part) => part.type === "tool" && part.tool !== "invalid" && !interrumpida(part)),
+      parts.some(
+        (part) =>
+          part.type === "tool" && (info.finish === "tool-calls" || (part.tool !== "invalid" && !interrumpida(part))),
+      ),
   )
   return msgs.length - 1 - otro
 }

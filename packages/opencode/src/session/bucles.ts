@@ -69,9 +69,7 @@ export function avisoSinCambios(msgs: readonly SessionV1.WithParts[]) {
         !m.parts.length ||
         !m.parts.every(
           (p) =>
-            p.type === "text" &&
-            p.synthetic &&
-            (p.metadata?.lazunox_objetivo === "continuar" || VistazoCarpeta.es(p)),
+            p.type === "text" && p.synthetic && (p.metadata?.lazunox_objetivo === "continuar" || VistazoCarpeta.es(p)),
         )
       )
         return
@@ -119,7 +117,10 @@ function pasosSinEfecto(msgs: readonly SessionV1.WithParts[]) {
       const p = m.parts[j]
       if (p.type !== "tool" || !CAMBIAN_ARCHIVOS.has(p.tool)) continue
       const s = p.state
-      sigue = s.status === "error" ? !s.metadata?.interrupted && !s.metadata?.lazunoxPermisoRechazado : s.status === "completed" && s.metadata?.sinCambios === true
+      sigue =
+        s.status === "error"
+          ? !s.metadata?.interrupted && !s.metadata?.lazunoxPermisoRechazado
+          : s.status === "completed" && s.metadata?.sinCambios === true
       if (sigue) paso.push(p)
     }
     if (paso.length) pasos.unshift(paso)
@@ -160,6 +161,49 @@ export function atascado(msgs: readonly SessionV1.WithParts[]) {
 
 export const ERROR_ATASCADO =
   "La tarea se detuvo porque el modelo repetía cambios de archivos que no tenían efecto. Lo hecho hasta aquí se conserva. Pide que continúe explicando qué falta, o prueba con otro modelo."
+
+// Pasos idénticos seguidos, con el mismo resultado, antes de detener el turno. El aviso llega mucho antes (`avisoSinCambios`).
+const TOPE_IDENTICOS = { fallan: 8, salen: 16 } as const
+// Repetir una acción que sale bien puede ser el trabajo mismo (pulsar varias veces un botón). Solo se corta con estas.
+const LOCALES = new Set(["bash", "shell", "read", "glob", "grep"])
+
+/**
+ * El modelo lleva muchos pasos haciendo exactamente lo mismo y recibiendo exactamente lo mismo, solo o alternando hasta 5 pasos. Un cambio
+ * de archivos, un argumento distinto, otra salida, un permiso rechazado, una espera u otro pedido rompen la serie.
+ */
+export function insiste(msgs: readonly SessionV1.WithParts[]) {
+  if (!activo()) return false
+  const pasos: Paso[][] = []
+  const padre = msgs.at(-1)?.info
+  if (padre?.role !== "assistant") return false
+  for (let i = msgs.length - 1; i >= 0 && pasos.length < MAX_CICLO * repeticionesPara(MAX_CICLO) + 3; i--) {
+    const m = msgs[i]
+    if (m.info.role === "user" || m.info.parentID !== padre.parentID || m.info.summary || m.info.error) break
+    if (m.parts.some((p) => p.type === "patch" && p.files.length)) break
+    const acciones = m.parts.filter((p) => p.type === "tool").map(observable)
+    const vistas = acciones.filter((a) => a !== undefined)
+    if (!vistas.length || vistas.length < acciones.length || vistas.every((a) => a.consulta)) break
+    pasos.push(vistas)
+  }
+  return Array.from({ length: MAX_CICLO }, (_, i) => i + 1).some((largo) => {
+    const patron = pasos.slice(0, largo).flat()
+    const tope = patron.every(fallo)
+      ? TOPE_IDENTICOS.fallan
+      : patron.every((a) => fallo(a) || LOCALES.has(a.datos.tool))
+        ? TOPE_IDENTICOS.salen
+        : Infinity
+    // Siempre quedan tres pasos con el aviso delante para cambiar de vía.
+    const total = Math.max(tope, largo * repeticionesPara(largo) + 3)
+    if (pasos.length < total) return false
+    return pasos.slice(largo, total).every((p, k) => isDeepStrictEqual(p, pasos[k % largo]))
+  })
+}
+
+const fallo = (a: Paso) =>
+  a.estado === "error" || a.datos.tool === "invalid" || (typeof a.datos.exit === "number" && a.datos.exit !== 0)
+
+export const ERROR_INSISTE =
+  "La tarea se detuvo porque el modelo repetía la misma acción con el mismo resultado, incluso después de avisarle. Lo hecho hasta aquí se conserva. Pide que continúe por otra vía, o prueba con otro modelo."
 
 function seRepite(pasos: readonly Paso[]) {
   for (let largo = 1; largo <= MAX_CICLO; largo++) {

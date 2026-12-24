@@ -57,6 +57,65 @@ const aviso = (...pasos: SessionV1.ToolPart[]) => Bucles.avisoSinCambios(pasos.m
 const ver = () => paso("computer_app_state", { app: "Demo" })
 const alternar = (n: number) => Array.from({ length: n }, () => [paso(), ver()]).flat()
 
+describe("tope a repetir exactamente lo mismo", () => {
+  const veces = (n: number, ...p: SessionV1.ToolPart[]) =>
+    Array.from({ length: n }, (_, i) => respuesta(p[i % p.length]))
+  const falla = (tool = "read", input: Record<string, unknown> = { filePath: "/p/no.txt" }): SessionV1.ToolPart => ({
+    ...paso(tool),
+    state: { status: "error", input, error: "File not found", time: { start: 1, end: 2 } },
+  })
+  const comando = (exit: number, output = "igual") => paso("bash", { command: "bun test" }, output, { exit })
+
+  test("lo que falla se detiene al octavo paso y lo que sale bien al decimosexto, siempre después del aviso", () => {
+    for (const p of [falla(), comando(1), paso("invalid", { tool: "abrir" }, "no existe")]) {
+      expect(Bucles.insiste(veces(7, p))).toBe(false)
+      expect(Bucles.insiste(veces(8, p))).toBe(true)
+      expect(Bucles.avisoSinCambios(veces(4, p))).toBeDefined()
+    }
+    expect(Bucles.insiste(veces(15, comando(0)))).toBe(false)
+    expect(Bucles.insiste(veces(16, comando(0)))).toBe(true)
+  })
+
+  test("también si alterna, y siempre con tres pasos avisados antes", () => {
+    for (let largo = 1; largo <= 5; largo++) {
+      const patron = Array.from({ length: largo }, (_, i) => falla("read", { filePath: `/p/${i}.txt` }))
+      const corte = Array.from({ length: 25 }, (_, i) => i).find((n) => Bucles.insiste(veces(n, ...patron)))!
+      const avisados = Array.from({ length: corte }, (_, i) => veces(i, ...patron)).filter(Bucles.avisoSinCambios)
+      expect(corte).toBeLessThanOrEqual(18)
+      expect(avisados.length).toBeGreaterThanOrEqual(3)
+    }
+    const tres = [falla(), comando(1), falla("glob", { pattern: "x" })]
+    expect(Bucles.insiste(veces(11, ...tres))).toBe(false)
+    expect(Bucles.insiste(veces(12, ...tres))).toBe(true)
+    // Un acierto en el patrón pide el tope largo.
+    expect(Bucles.insiste(veces(8, falla(), comando(0)))).toBe(false)
+  })
+
+  test("no confunde con trabajo: otro argumento, otra salida, un cambio de archivos, esperar, consultar o pulsar", () => {
+    const parche = { ...paso(), type: "patch", hash: "a", files: ["a"] } as unknown as SessionV1.Part
+    const serie = veces(20, falla())
+    expect(Bucles.insiste([...serie, respuesta(falla("read", { filePath: "/p/otro.txt" }))])).toBe(false)
+    expect(Bucles.insiste([...serie, respuesta(comando(1, "3 fallos")), ...veces(7, comando(1, "2 fallos"))])).toBe(
+      false,
+    )
+    expect(Bucles.insiste([...serie, respuesta(falla(), parche), ...veces(7, falla())])).toBe(false)
+    expect(Bucles.insiste(veces(20, paso("bash", { command: "sleep 5; cat estado" }, "igual", { exit: 1 })))).toBe(
+      false,
+    )
+    expect(Bucles.insiste(veces(20, ver()))).toBe(false)
+    expect(Bucles.insiste(veces(20, paso()))).toBe(false)
+    expect(Bucles.insiste(Array.from({ length: 20 }, () => respuesta()))).toBe(false)
+  })
+
+  test("otro pedido empieza de cero y el interruptor lo apaga", () => {
+    const otro = veces(7, falla()).map((m) => ({ ...m, info: { ...m.info, parentID: MessageID.ascending() } }))
+    expect(Bucles.insiste([...veces(8, falla()), ...otro])).toBe(false)
+    process.env.LAZUNOX_BUCLES_AMPLIADOS = "0"
+    expect(Bucles.insiste(veces(8, falla()))).toBe(false)
+    delete process.env.LAZUNOX_BUCLES_AMPLIADOS
+  })
+})
+
 describe("aviso entre respuestas del modelo", () => {
   test("exige el ciclo completo al final y funciona con varios resultados en un mismo paso", () => {
     expect(aviso(...alternar(3))).toBeUndefined()
@@ -198,27 +257,29 @@ describe("aviso entre respuestas del modelo", () => {
   )
 
   const escribir = "Tus últimos"
-  it.instance("reescribir lo mismo y releerlo se avisa a la tercera y se corta a la octava, sin perder el archivo", () =>
-    Effect.gen(function* () {
-      const { llm } = yield* useServerConfig()
-      const { session, prompt } = yield* sesionConPeticion("Añade tres líneas")
-      const filePath = path.join((yield* TestInstance).directory, "auditoria.md")
-      yield* Effect.promise(() => fs.writeFile(filePath, "Norte\nSur\n"))
-      for (let n = 0; n < 12; n++) {
-        yield* llm.tool("write", { filePath, content: "Norte\nSur\n" })
-        yield* llm.tool("read", { filePath })
-      }
-      yield* prompt.loop({ sessionID: session.id })
-      const entradas = (yield* llm.inputs).filter((i) => ((i as { tools?: unknown[] }).tools ?? []).length)
-      const avisos = entradas.map((i) => JSON.stringify(i.messages).includes(escribir))
-      // Pasos impares: escritura. El aviso sale en la petición que sigue a la tercera escritura sin efecto.
-      expect(avisos.indexOf(true)).toBe(5)
-      expect(entradas).toHaveLength(15)
-      const { msgs } = yield* todasLasPartes(session.id)
-      expect(JSON.stringify(msgs.at(-1)!.info)).toContain("La tarea se detuvo")
-      expect(JSON.stringify(msgs)).not.toContain(escribir)
-      expect(yield* Effect.promise(() => fs.readFile(filePath, "utf-8"))).toBe("Norte\nSur\n")
-    }),
+  it.instance(
+    "reescribir lo mismo y releerlo se avisa a la tercera y se corta a la octava, sin perder el archivo",
+    () =>
+      Effect.gen(function* () {
+        const { llm } = yield* useServerConfig()
+        const { session, prompt } = yield* sesionConPeticion("Añade tres líneas")
+        const filePath = path.join((yield* TestInstance).directory, "auditoria.md")
+        yield* Effect.promise(() => fs.writeFile(filePath, "Norte\nSur\n"))
+        for (let n = 0; n < 12; n++) {
+          yield* llm.tool("write", { filePath, content: "Norte\nSur\n" })
+          yield* llm.tool("read", { filePath })
+        }
+        yield* prompt.loop({ sessionID: session.id })
+        const entradas = (yield* llm.inputs).filter((i) => ((i as { tools?: unknown[] }).tools ?? []).length)
+        const avisos = entradas.map((i) => JSON.stringify(i.messages).includes(escribir))
+        // Pasos impares: escritura. El aviso sale en la petición que sigue a la tercera escritura sin efecto.
+        expect(avisos.indexOf(true)).toBe(5)
+        expect(entradas).toHaveLength(15)
+        const { msgs } = yield* todasLasPartes(session.id)
+        expect(JSON.stringify(msgs.at(-1)!.info)).toContain("La tarea se detuvo")
+        expect(JSON.stringify(msgs)).not.toContain(escribir)
+        expect(yield* Effect.promise(() => fs.readFile(filePath, "utf-8"))).toBe("Norte\nSur\n")
+      }),
   )
 
   it.instance("un cambio real entre escrituras iguales reinicia la cuenta", () =>

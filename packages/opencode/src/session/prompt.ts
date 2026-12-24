@@ -1860,8 +1860,13 @@ const layer = Layer.effect(
           }
 
           const { user: lastUser, finished: lastFinished, tasks } = paso
-          if (lastFinished && !tasks.length && Bucles.atascado(msgs)) {
-            lastFinished.error = new NamedError.Unknown({ message: Bucles.ERROR_ATASCADO }).toObject()
+          const atasco = Bucles.atascado(msgs)
+            ? Bucles.ERROR_ATASCADO
+            : Bucles.insiste(msgs)
+              ? Bucles.ERROR_INSISTE
+              : undefined
+          if (lastFinished && !tasks.length && atasco) {
+            lastFinished.error = new NamedError.Unknown({ message: atasco }).toObject()
             yield* sessions.updateMessage(lastFinished)
             yield* events.publish(Session.Event.Error, { sessionID, error: lastFinished.error })
             break
@@ -2066,7 +2071,7 @@ const layer = Layer.effect(
 
             const notaCiclo =
               !isLastStep && !closeTodo && lastUser.format?.type !== "json_schema"
-                ? (Bucles.avisoSinEfecto(msgs) ?? Bucles.avisoSinCambios(msgs))
+                ? (CierreTurno.avisoSinLlamada(msgs) ?? Bucles.avisoSinEfecto(msgs) ?? Bucles.avisoSinCambios(msgs))
                 : undefined
             // Lazunox: el sistema conserva el primer listado de la conversación; un cambio va en el mensaje de la persona. Tiene que ser el
             // pedido guardado: el último de la lista puede ser un aviso que solo existe en memoria.
