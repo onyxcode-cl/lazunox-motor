@@ -1606,6 +1606,7 @@ const layer = Layer.effect(
       historial: SessionV1.WithParts[],
       intentos: SessionV1.WithParts[],
       leidos: ComprobacionCambio.Leidos,
+      respondio: boolean,
     ) {
       const id = String(sessionID)
       const cierre = CierreTurno.paraContinuar(msgs)
@@ -1629,8 +1630,10 @@ const layer = Layer.effect(
         return { seguir: true, ganchos }
       }
       const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
-      // Un cierre sin nada que mostrar no es una respuesta. Tras un rechazo o sin presupuesto no se insiste.
+      // Un cierre sin nada que mostrar no es una respuesta. Tras un rechazo o sin presupuesto no se insiste, y volver a un turno que ya
+      // estaba cerrado no lo reabre.
       if (
+        respondio &&
         RespuestaVacia.isEmpty({ info: asistente, parts: cierre.parts }) &&
         !rechazo &&
         !Presupuesto.estaAgotado(id, session.metadata)
@@ -2268,7 +2271,7 @@ const layer = Layer.effect(
           if (historial !== msgs && historial.at(-1)?.info.id !== msgs.at(-1)?.info.id)
             return yield* lastAssistant(sessionID)
           const intentos = compacto ? Continuidad.intentos(historial) : msgs
-          const despues = yield* despuesDelBucle(sessionID, ganchos, msgs, historial, intentos, leidos)
+          const despues = yield* despuesDelBucle(sessionID, ganchos, msgs, historial, intentos, leidos, step > 0)
           if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos)
 
           const asistente = CierreTurno.paraPlan(intentos, session, step)

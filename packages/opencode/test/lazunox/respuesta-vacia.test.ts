@@ -211,6 +211,23 @@ describe("respuesta vacía (bucle real)", () => {
     }),
   )
 
+  it.instance("volver a un turno que ya terminó vacío no pide nada", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, sessions, session } = yield* sesionConPeticion("Confirma.")
+      yield* llm.text("Confirmado.")
+      const antes = yield* prompt.loop({ sessionID: session.id })
+      // Así quedaron los turnos vacíos en sesiones guardadas por versiones anteriores.
+      for (const part of antes.parts)
+        yield* sessions.removePart({ sessionID: session.id, messageID: antes.info.id, partID: part.id })
+      const vuelta = yield* prompt.loop({ sessionID: session.id })
+      expect(vuelta.info.id).toBe(antes.info.id)
+      expect(mensaje(vuelta)).toBeUndefined()
+      expect(yield* llm.calls).toBe(1)
+      expect(avisos((yield* todasLasPartes(session.id)).msgs)).toBe(0)
+    }),
+  )
+
   it.instance("tras Detener durante la segunda petición no se pide nada más", () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig()
