@@ -1833,16 +1833,16 @@ const layer = Layer.effect(
               !isLastStep && !closeTodo && lastUser.format?.type !== "json_schema"
                 ? (Bucles.avisoSinEfecto(msgs) ?? Bucles.avisoSinCambios(msgs))
                 : undefined
-            // Lazunox: el sistema conserva el primer listado de la conversación; un cambio va en el mensaje de la persona.
+            // Lazunox: el sistema conserva el primer listado de la conversación; un cambio va en el mensaje de la persona. Tiene que ser el
+            // pedido guardado: el último de la lista puede ser un aviso que solo existe en memoria.
             const actual = yield* folder
-            const vistazo = actual === undefined ? undefined : VistazoCarpeta.paso(msgs, actual)
-            const pedido = vistazo?.parte && msgs.findLast((m) => m.info.role === "user")
-            if (vistazo?.parte && pedido)
-              pedido.parts.push(
+            const vistazo = actual === undefined ? undefined : VistazoCarpeta.paso(msgs, actual, lastUser.id)
+            if (vistazo?.parte && lastUserMsg)
+              lastUserMsg.parts.push(
                 yield* sessions.updatePart({
                   id: PartID.ascending(),
-                  messageID: pedido.info.id,
-                  sessionID: pedido.info.sessionID,
+                  messageID: lastUser.id,
+                  sessionID,
                   ...vistazo.parte,
                 } satisfies SessionV1.TextPart),
               )

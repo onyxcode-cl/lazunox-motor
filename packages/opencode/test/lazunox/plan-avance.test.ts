@@ -933,5 +933,10 @@ it.instance("V28 ronda 4: varios archivos conservan el avance del mismo plan al 
     yield* prompt.loop({ sessionID: session.id })
     expect((yield* todos.get(session.id))[0]!.status).toBe("completed")
     expect(mensajes((yield* llm.inputs).at(-1)!)).toContain("Plan: marqué «Crear index.html y menu.html» como lista.")
+    // El archivo del primer turno se avisa en el pedido guardado, no en el recordatorio del plan, que solo existe en memoria.
+    const guardados = (yield* (yield* Session.Service).messages({ sessionID: session.id })).filter((m) => m.info.role === "user")
+    const conAviso = guardados.filter((m) => m.parts.some((p) => p.type === "text" && p.text.includes("<directory-snapshot>")))
+    expect(conAviso).toHaveLength(1)
+    expect(JSON.stringify(conAviso[0]!.parts)).toContain("sigue con el menú")
   }),
 )

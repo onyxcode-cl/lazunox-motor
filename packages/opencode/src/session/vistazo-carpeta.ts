@@ -45,16 +45,23 @@ const cambio = (lista: string): Parte => ({
 })
 
 /**
- * `lista`: la carpeta al empezar el turno. Devuelve el listado que lleva el sistema y, si hace falta, la parte que hay que guardar en el
- * mensaje de la persona en curso.
+ * `lista`: la carpeta al empezar. `pedido`: el mensaje de la persona en curso. Devuelve el listado que lleva el sistema y, si hace falta, la
+ * parte que hay que guardar en ese mensaje.
+ *
+ * Con la respuesta ya empezada, un cambio espera al siguiente pedido: añadirlo antes de lo ya enviado también rompería la caché.
  */
-export function paso(msgs: readonly SessionV1.WithParts[], lista: string): { sistema: string; parte?: Parte } {
+export function paso(
+  msgs: readonly SessionV1.WithParts[],
+  lista: string,
+  pedido: string,
+): { sistema: string; parte?: Parte } {
   const marcas = msgs.flatMap((m) => (m.info.role === "user" ? m.parts.flatMap((p) => marcaDe(p) ?? []) : []))
   const inicial = marcas.findLastIndex((m) => m.tipo === "base")
   if (inicial < 0) return { sistema: lista, parte: base(lista) }
   const sistema = marcas[inicial]!.lista
   const conocida = marcas.slice(inicial).at(-1)!.lista
-  return conocida === lista ? { sistema } : { sistema, parte: cambio(lista) }
+  const empezado = msgs.some((m) => m.info.role === "assistant" && m.info.parentID === pedido && m.parts.length > 0)
+  return conocida === lista || empezado ? { sistema } : { sistema, parte: cambio(lista) }
 }
 
 export * as VistazoCarpeta from "./vistazo-carpeta"

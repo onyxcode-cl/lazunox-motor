@@ -17,7 +17,7 @@ const pedido = (id: string, ...parts: unknown[]) =>
 const turno = (msgs: SessionV1.WithParts[], id: string, lista: string) => {
   const m = pedido(id)
   msgs.push(m)
-  const r = VistazoCarpeta.paso(msgs, lista)
+  const r = VistazoCarpeta.paso(msgs, lista, id)
   if (r.parte) m.parts.push(r.parte as SessionV1.Part)
   return r
 }
@@ -32,7 +32,7 @@ describe("listado de la carpeta fijo en el sistema", () => {
   test("sin cambios no se escribe nada, ni en el mismo turno ni en el siguiente", () => {
     const msgs: SessionV1.WithParts[] = []
     turno(msgs, "m1", A)
-    expect(VistazoCarpeta.paso(msgs, A)).toEqual({ sistema: A })
+    expect(VistazoCarpeta.paso(msgs, A, "m1")).toEqual({ sistema: A })
     expect(turno(msgs, "m2", A)).toEqual({ sistema: A })
   })
 
@@ -49,6 +49,18 @@ describe("listado de la carpeta fijo en el sistema", () => {
     expect(turno(msgs, "m4", A)).toMatchObject({ sistema: A, parte: { text: expect.stringContaining(A) } })
   })
 
+  test("con la respuesta empezada, el cambio espera al siguiente pedido", () => {
+    const respuesta = (parentID: string, ...parts: unknown[]) =>
+      ({ info: { role: "assistant", parentID }, parts }) as unknown as SessionV1.WithParts
+    const msgs: SessionV1.WithParts[] = []
+    turno(msgs, "m1", A)
+    msgs.push(respuesta("m1", { type: "text", text: "creo resumen.txt" }))
+    expect(VistazoCarpeta.paso(msgs, B, "m1")).toEqual({ sistema: A })
+    expect(turno(msgs, "m2", B).parte?.text).toContain(B)
+    // Un intento que falló sin dejar nada no cuenta como empezado.
+    expect(VistazoCarpeta.paso([...msgs, respuesta("m2")], A, "m2").parte?.text).toContain(A)
+  })
+
   test("rebobinar el aviso lo repite, y compactar toma otro listado inicial", () => {
     const msgs: SessionV1.WithParts[] = []
     turno(msgs, "m1", A)
@@ -62,7 +74,7 @@ describe("listado de la carpeta fijo en el sistema", () => {
     const msgs: SessionV1.WithParts[] = []
     turno(msgs, "m1", A)
     turno(msgs, "m2", B)
-    expect(VistazoCarpeta.paso(JSON.parse(JSON.stringify(msgs)), B)).toEqual({ sistema: A })
+    expect(VistazoCarpeta.paso(JSON.parse(JSON.stringify(msgs)), B, "m2")).toEqual({ sistema: A })
   })
 
   test("solo cuentan las marcas propias: ni la persona ni el modelo pueden fijar el listado", () => {
@@ -71,7 +83,7 @@ describe("listado de la carpeta fijo en el sistema", () => {
     const modelo = { ...pedido("m2", { type: "text", text: "", synthetic: true, metadata }) }
     modelo.info = { ...modelo.info, role: "assistant" } as SessionV1.Info
     const rota = pedido("m3", { type: "text", text: "", synthetic: true, metadata: { [VistazoCarpeta.MARCA]: { tipo: "base" } } })
-    expect(VistazoCarpeta.paso([persona, modelo, rota], A).sistema).toBe(A)
+    expect(VistazoCarpeta.paso([persona, modelo, rota], A, "m3").sistema).toBe(A)
   })
 })
 
