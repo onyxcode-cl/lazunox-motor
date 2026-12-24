@@ -268,8 +268,19 @@ const sinRed = testEffect(
                         )
                         const cambio = cambiosSinRed.shift()
                         if (cambio) yield* cambio
+                        const id = `call_${peticionesSinRed.length}`
                         return Stream.make(
                           LLMEvent.stepStart({ index: 0 }),
+                          ...(cambio
+                            ? [
+                                LLMEvent.toolCall({ id, name: "glob", input: { pattern: `${id}*` } }),
+                                LLMEvent.toolResult({ id, name: "glob", result: { type: "text", value: id } }),
+                              ]
+                            : [
+                                LLMEvent.textStart({ id }),
+                                LLMEvent.textDelta({ id, text: "Listo." }),
+                                LLMEvent.textEnd({ id }),
+                              ]),
                           LLMEvent.stepFinish({ index: 0, reason: cambio ? "tool-calls" : "stop" }),
                         )
                       }),
