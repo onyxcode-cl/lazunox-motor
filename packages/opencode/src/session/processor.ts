@@ -5,10 +5,12 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Cause, Deferred, Effect, Exit, Layer, Context, Scope, Schema } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
+import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Snapshot } from "@/snapshot"
+import { ShellBackground } from "@/tool/shell/background"
 import { Session } from "./session"
 import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
@@ -83,6 +85,8 @@ type ToolCall = {
 interface ProcessorContext extends Input {
   toolcalls: Record<string, ToolCall>
   shouldBreak: boolean
+  // Lazunox: esperando para reintentar. Con una herramienta enviada no se reintenta, así que el paso no ha tocado archivos.
+  enEspera: boolean
   snapshot: string | undefined
   blocked: boolean
   needsCompaction: boolean
@@ -118,6 +122,7 @@ const layer = Layer.effect(
     const image = yield* Image.Service
     const events = yield* EventV2Bridge.Service
     const database = yield* Database.Service
+    const background = yield* BackgroundJob.Service
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
       // Pre-capture snapshot before the LLM stream starts. The AI SDK
@@ -130,6 +135,7 @@ const layer = Layer.effect(
         model: input.model,
         toolcalls: {},
         shouldBreak: false,
+        enEspera: false,
         snapshot: initialSnapshot,
         blocked: false,
         needsCompaction: false,
@@ -778,7 +784,16 @@ const layer = Layer.effect(
         }
       })
 
+      // Lazunox: lo que siga en segundo plano (o acabara durante el paso) sí puede haber cambiado archivos mientras se esperaba.
+      const enSegundoPlano = Effect.fnUntraced(function* () {
+        const desde = ctx.assistantMessage.time.created
+        if (ShellBackground.all().some((job) => job.running || (job.finishedAt ?? 0) >= desde)) return true
+        return (yield* background.list()).some((job) => job.status === "running" || (job.completed_at ?? 0) >= desde)
+      })
+
       const cleanup = Effect.fn("SessionProcessor.cleanup")(function* () {
+        // Comparar la carpeta lanza varios procesos de git: cancelar una espera tardaba lo que tardaran, sin nada que encontrar.
+        if (ctx.enEspera && !(yield* enSegundoPlano())) ctx.snapshot = undefined
         if (ctx.snapshot) {
           const patch = yield* snapshot.patch(ctx.snapshot)
           if (patch.files.length) {
@@ -810,9 +825,14 @@ const layer = Layer.effect(
         }
         ctx.reasoningMap = {}
 
+        // Lazunox: solo se espera a lo que se ejecuta. Una llamada cuyos argumentos no terminaron de llegar nunca va a acabar.
         yield* Effect.forEach(
-          Object.values(ctx.toolcalls),
-          (call) => Deferred.await(call.done).pipe(Effect.timeout("250 millis"), Effect.ignore),
+          Object.keys(ctx.toolcalls),
+          Effect.fnUntraced(function* (toolCallID) {
+            const match = yield* readToolCall(toolCallID)
+            if (match?.part.state.status !== "running") return
+            yield* Deferred.await(match.call.done).pipe(Effect.timeout("250 millis"), Effect.ignore)
+          }),
           { concurrency: "unbounded" },
         )
 
@@ -976,6 +996,7 @@ const layer = Layer.effect(
               : flujo
           const intento = (parar: (e: SessionRetry.Err) => boolean, vigilar: boolean) =>
             Effect.gen(function* () {
+              ctx.enEspera = false
               ctx.currentText = undefined
               ctx.reasoningMap = {}
               yield* status.set(ctx.sessionID, { type: "busy" })
@@ -1040,14 +1061,6 @@ const layer = Layer.effect(
               }
               yield* cerrarPorPresupuesto()
             }).pipe(
-              Effect.onInterrupt(() =>
-                Effect.gen(function* () {
-                  aborted = true
-                  if (!ctx.assistantMessage.error) {
-                    yield* halt(new DOMException("Aborted", "AbortError"))
-                  }
-                }),
-              ),
               Effect.catchCauseIf(
                 (cause) => !Cause.hasInterruptsOnly(cause),
                 (cause) => Effect.fail(Cause.squash(cause)),
@@ -1059,6 +1072,7 @@ const layer = Layer.effect(
                   budget,
                   stop: (error) => herramientaEnviada || parar(error),
                   set: (info) => {
+                    ctx.enEspera = true
                     return status.set(ctx.sessionID, {
                       type: "retry",
                       attempt: info.attempt,
@@ -1142,6 +1156,13 @@ const layer = Layer.effect(
                 : Effect.void,
             ),
             Effect.catch(halt),
+            // Lazunox: cubre también la espera entre reintentos. Dentro del intento, cancelar ahí dejaba el mensaje cerrado sin decir nada.
+            Effect.onInterrupt(() =>
+              Effect.gen(function* () {
+                aborted = true
+                if (!ctx.assistantMessage.error) yield* halt(new DOMException("Aborted", "AbortError"))
+              }),
+            ),
             Effect.ensuring(cleanup()),
           )
 
@@ -1182,6 +1203,7 @@ export const node = LayerNode.make({
     Image.node,
     EventV2Bridge.node,
     Database.node,
+    BackgroundJob.node,
   ],
 })
 
