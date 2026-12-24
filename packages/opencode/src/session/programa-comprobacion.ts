@@ -1,0 +1,172 @@
+import os from "node:os"
+import path from "node:path"
+import { CambioLogica } from "./cambio-logica"
+
+/** Archivo cuya lógica cambió, con los nombres propios que toca el cambio. */
+export interface Cambiado {
+  ruta: string
+  nombres: string[]
+}
+
+export interface Programa {
+  /** Código que se ejecutó, sin la línea de shell que lo lanzó. */
+  codigo: string
+  /** Carpeta desde la que resuelve sus importaciones relativas. */
+  base: string
+  python: boolean
+}
+
+const escapar = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+const sinExtension = (archivo: string) => archivo.replace(/\.[^./\\]+$/, "")
+
+/** `index`, `main` y similares no distinguen un archivo: vale su carpeta. */
+export function modulo(archivo: string) {
+  const base = sinExtension(path.basename(archivo))
+  return /^(?:index|main|mod|lib|__init__|app)$/i.test(base) ? path.basename(path.dirname(archivo)) || base : base
+}
+
+export const dentro = (carpeta: string, archivo: string) => {
+  const relativo = path.relative(carpeta, archivo)
+  return !relativo.startsWith("..") && !path.isAbsolute(relativo)
+}
+
+/** Carpeta tras los `cd` que van delante en la misma orden. Sin definir si depende de una variable. */
+export function carpetaEfectiva(inicial: string, previos: readonly string[]) {
+  return previos.reduce<string | undefined>((actual, texto) => {
+    const destino = /^\(?\s*(?:cd|pushd)\s+(?:--\s+)?(?:"([^"]*)"|'([^']*)'|(\S+))\s*$/.exec(texto)
+    if (!destino) return actual
+    const ruta = destino[1] ?? destino[2] ?? destino[3]!
+    if (/[$`]|^-$/.test(ruta)) return undefined
+    if (/^~(?=\/|$)/.test(ruta)) return path.join(os.homedir(), ruta.slice(1))
+    return actual === undefined && !path.isAbsolute(ruta) ? undefined : path.resolve(actual ?? "/", ruta)
+  }, inicial)
+}
+
+/** Programa escrito en la propia orden, con `-e`, `-c` o un documento en línea. */
+export function enLinea(texto: string) {
+  const documento = /<<-?\s*(["']?)(\w+)\1[^\n]*\n([\s\S]*)$/.exec(texto)
+  if (documento) return documento[3]!.replace(new RegExp(`\\n[ \\t]*${documento[2]}\\s*$`), "")
+  const argumento = /\s(?:-(?:pe|e|c|p|r)|--eval|--print|eval)[\s=]+(["'])([\s\S]*)\1/.exec(texto)
+  if (!argumento) return
+  return argumento[1] === '"' ? argumento[2]!.replace(/\\(["$`\\])/g, "$1") : argumento[2]!.replaceAll(`'\\''`, "'")
+}
+
+/** Sin textos ni comentarios: las palabras de un mensaje no son operaciones. */
+export const limpio = (p: Programa) =>
+  CambioLogica.limpiar(
+    p.python
+      ? // Lo que va entre llaves en una cadena con formato sí se calcula.
+        p.codigo.replace(
+          /\b[fF][rR]?(["'])((?:\\.|(?!\1)[^\\\n])*)\1/g,
+          (_, __, dentro: string) =>
+            '""' +
+            [...dentro.matchAll(/\{([^{}]*)\}/g)].map((x) => `, ${x[1]!.replace(/[!:][^()[\]]*$/, "")}`).join(""),
+        )
+      : p.codigo,
+    p.python ? "x.py" : "x.js",
+  )
+
+/** Nombres locales de `a, { b, c as d }`, `{ a: b }`, `* as x` o `a as b`. */
+const locales = (enlace: string) =>
+  enlace
+    .replace(/[{}()]/g, ",")
+    .split(",")
+    .flatMap((x) => /([\p{L}_$][\p{L}\p{N}_$]*)\s*(?:=.*)?$/u.exec(x.trim())?.[1] ?? [])
+
+interface Enlace {
+  origen: string
+  nombres: string[]
+  python: boolean
+}
+
+function enlaces(p: Programa): Enlace[] {
+  if (p.python)
+    return [
+      ...[...p.codigo.matchAll(/(?:^|[\n;])\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n;]+)/g)].map((m) => ({
+        origen: m[1]!,
+        nombres: locales(m[2]!),
+        python: true,
+      })),
+      ...[...p.codigo.matchAll(/(?:^|[\n;])\s*import\s+([^\n;]+)/g)].flatMap((m) =>
+        m[1]!.split(",").map((x) => {
+          const [origen, alias] = x.trim().split(/\s+as\s+/)
+          return { origen: origen!, nombres: [alias ?? origen!], python: true }
+        }),
+      ),
+    ]
+  return [
+    ...[...p.codigo.matchAll(/\bimport\s+([^;"'()]+?)\s+from\s*["'`]([^"'`]+)["'`]/g)].map((m) => [m[2]!, m[1]!]),
+    ...[
+      ...p.codigo.matchAll(
+        /\b(?:const|let|var)\s+([\w$]+|\{[^}]*\})\s*=\s*\(?\s*(?:await\s+)?(?:require|import)\s*\(\s*["'`]([^"'`]+)["'`]/g,
+      ),
+    ].map((m) => [m[2]!, m[1]!]),
+    ...[
+      ...p.codigo.matchAll(
+        /\bimport\s*\(\s*["'`]([^"'`]+)["'`]\s*\)\s*\.then\s*\(\s*(?:async\s*)?(?:\(\s*)?([\w$]+|\{[^}]*\})/g,
+      ),
+    ].map((m) => [m[1]!, m[2]!]),
+  ].map(([origen, enlace]) => ({ origen: origen!, nombres: locales(enlace!), python: false }))
+}
+
+/** `copia`: se llama igual que un archivo cambiado, pero está en otra carpeta. */
+function destino(e: Enlace, p: Programa, cambiados: readonly Cambiado[]): Cambiado | "copia" | undefined {
+  if (e.python) {
+    const partes = e.origen.replace(/^\.+/, "").split(".").join("/")
+    const mismo = cambiados.filter((c) =>
+      [sinExtension(c.ruta), path.dirname(c.ruta)].some((r) => r.replaceAll("\\", "/").endsWith("/" + partes)),
+    )
+    if (!partes || !mismo.length) return
+    return (
+      mismo.find(
+        (c) => dentro(p.base, c.ruta) || (/\bsys\.path\b/.test(p.codigo) && p.codigo.includes(path.dirname(c.ruta))),
+      ) ?? "copia"
+    )
+  }
+  const origen = e.origen.replace(/^file:\/\//, "").replace(/[?#].*$/, "")
+  if (/^\.{0,2}[\\/]|^\.{1,2}$|^[A-Za-z]:[\\/]/.test(origen)) {
+    const ruta = path.resolve(p.base, origen)
+    const exacto = cambiados.find(
+      (c) =>
+        c.ruta === ruta ||
+        sinExtension(c.ruta) === ruta ||
+        sinExtension(c.ruta) === sinExtension(ruta) ||
+        sinExtension(c.ruta) === path.join(ruta, "index"),
+    )
+    return exacto ?? (cambiados.some((c) => modulo(c.ruta) === modulo(ruta)) ? "copia" : undefined)
+  }
+  // Un alias o un paquete del propio proyecto se reconoce por el final de la ruta.
+  return cambiados.find((c) => modulo(c.ruta) === sinExtension(path.posix.basename(origen)))
+}
+
+/** Archivos cambiados cuya lógica llama el programa. Cargar el módulo, nombrarlo o redefinir la función no es llamarla. */
+export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: boolean): string[] {
+  const codigo = limpio(p)
+  const usados = codigo.replace(/^\s*(?:import\b[^\n;]*?\bfrom\b|from\s+\S+\s+import\b)[^\n;]*/gm, "")
+  const llama = (nombre: string) =>
+    new RegExp(
+      `(?<![\\p{L}\\p{N}_$])${escapar(nombre)}(?:\\s*\\??\\.\\s*[\\p{L}_$][\\p{L}\\p{N}_$]*|::\\w+)*\\s*!?\\(`,
+      "u",
+    ).test(usados.replace(/\b(?:async\s+)?(?:function\*?|def|fn|func)\s+[\p{L}_$][\p{L}\p{N}_$]*\s*\(/gu, "("))
+  const define = (nombre: string) =>
+    new RegExp(
+      `\\b(?:function\\*?|def|fn|func|class)\\s+${escapar(nombre)}\\b|\\b(?:const|let|var)\\s+${escapar(nombre)}\\s*=\\s*(?:async\\s*)?(?:function\\b|[\\w$]+\\s*=>|\\([^()]*\\)\\s*=>)|(?:^|[\\n;])\\s*${escapar(nombre)}\\s*=\\s*lambda\\b`,
+    ).test(codigo)
+  const vistos = enlaces(p).map((e) => ({ ...e, destino: destino(e, p, cambiados) }))
+  const ajenos = new Set(vistos.flatMap((e) => (e.destino === "copia" ? e.nombres : [])))
+  return cambiados.flatMap((c) => {
+    const directos = vistos.flatMap((e) => (e.destino === c ? e.nombres : []))
+    const inmediata = [
+      ...p.codigo.matchAll(/\b(?:require|import)\s*\(\s*["'`]([^"'`]+)["'`]\s*\)\s*\)?((?:\.[\w$]+)*)\s*\(/g),
+    ].some(
+      (m) =>
+        !/^\.(?:then|catch|finally)$/.test(m[2]!) &&
+        destino({ origen: m[1]!, nombres: [], python: false }, p, cambiados) === c,
+    )
+    // Sin una importación a la vista (una prueba ampliada, otro lenguaje) vale el nombre de lo que cambió, dentro del proyecto.
+    const sueltos = proyecto ? c.nombres.filter((n) => !ajenos.has(n) && !define(n)) : []
+    return inmediata || [...directos, ...sueltos].some(llama) ? [c.ruta] : []
+  })
+}
+
+export * as ProgramaComprobacion from "./programa-comprobacion"

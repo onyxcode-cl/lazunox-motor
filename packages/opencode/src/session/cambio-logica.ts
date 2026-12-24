@@ -1,0 +1,140 @@
+/** Qué cambió de verdad en el código, a partir del parche. Solo sintaxis: ni nombres del proyecto ni el idioma de la persona. */
+
+/** `calculo`: multiplica, divide, reduce o redondea; falla solo con algunos valores. `decision`: condiciones, recorridos y transformaciones. */
+export type Nivel = "calculo" | "decision"
+
+const CODIGO =
+  /\.(?:[cm]?[jt]s|[jt]sx|vue|svelte|py|rb|php|go|rs|java|kts?|swift|scala|cs|c|cc|cpp|h|hpp|dart|lua|r|jl|exs?)$/i
+/** Aquí el código dibuja: solo cuenta si calcula, nunca por una condición de pantalla. */
+const PANTALLA = /\.(?:[jt]sx|vue|svelte)$/i
+const APARTE = /\.d\.[cm]?ts$|\.min\.|\.config\.|(?:^|\/)(?:node_modules|dist|build|vendor|generated|migrations)\//i
+const PRUEBA =
+  /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\/|[._-](?:test|spec|e2e)\.[^./]+$|(?:^|\/)test_[^/]*$|_(?:test|spec)\.\w+$|Tests?\.(?:java|kt|cs|swift|scala)$/
+
+const barras = (archivo: string) => archivo.replaceAll("\\", "/")
+export const esCodigo = (archivo: string) => CODIGO.test(archivo) && !APARTE.test(barras(archivo))
+export const esPrueba = (archivo: string) => PRUEBA.test(barras(archivo))
+
+const ALMOHADILLA = /\.(?:py|rb|php|r|jl|exs?)$/i
+const TEXTOS = String.raw`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'`
+const JS = new RegExp(
+  String.raw`\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|\`(?:\\.|[^\`\\])*\`|${TEXTOS}|(?<=(?:^|[(,=:[!&|?{};\n])\s*)\/(?![*/\s])(?:\\.|\[(?:\\.|[^\]\n])*\]|[^/\\\n[])+\/[dgimsuvy]*`,
+  "g",
+)
+const PY = new RegExp(String.raw`"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|#[^\n]*|${TEXTOS}`, "g")
+
+/** Medida de pantalla: lo único de un texto que importa aquí. */
+const UNIDAD = /(?:^["'`]|[\d}])(?:px|r?em|v[hw]|deg)\b/
+
+/** Sin comentarios y con los textos vacíos. De una plantilla se conserva lo que calcula dentro. */
+export function limpiar(codigo: string, archivo = "") {
+  return codigo
+    .replace(ALMOHADILLA.test(archivo) ? PY : JS, (m) => {
+      if (m.startsWith("//") || m.startsWith("/*") || m.startsWith("#") || m.startsWith('"""') || m.startsWith("'''"))
+        return " "
+      const texto = UNIDAD.test(m) ? '"px"' : '""'
+      if (m.startsWith("`")) return texto + [...m.matchAll(/\$\{([^{}]*)\}/g)].map((x) => `;${x[1]};`).join("")
+      return m.startsWith("/") ? `RegExp(r${Buffer.from(m).toString("hex")})` : texto
+    })
+    .split("\n")
+    .filter((l) => !/^\s*\*(?:\s|\/|$)/.test(l))
+    .join("\n")
+}
+
+/** Los paréntesis quedan: cambian la precedencia. En Python la sangría también es lógica. */
+const compacta = (s: string, archivo: string) =>
+  s
+    .replace(/,(?=\s*[)\]}])/g, "")
+    .replace(/\.py$/i.test(archivo) ? /(?<=\S)[^\S\n]+|;/g : /[\s;]/g, "")
+    .replace(/\n\s*(?=\n|$)/g, "")
+
+/** Líneas de código que cambiaron, sin formato, comentarios ni textos. Mover o reformatear no deja ninguna. */
+export function lineas(parche: string, archivo: string): string[] {
+  const lado = (signo: string) =>
+    limpiar(
+      parche
+        .split("\n")
+        .filter((l) => l.startsWith(signo) && !l.startsWith(signo.repeat(3)))
+        .map((l) => l.slice(1))
+        .join("\n"),
+      archivo,
+    )
+  const [nuevo, viejo] = [lado("+"), lado("-")]
+  if (compacta(nuevo, archivo) === compacta(viejo, archivo)) return []
+  const quitar = (de: string, otro: string) => {
+    const quedan = new Map<string, number>()
+    for (const l of otro.split("\n")) quedan.set(compacta(l, archivo), (quedan.get(compacta(l, archivo)) ?? 0) + 1)
+    return de.split("\n").filter((l) => {
+      const clave = compacta(l, archivo)
+      if (!clave || !/\w/.test(clave)) return false
+      const n = quedan.get(clave) ?? 0
+      quedan.set(clave, n - 1)
+      return n <= 0
+    })
+  }
+  return [...quitar(nuevo, viejo), ...quitar(viejo, nuevo)]
+}
+
+const DECLARA =
+  /^\s*(?:import\b|from\s+\S+\s+import\b|export\s+(?:\*|\{[^}]*\})\s*from\b|package\b|use\s|using\s|#include|require\b|(?:export\s+)?(?:declare\s+)?(?:type|interface)\s+\w|console\.\w+\(|print(?:ln|f)?!?\(|echo\b)/
+/** Marcas propias de un estilo o una animación. Un nombre como `width` o `duration` por sí solo puede ser un dato del negocio. */
+const VISUAL = /\bstyles?\b\s*[.=:[]|\bclass(?:Name|List)\b|\bStyleSheet\b|\.(?:css|animate)\s*\(|\bgsap\b|"px"/
+const PROPIEDAD_VISUAL =
+  /^\s*(?:"")?(?:margin|padding|(?:min|max)?(?:width|height)|top|left|right|bottom|gap|opacity|transform|translate|rotate|scale|colou?r|background|font|border|duration|delay|zIndex|flex|grid|x|y)\w*\s*:/i
+const OPERADOR = String.raw`(?:\*\*?|\/\/?|%)`
+/** En estos lenguajes `*` también es un puntero: se exige el mismo espacio a ambos lados. */
+const PUNTEROS = /\.(?:c|cc|cpp|h|hpp|go|rs)$/i
+const REDUCE =
+  /\b(?:round|floor|ceil|trunc|toFixed|float|parseFloat|Decimal|BigDecimal|BigInt|divmod|div|mod|sqrt|pow|f64|f32)\s*\(|\b(?:intdiv|quotient|remainder)\b/
+const OPERA = new RegExp(String.raw`[\w)\]](?<!\b(?:function|yield))\s*${OPERADOR}\s*[\w($\-]|${OPERADOR}=`)
+const OPERA_PUNTEROS = new RegExp(String.raw`[\w)\]](?:\s+${OPERADOR}\s+|${OPERADOR})[\w($\-]|${OPERADOR}=`)
+const DECISION =
+  /\b(?:if|elif|else|switch|case|match|when|unless|while|for|foreach|guard|until)\b|[=!]==?|<=|>=|&&|\|\||\?\?|\s[<>]\s|\?[^:.]+:|[+-]=|[\w)\]]\s*[+-]\s*[\w(]|\breturn\b.*[(\w]|=>|RegExp\(|\.\w+\(/
+
+const calcula = (l: string, archivo: string) =>
+  REDUCE.test(l) || (PUNTEROS.test(archivo) ? OPERA_PUNTEROS : OPERA).test(l)
+
+export function nivel(cambiadas: readonly string[], archivo: string): Nivel | undefined {
+  if (!esCodigo(archivo)) return
+  const pantalla = PANTALLA.test(archivo)
+  const utiles = cambiadas.filter((l) => !DECLARA.test(l) && !VISUAL.test(l) && !(pantalla && PROPIEDAD_VISUAL.test(l)))
+  if (utiles.some((l) => calcula(l, archivo))) return "calculo"
+  return !pantalla && utiles.some((l) => DECISION.test(l)) ? "decision" : undefined
+}
+
+/** Forma de una expresión sin los nombres: `Math.round(a.b * 2 / c)` y `round(x * 2 / y)` quedan iguales. */
+const forma = (s: string) =>
+  s
+    .replace(/[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*|\s*\[[^\]]*\])*(\s*\()?/g, (m, llama) =>
+      llama ? (/([\w$]+)\s*\($/.exec(m)?.[1] ?? "v").toLowerCase() + "(" : "v",
+    )
+    .replace(/[\s;]/g, "")
+
+/** En la comprobación, una variable del código puede ir con su valor escrito. */
+const conNumeros = (expresion: string) =>
+  expresion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/(?<![a-z])v(?![a-z(])/g, "(?:v|\\d[\\d.]*n?)")
+
+/** Cálculos cambiados cuya misma forma aparece en `comprobacion`: repetir la fórmula no es otra vía. */
+export function copia(cambiadas: readonly string[], comprobacion: string, archivo: string) {
+  const otra = forma(limpiar(comprobacion, archivo))
+  return cambiadas.some((l) => {
+    if (!calcula(l, archivo) || DECLARA.test(l)) return false
+    const expresion = forma(/(?:\breturn\b|=>|(?<![=!<>])=(?!=))\s*(.+)$/.exec(l)?.[1] ?? l)
+    // Sin una cifra ni dos operaciones, casi cualquier cálculo tiene la misma forma.
+    const operaciones = expresion.match(/[*/%+-]|[a-z]\w*\(/g)?.length ?? 0
+    return operaciones >= 2 && expresion.length >= 7 && new RegExp(conNumeros(expresion)).test(otra)
+  })
+}
+
+/** Nombres propios que define o toca el parche, para reconocer una comprobación que los usa. */
+export function simbolos(parche: string) {
+  return new Set(
+    [
+      ...parche.matchAll(
+        /\b(?:function\*?|def|fn|func|class|const|let|var|sub|defp?|static\s+\w+|public\s+\w+)\s+([A-Za-z_]\w{2,})/g,
+      ),
+    ].map((m) => m[1]!),
+  )
+}
+
+export * as CambioLogica from "./cambio-logica"

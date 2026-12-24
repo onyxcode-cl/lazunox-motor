@@ -1,0 +1,101 @@
+import { describe, expect, test } from "bun:test"
+import { CambioLogica } from "../../src/session/cambio-logica"
+import { OrdenShell } from "../../src/session/orden-shell"
+
+const nivel = (archivo: string, antes: string, despues: string) => {
+  const parche = [
+    "@@ -1 +1 @@",
+    ...antes.split("\n").map((l) => "-" + l),
+    ...despues.split("\n").map((l) => "+" + l),
+  ].join("\n")
+  return CambioLogica.nivel(CambioLogica.lineas(parche, archivo), archivo)
+}
+
+describe("qué cambio es de cálculo", () => {
+  test.each([
+    ["core.ts", "return a + b * c", "return (a + b) * c"],
+    ["promedio.py", "return x + y / 2", "return (x + y) / 2"],
+    ["cobros.ts", "return duration * price", "return duration * price / 60"],
+    ["area.py", "return width + height", "return width * height"],
+    ["nota.js", "return a/b", "return a/b*2"],
+    ["nota.js", "return a / b", "return a /b *2"],
+    ["edad.go", "return dias / 365", "return dias / 366 * n"],
+    ["marca.rb", "x.to_i", "(x * 3).round(2)"],
+    ["Carro.tsx", "const total = a", "const total = a * cantidad"],
+    ["plantilla.ts", "return `${a}`", "return `${a * 2} unidades`"],
+  ])("%s: %s", (archivo, antes, despues) => expect(nivel(archivo, antes, despues)).toBe("calculo"))
+
+  test.each([
+    ["ventana.ts", "if (n > 0) return 0", "if (n >= 0) return 0"],
+    ["util.js", "let cost=a+b", "let cost=a-b"],
+    ["lista.py", "return xs", "return sorted(xs)"],
+    ["suma.py", "    s += x\n    return s", "    s += x\nreturn s"],
+    ["ruta.ts", "return s.replace(/a/g, b)", "return s.replace(/a+/g, b)"],
+  ])("es una decisión: %s: %s", (archivo, antes, despues) => expect(nivel(archivo, antes, despues)).toBe("decision"))
+
+  test.each([
+    ["formato", "a.js", "return a+b*2", "return a + b * 2"],
+    ["líneas partidas", "a.ts", "return f(a, b * 2)", "return f(\n  a,\n  b * 2,\n)"],
+    ["orden", "a.ts", "const a = x * 2\nconst b = y * 2", "const b = y * 2\nconst a = x * 2"],
+    ["un comentario", "a.ts", "// a * b", "// a / b"],
+    ["un comentario de Python", "a.py", "# a * b", "# a / b"],
+    ["un texto", "a.ts", 'aviso("50 / 2")', 'aviso("50 * 2")'],
+    ["una importación", "a.ts", 'import * as a from "a"', 'import * as b from "b"'],
+    ["un tipo", "a.ts", "type A = B", "type A = B | C"],
+    ["un puntero", "a.go", "var p *T", "var p *U"],
+    ["un generador", "a.ts", "function* uno() {", "function* dos() {"],
+    ["un estilo en línea", "a.tsx", "<p style={{ width: w }} />", "<p style={{ width: w * 2 }} />"],
+    ["un bloque de estilo", "a.tsx", "  width: w,", "  width: w * 2,"],
+    ["una medida", "a.ts", "el.x = `${w}px`", "el.x = `${w * 2}px`"],
+    ["una animación", "a.js", "gsap.to(a, { duration: 1 })", "gsap.to(a, { duration: 2 * t })"],
+    ["una condición de pantalla", "a.tsx", "{abierto && <Panel />}", "{abierto || fijo ? <Panel /> : null}"],
+    ["una hoja de estilos", "a.css", "a { top: 1 }", "a { top: calc(1 * 2) }"],
+    ["un documento", "a.md", "a * b", "a / b"],
+  ])("no cuenta %s", (_, archivo, antes, despues) => expect(nivel(archivo, antes, despues)).toBeUndefined())
+})
+
+describe("repetir la fórmula", () => {
+  const lineas = ["  return Math.floor(total * (1 - parte / 100))"]
+  test("se reconoce con otros nombres; un cálculo distinto no", () => {
+    expect(CambioLogica.copia(lineas, "const e = Math.floor(t*(1-p/100))", "a.mjs")).toBe(true)
+    expect(CambioLogica.copia(lineas, "const e = Number(BigInt(t) * BigInt(100 - p) / 100n)", "a.mjs")).toBe(false)
+  })
+})
+
+const prueba = (orden: string) => OrdenShell.segmentos(orden).find((s) => s.texto.includes("node "))
+
+describe("lectura de una orden ya ejecutada", () => {
+  test.each([
+    "node x.mjs",
+    "cd a && node x.mjs && echo listo",
+    "echo a; node x.mjs",
+    "set -e; node x.mjs; echo listo",
+    "set -euo pipefail\nnode x.mjs | tail -3\necho listo",
+    "set +e; set -e; node x.mjs; echo listo",
+    "node x.mjs 2>&1 && git status",
+    "node - <<'FIN' && echo listo\na || b; c | d\nFIN",
+    "node -e 'a | b; c || d'",
+  ])("su fallo se vería: %s", (orden) => expect(prueba(orden)?.acredita).toBe(true))
+
+  test.each([
+    "node x.mjs; echo listo",
+    "node x.mjs || true",
+    "node x.mjs | tail -3",
+    "node x.mjs & wait",
+    "! node x.mjs",
+    "if node x.mjs; then echo a; fi",
+    "true || node x.mjs",
+    "false && node x.mjs || echo ok",
+    "set -e; set +e; node x.mjs; echo listo",
+    "set -o pipefail; set +o pipefail; node x.mjs | cat",
+    "set -e; node x.mjs && echo a; echo listo",
+    "node - <<'FIN' | cat\na\nFIN",
+  ])("quedaría tapado: %s", (orden) => expect(prueba(orden)?.acredita).toBe(false))
+
+  test("quita lo que va delante y conserva el documento en línea con su orden", () => {
+    expect(OrdenShell.segmentos('A=1 timeout 5 node x.mjs "a;b"')[0]!.texto).toBe('node x.mjs "a;b"')
+    const [a, b] = OrdenShell.segmentos("cat > a.py <<'E' && python3 a.py\nassert 1; x\nE\necho fin")
+    expect(a!.texto).toContain("assert 1; x")
+    expect(b!.texto).toBe("python3 a.py")
+  })
+})

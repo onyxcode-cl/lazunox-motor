@@ -1,0 +1,304 @@
+import { describe, expect, test } from "bun:test"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { ComprobacionCambio } from "@/session/comprobacion-cambio"
+import { MessageID, PartID, SessionID } from "@/session/schema"
+
+const sessionID = SessionID.make("ses_hechos")
+const model = { providerID: ProviderV2.ID.make("local"), modelID: ModelV2.ID.make("prueba") }
+
+/** Hechos ya guardados. Cada elemento es una respuesta; el reloj avanza con cada herramienta. */
+type Hecho = { tool: string; input: Record<string, unknown>; metadata?: Record<string, unknown>; output?: string }
+function historia(...respuestas: Hecho[][]) {
+  let reloj = 10
+  const id = MessageID.ascending()
+  const mensajes: SessionV1.WithParts[] = [
+    {
+      info: { role: "user", sessionID, id, model, agent: "build", time: { created: 1 } },
+      parts: [{ type: "text", id: PartID.ascending(), sessionID, messageID: id, text: "Corrige el cálculo" }],
+    },
+  ]
+  for (const hechos of respuestas) {
+    const messageID = MessageID.ascending()
+    mensajes.push({
+      info: {
+        role: "assistant",
+        sessionID,
+        id: messageID,
+        parentID: id,
+        ...model,
+        mode: "build",
+        agent: "build",
+        path: { cwd: "/p", root: "/p" },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: reloj },
+      },
+      parts: hechos.map((h) => ({
+        id: PartID.ascending(),
+        sessionID,
+        messageID,
+        type: "tool" as const,
+        tool: h.tool,
+        callID: "c" + reloj,
+        state: {
+          status: "completed" as const,
+          input: h.input,
+          metadata: h.metadata ?? {},
+          title: "",
+          output: h.output ?? "",
+          time: { start: (reloj += 10), end: (reloj += 5) },
+        },
+      })),
+    })
+  }
+  return mensajes
+}
+const estado = (...respuestas: Hecho[][]) => ComprobacionCambio.resumir(historia(...respuestas))
+
+const editar = (archivo = "tarifa.mjs", nombre = "tarifa", cuenta = "a * b / 3"): Hecho => ({
+  tool: "edit",
+  input: { filePath: `/p/${archivo}` },
+  metadata: { diff: `@@ -1,3 +1,3 @@\n export function ${nombre}(a, b) {\n-  return a\n+  return ${cuenta}\n }\n` },
+})
+const escribir = (archivo: string, content: string): Hecho => ({
+  tool: "write",
+  input: { filePath: `/p/${archivo}`, content },
+})
+const orden = (command: string, metadata: Record<string, unknown> = {}, output = ""): Hecho => ({
+  tool: "bash",
+  input: { command },
+  metadata: { exit: 0, ...metadata },
+  output,
+})
+const contraste = (modulo = "tarifa") =>
+  `node -e "import('./${modulo}.mjs').then(m => { for (let i = 0; i < 99; i++) assert.equal(m.${modulo}(i, 3), i) })"`
+const RANGO = "import { tarifa } from './tarifa.mjs'\nfor (let i = 0; i < 99; i++) assert.equal(tarifa(i, 3), i)\n"
+
+describe("qué acredita un cambio", () => {
+  test("un contraste posterior; no uno anterior", () => {
+    expect(estado([editar()], [orden(contraste())]).estado).toBe("suficiente")
+    expect(estado([editar()], [orden(contraste())], [editar()]).estado).toBe("anterior")
+    expect(estado([editar()]).estado).toBe("ninguna")
+  })
+
+  test("una prueba nueva solo cuenta si ya existía cuando corrieron las pruebas", () => {
+    const nueva = escribir("tarifa.test.js", RANGO)
+    expect(estado([editar()], [nueva], [orden("npm test")]).estado).toBe("suficiente")
+    expect(estado([editar()], [orden("npm test")], [nueva]).estado).toBe("ninguna")
+    expect(estado([editar()], [nueva], [orden("node --test otra.test.js")]).estado).toBe("ninguna")
+  })
+
+  test.each([
+    "node --check tarifa.mjs",
+    "node -c tarifa.mjs",
+    "bun build tarifa.mjs",
+    "npx tsc --noEmit tarifa.mjs",
+    "npm run lint -- tarifa.mjs",
+    "node tarifa.mjs --help",
+    "cat tarifa.mjs",
+    "git diff tarifa.mjs",
+    "echo node tarifa.mjs",
+  ])("no ejercita la lógica: %s", (command) => {
+    const decision = editar("tarifa.mjs", "tarifa", "a > b ? a : b")
+    expect(estado([decision], [orden(command)]).estado).toBe("ninguna")
+  })
+
+  test("en una decisión basta verla correr; en un cálculo hace falta contrastar varios valores", () => {
+    const ver = orden("node -e \"import('./tarifa.mjs').then(m => console.log(m.tarifa(1, 2)))\"", {}, "2")
+    expect(estado([editar("tarifa.mjs", "tarifa", "a > b ? a : b")], [ver]).estado).toBe("suficiente")
+    expect(estado([editar()], [ver])).toMatchObject({ estado: "insuficiente", motivo: "contraste" })
+  })
+
+  test("repetir la fórmula del cambio no es otra vía, tampoco dentro de `-e`", () => {
+    const cambio = editar("tarifa.mjs", "tarifa", "Math.round(a * b / 3)")
+    const copia = `node -e "import('./tarifa.mjs').then(m => { for (let i = 0; i < 99; i++) assert.equal(m.tarifa(i, 3), Math.round(i * 3 / 3)) })"`
+    expect(estado([cambio], [orden(copia)])).toMatchObject({ estado: "insuficiente", motivo: "copia" })
+  })
+
+  test("una salida recortada, un tiempo agotado o una señal no acreditan ni demuestran una diferencia", () => {
+    for (const metadata of [{ truncated: true }, { exit: null }, { exit: 124 }, { exit: 137 }])
+      expect(estado([editar()], [orden(contraste(), metadata)])).toMatchObject({
+        estado: "insuficiente",
+        motivo: "salida",
+        fallo: false,
+      })
+    const escrita = orden(contraste(), { exit: 1 }, "SyntaxError: Unexpected token")
+    expect(estado([editar()], [escrita])).toMatchObject({ estado: "insuficiente", fallo: false })
+  })
+})
+
+describe("qué programa corrió de verdad", () => {
+  const decision = editar("tarifa.mjs", "tarifa", "a > b ? a : b")
+  const node = (codigo: string, extra: Record<string, unknown> = {}, output = "3"): Hecho => {
+    const o = orden(`node --input-type=module -e '${codigo}'`, {}, output)
+    return { ...o, input: { ...o.input, ...extra } }
+  }
+
+  test("vale la prueba tal como estaba al correr, no una versión anterior", () => {
+    const [fuerte, vacia] = [
+      escribir("tarifa.test.js", RANGO),
+      escribir("tarifa.test.js", 'console.log("pendiente")\n'),
+    ]
+    const suite = orden("node --test tarifa.test.js")
+    expect(estado([editar()], [fuerte], [vacia], [suite]).estado).toBe("ninguna")
+    expect(estado([editar()], [vacia], [fuerte], [suite]).estado).toBe("suficiente")
+    const quitar: Hecho = {
+      tool: "edit",
+      input: { filePath: "/p/tarifa.test.js" },
+      metadata: {
+        diff: "@@ -2,1 +2,1 @@\n-for (let i = 0; i < 99; i++) assert.equal(tarifa(i, 3), i)\n+console.log(tarifa)\n",
+      },
+    }
+    expect(estado([editar()], [fuerte], [quitar], [suite]).estado).toBe("ninguna")
+  })
+
+  test.each([
+    ["solo cargar", 'import("./tarifa.mjs")'],
+    ["cargar y guardar", 'const { tarifa } = await import("./tarifa.mjs"); console.log(typeof tarifa)'],
+    ["solo nombrarla en un texto", 'console.log("tarifa(1, 2) assert for")'],
+    ["un comentario", "// tarifa(1, 2)\nconsole.log(1)"],
+    [
+      "una copia escrita en la comprobación",
+      "function tarifa(a, b) { return a > b ? a : b }\nconsole.log(tarifa(1, 2))",
+    ],
+  ])("no llama a la lógica cambiada: %s", (_, codigo) =>
+    expect(estado([decision], [node(codigo)]).estado).toBe("ninguna"),
+  )
+
+  test("palabras del detector dentro de un texto no son una comparación", () => {
+    const r = estado(
+      [editar()],
+      [node('import { tarifa } from "./tarifa.mjs"; console.log(tarifa(1, 2), "for assert expect(")')],
+    )
+    expect(r).toMatchObject({ estado: "insuficiente", motivo: "contraste" })
+  })
+
+  test.each([
+    ["con otro nombre", 'import calcular from "./tarifa.mjs"; console.log(calcular(1, 2))'],
+    ["todo el módulo", 'import * as m from "./tarifa.mjs"; console.log(m.tarifa(1, 2))'],
+    ["sin guardarla", 'console.log(require("./tarifa.mjs")(1, 2))'],
+    ["renombrada", 'const { tarifa: t } = require("./tarifa.mjs"); console.log(t(1, 2))'],
+    ["por el índice del paquete", 'import { tarifa } from "./index.mjs"; console.log(tarifa(1, 2))'],
+    ["dentro de una plantilla", 'import { tarifa } from "./tarifa.mjs"; console.log(`${tarifa(1, 2)}`)'],
+  ])("sí la llama: %s", (_, codigo) => expect(estado([decision], [node(codigo)]).estado).toBe("suficiente"))
+
+  test("otra copia con el mismo nombre no es el archivo cambiado", () => {
+    const ver = 'import { tarifa } from "./tarifa.mjs"; console.log(tarifa(1, 2))'
+    expect(estado([decision], [node(ver, { workdir: "/otra" })]).estado).toBe("ninguna")
+    expect(estado([decision], [node(ver, { workdir: "copia" })]).estado).toBe("ninguna")
+    expect(estado([decision], [node(ver.replace("./", "../"), { workdir: "copia" })]).estado).toBe("suficiente")
+    expect(estado([decision], [node(ver.replace("./", "/p/"), { workdir: "/otra" })]).estado).toBe("suficiente")
+    for (const [cd, esperado] of [
+      ["cd /otra", "ninguna"],
+      ["cd copia", "ninguna"],
+      ['cd "$X"', "ninguna"],
+      ["cd copia && cd ..", "suficiente"],
+    ] as const)
+      expect(estado([decision], [orden(`${cd} && node -e '${ver}'`, {}, "3")]).estado).toBe(esperado)
+    expect(
+      estado([editar()], [{ ...orden("npm test", { exit: 1 }), input: { command: "npm test", workdir: "/otra" } }])
+        .fallo,
+    ).toBe(false)
+  })
+
+  test("Python: con formato, alias, módulo y otra carpeta", () => {
+    const cambio = editar("tarifa.py", "tarifa", "a if a > b else b")
+    const py = (codigo: string, workdir = ".") => {
+      const o = orden(`python3 -c '${codigo}'`, {}, "3")
+      return { ...o, input: { ...o.input, workdir } }
+    }
+    expect(estado([cambio], [py('from tarifa import tarifa as t\nprint(f"da {t(1, 2)}")')]).estado).toBe("suficiente")
+    expect(estado([cambio], [py("import tarifa\nprint(tarifa.tarifa(1, 2))")]).estado).toBe("suficiente")
+    expect(estado([cambio], [py("import tarifa\nprint(1)  # tarifa.tarifa(1)")]).estado).toBe("ninguna")
+    expect(estado([cambio], [py("import tarifa\nprint(tarifa.tarifa(1, 2))", "/otra")]).estado).toBe("ninguna")
+    expect(estado([cambio], [orden("python3 tarifa.py 1 2", {}, "2")]).estado).toBe("suficiente")
+    expect(estado([cambio], [orden("python3 tarifa.py", {}, "(no output)")]).estado).toBe("ninguna")
+  })
+
+  test("un guion escrito en la misma orden, y pruebas elegidas por nombre", () => {
+    const guion = `cat > ver.mjs <<'FIN'\n${RANGO}FIN\nnode ver.mjs`
+    expect(estado([editar()], [orden(guion)]).estado).toBe("suficiente")
+    const nueva = escribir("test/tarifa.test.js", RANGO.replace("./", "../"))
+    for (const [command, esperado] of [
+      ["npx vitest run", "suficiente"],
+      ["npx vitest run tarifa", "suficiente"],
+      ["npx vitest run test/", "suficiente"],
+      ["npx vitest run cuota", "ninguna"],
+      ["npm test -- --reporter dot", "suficiente"],
+      ["npm test 2>&1", "suficiente"],
+    ] as const)
+      expect([command, estado([editar()], [nueva], [orden(command)]).estado]).toEqual([command, esperado])
+  })
+
+  test("cada cálculo cambiado necesita su comprobación, sobre su última versión", () => {
+    const [a, b] = [editar(), editar("cuota.mjs", "cuota")]
+    expect(estado([a, b], [orden(contraste())])).toMatchObject({ estado: "ninguna", archivos: ["cuota.mjs"] })
+    expect(estado([a], [orden(contraste())], [b], [orden(contraste("cuota"))]).estado).toBe("suficiente")
+    expect(estado([a, b], [orden(contraste())], [orden(contraste("cuota"))]).estado).toBe("suficiente")
+  })
+})
+
+describe("un fallo queda pendiente", () => {
+  const dos = [editar(), editar("cuota.mjs", "cuota")]
+  test("aunque después pase la comprobación de otra cosa", () => {
+    const r = estado(dos, [orden(contraste("cuota"), { exit: 1 })], [orden(contraste("tarifa"))])
+    expect(r).toMatchObject({ estado: "fallida", fallo: true })
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBe("contraejemplo")
+  })
+
+  test("aunque pase otra de lo mismo sin tocar el código, o a la vez en la misma respuesta", () => {
+    const facil = orden(contraste().replace("99", "2"))
+    expect(estado([editar()], [orden(contraste(), { exit: 1 })], [facil]).estado).toBe("fallida")
+    expect(estado([editar()], [orden(contraste(), { exit: 1 }), orden(contraste())]).estado).toBe("fallida")
+  })
+
+  test("hasta que pasa la misma, o una equivalente después de corregir", () => {
+    const mal = orden(contraste(), { exit: 1 })
+    expect(estado([editar()], [mal], [editar()], [orden(contraste())]).estado).toBe("suficiente")
+    expect(estado([editar()], [mal], [editar()], [orden(contraste().replace("99", "500"))]).estado).toBe("suficiente")
+    expect(estado([editar()], [mal], [editar()])).toMatchObject({ estado: "anterior", fallo: true })
+  })
+
+  test("también el de las pruebas del proyecto, salvo que ya fallaran antes del cambio", () => {
+    const suite = (exit: number, command = "npm test") => orden(command, { exit })
+    expect(estado([editar()], [suite(1)], [orden(contraste())]).estado).toBe("fallida")
+    expect(estado([editar()], [suite(1)], [editar()], [suite(0)], [orden(contraste())]).estado).toBe("suficiente")
+    expect(estado([suite(1)], [editar()], [suite(1)], [orden(contraste())]).estado).toBe("suficiente")
+    const [a, b] = ["node --test a.test.js", "node --test b.test.js"]
+    expect(estado([editar()], [suite(1, a)], [editar()], [suite(0, b)], [orden(contraste())])).toMatchObject({
+      estado: "anterior",
+      fallo: true,
+    })
+  })
+})
+
+describe("segundo plano", () => {
+  const lanzar = orden(contraste(), { running: true, exit: null, shellId: "sh_1" })
+  const esperar = (metadata: Record<string, unknown>, input = {}): Hecho => ({
+    tool: "shell_wait",
+    input: { shell_id: "sh_1", ...input },
+    metadata: { shellId: "sh_1", running: false, ...metadata },
+  })
+  test("vale el resultado final de shell_wait, desde que arrancó", () => {
+    expect(estado([editar()], [lanzar]).estado).toBe("ninguna")
+    expect(estado([editar()], [lanzar], [esperar({ running: true, exit: null })]).estado).toBe("ninguna")
+    expect(estado([editar()], [lanzar], [esperar({ exit: 0 })]).estado).toBe("suficiente")
+    expect(estado([editar()], [lanzar], [esperar({ exit: 1 })])).toMatchObject({ estado: "fallida", fallo: true })
+    expect(estado([editar()], [lanzar], [esperar({ exit: 0 }, { terminate: true })]).estado).toBe("ninguna")
+    expect(estado([editar()], [lanzar], [editar()], [esperar({ exit: 0 })]).estado).toBe("anterior")
+  })
+})
+
+test("los pasos se cuentan por pedido", () => {
+  expect(ComprobacionCambio.pasosDados([...historia([], [], []), ...historia([], [])])).toBe(2)
+})
+
+test("los parches leídos no pasan de un pedido a otro", () => {
+  const leidos = ComprobacionCambio.leidos()
+  leidos.de("a").set("x", { patch: "p", binary: false })
+  expect(leidos.de("a").size).toBe(1)
+  expect(leidos.de("b").size).toBe(0)
+  expect(leidos.de("a").size).toBe(0)
+})

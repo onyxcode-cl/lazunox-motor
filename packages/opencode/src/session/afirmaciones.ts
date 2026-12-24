@@ -17,7 +17,7 @@ const HECHO =
 const NO_HECHO =
   /\b(?:puedes|podr[íi]as|debes|conviene|recomiendo|para (?:ejecutar|correr|probar|verificar|comprobar)|si (?:quieres|prefieres|ejecutas)|cuando|pendientes?|falta|faltan|you can|should|if you|to (?:run|verify|check|test)|will)\b|\b(?:no|sin|nunca|not|never|without|didn't|couldn't|wasn't)\b[^.;]{0,40}(?:ejecut|corr[ieí]|verific|comprob|pud[eo]|pued[eo]|run\b|ran\b|execut|verif|check)|\b(?:ejecuta|corre|usa|prueba|run|use|try)\b (?:`|con\b|with\b|el\b|the\b)/iu
 /** La persona pidió contestar sin trabajar: citar una comprobación anterior es lo correcto. */
-const SIN_HERRAMIENTAS =
+export const SIN_HERRAMIENTAS =
   /\b(?:no uses|sin usar|sin|no (?:utilices|ejecutes|corras)|do(?: not|n't) use|without(?: using)?|no) (?:ninguna |ning[uú]n |any |las |the )?(?:herramientas?|tools?|comandos?|commands?|nada)\b/i
 /** El pedido mismo es una comprobación: contestarla sin abrir nada no puede salir de este turno. */
 const PIDE_COMPROBAR =
@@ -87,5 +87,8 @@ export function aviso(historial: readonly SessionV1.WithParts[], respuesta: read
     .filter(Boolean)
     .join(" ")
 }
+
+/** Sin turno para corregirlo, al menos la persona debe saberlo. */
+export const LIMITE = "Aviso de Lazunox: esta respuesta da por hecha una comprobación que no se completó en este pedido."
 
 export * as Afirmaciones from "./afirmaciones"

@@ -68,6 +68,8 @@ import { proximaEntrada } from "./proxima-entrada"
 import { Continuidad } from "./continuidad"
 import { SoloGratis } from "./solo-gratis"
 import { Afirmaciones } from "./afirmaciones"
+import { ComprobacionCambio } from "./comprobacion-cambio"
+import { Snapshot } from "@/snapshot"
 import { EvidenciaTurno } from "./evidencia-turno"
 import { Todo } from "./todo"
 import { finalTitle, tituloBreve } from "./title"
@@ -111,6 +113,10 @@ IMPORTANT:
 - This tool provides your final answer - no further actions are taken after calling it`
 
 const STRUCTURED_OUTPUT_SYSTEM_PROMPT = `IMPORTANT: The user has requested structured output. You MUST use the StructuredOutput tool to provide your final response. Do NOT respond with plain text - you MUST call the StructuredOutput tool with your answer formatted according to the schema.`
+
+/** Archivos y tamaño que se miran al cerrar un turno para saber si cambió la lógica. */
+const MAX_PARCHES = 20
+const MAX_PARCHE_BYTES = 200_000
 
 const COMPACTACION_SIN_PROGRESO =
   "La compactación automática no avanza: después del resumen se repitieron las mismas acciones y el contexto volvió a llenarse. Se detuvo para no gastar cuota ni repetir herramientas. Reformula el pedido, divídelo o usa un modelo con más contexto."
@@ -191,6 +197,7 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const todos = yield* Todo.Service
     const storage = yield* Storage.Service
+    const snapshot = yield* Snapshot.Service
     const { db } = database
     const ops = Effect.fn("SessionPrompt.ops")(function* (freeOnly: boolean) {
       return {
@@ -1389,6 +1396,111 @@ const layer = Layer.effect(
     })
 
     /**
+     * Última mirada antes de cerrar: comprobaciones afirmadas que no se hicieron y cambios de lógica sin contraste posterior. Devuelve un solo
+     * aviso para un turno más, o deja dicho el límite en la respuesta cuando no queda oportunidad (ya se usó, se negó un permiso, la persona
+     * no quiere pruebas, no hay shell o se llegó al tope de pasos).
+     */
+    const comprobarCierre = Effect.fn("SessionPrompt.comprobarCierre")(function* (input: {
+      session: Session.Info
+      lastUser: SessionV1.User
+      asistente: SessionV1.Assistant
+      parts: SessionV1.Part[]
+      historial: SessionV1.WithParts[]
+      rechazo: boolean
+      leidos: ComprobacionCambio.Leidos
+    }) {
+      const { session, lastUser, asistente, historial } = input
+      const ctx = yield* InstanceState.context
+      const real = historial.findLast(Continuidad.pedidoReal)
+      const pedido = (real && Continuidad.referencia(real)?.texto) ?? ""
+      const afirmacion =
+        Afirmaciones.activo() && !input.rechazo && asistente.finish === "stop"
+          ? Afirmaciones.aviso(historial, input.parts)
+          : undefined
+      const noProbar = ComprobacionCambio.prohibe(pedido)
+      const dados = ComprobacionCambio.avisados(historial)
+      const cambio = yield* Effect.gen(function* () {
+        if (!ComprobacionCambio.activo() || dados.has("limite") || noProbar || Afirmaciones.SIN_HERRAMIENTAS.test(pedido))
+          return
+        const relativo = (archivo: string) =>
+          path.relative(ctx.worktree === "/" ? ctx.directory : ctx.worktree, archivo).replaceAll("\\", "/")
+        // Lo que ya guardó cada herramienta basta casi siempre: sin código cambiado o con todo comprobado no se toca el disco.
+        const porLeer = ComprobacionCambio.porResolver(historial).slice(-MAX_PARCHES)
+        if (porLeer.every((c) => c.conocido) && !ComprobacionCambio.falta(ComprobacionCambio.resumir(historial))) return
+        const leidos = input.leidos.de(real?.info.id)
+        const leer = (desde: string, hasta: string, archivo: string) =>
+          Effect.gen(function* () {
+            const clave = [desde, hasta, archivo].join("\n")
+            const previo = leidos.get(clave)
+            if (previo) return previo
+            const diff = yield* snapshot.fileDiff(desde, hasta, relativo(archivo), MAX_PARCHE_BYTES)
+            leidos.set(clave, diff)
+            return diff
+          })
+        const parches = new Map(
+          (yield* Effect.forEach(
+            porLeer,
+            (c) =>
+              leer(c.desde, c.hasta, c.archivo).pipe(
+                Effect.map(({ patch }) => [ComprobacionCambio.clave(c.messageID, c.archivo), patch] as const),
+              ),
+            { concurrency: 4 },
+          )).filter(([, patch]) => patch),
+        )
+        const visto = ComprobacionCambio.resumir(historial, parches)
+        if (!ComprobacionCambio.falta(visto)) return
+        // Antes de gastar una petición: lo que quedó igual que al empezar el pedido no hay que comprobarlo.
+        const { desde, hasta, vistos } = ComprobacionCambio.extremos(historial)
+        const netos = visto.rutas.filter((a) => vistos.has(a)).slice(-MAX_PARCHES)
+        const revertidos = new Set(
+          netos.length && desde && hasta && (yield* snapshot.hasMany([desde, hasta])).size === new Set([desde, hasta]).size
+            ? (yield* Effect.forEach(
+                netos,
+                (archivo) => leer(desde, hasta, archivo).pipe(Effect.map((neto) => (!neto.patch && !neto.binary ? [archivo] : []))),
+                { concurrency: 4 },
+              )).flat()
+            : [],
+        )
+        const resultado = revertidos.size ? ComprobacionCambio.resumir(historial, parches, revertidos) : visto
+        return ComprobacionCambio.falta(resultado) ? resultado : undefined
+      })
+      if (!afirmacion && !cambio) return
+      const agent = yield* agents.get(lastUser.agent)
+      const sinTurno =
+        input.rechazo ||
+        noProbar ||
+        asistente.finish !== "stop" ||
+        !agent ||
+        lastUser.tools?.[ShellID.ToolID] === false ||
+        Permission.disabled(
+          [ShellID.ToolID],
+          Permission.efectivo({ agent, session, directory: ctx.directory }),
+        ).has(ShellID.ToolID) ||
+        // El turno extra vuelve a contar desde cero: no se da si el pedido ya gastó los pasos del agente.
+        ComprobacionCambio.pasosDados(historial) >= (agent.steps ?? Infinity)
+      const aviso = sinTurno || !cambio ? undefined : ComprobacionCambio.siguiente(cambio, dados)
+      if (!sinTurno && (afirmacion || aviso))
+        return {
+          texto: [afirmacion, aviso && cambio && ComprobacionCambio.texto(aviso, cambio)].filter(Boolean).join("\n\n"),
+          metadata: {
+            ...(afirmacion ? { [Afirmaciones.MARCA]: "aviso" } : {}),
+            ...(aviso ? { [ComprobacionCambio.MARCA]: aviso } : {}),
+          },
+        }
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: asistente.id,
+        sessionID: asistente.sessionID,
+        type: "text",
+        text: "\n\n" + [afirmacion && Afirmaciones.LIMITE, cambio && ComprobacionCambio.limite(cambio)].filter(Boolean).join("\n"),
+        metadata: {
+          ...(afirmacion ? { [Afirmaciones.MARCA]: "limite" } : {}),
+          ...(cambio ? { [ComprobacionCambio.MARCA]: "limite" } : {}),
+        },
+      })
+    })
+
+    /**
      * Se llama cuando el bucle de un turno terminó. Devuelve `true` si dejó un mensaje sintético nuevo y hay que dar otro turno
      * (continuación del objetivo o razón de un gancho `Stop`). Sin objetivo y sin ganchos no hace nada.
      */
@@ -1398,6 +1510,7 @@ const layer = Layer.effect(
       msgs: SessionV1.WithParts[],
       historial: SessionV1.WithParts[],
       intentos: SessionV1.WithParts[],
+      leidos: ComprobacionCambio.Leidos,
     ) {
       const id = String(sessionID)
       const cierre = CierreTurno.paraContinuar(msgs)
@@ -1525,17 +1638,24 @@ const layer = Layer.effect(
       }
 
       // Gancho Stop (3D): solo si la sesión iba a terminar de verdad; nunca después de agotar el presupuesto ni tras un rechazo.
-      if (sinGancho || rechazo) return { seguir: false, detener: true }
+      // Con objetivo decide su propio revisor; un ayudante responde a quien lo llamó.
+      const propio = !obj && session.parentID === undefined
+      const comprobar = comprobarCierre({ session, lastUser, asistente, parts: cierre.parts, historial, rechazo, leidos })
+      if (sinGancho || rechazo) {
+        if (propio) yield* comprobar
+        return { seguir: false, detener: true }
+      }
       if ((obj && Objetivo.obtener(id) !== obj) || Presupuesto.estaAgotado(id, session.metadata))
         return { seguir: false }
-      // Lazunox: la respuesta afirma una comprobación que no se hizo en este pedido. Un solo turno para hacerla o corregir lo dicho.
-      // Con objetivo decide su propio revisor; un ayudante responde a quien lo llamó.
-      if (!obj && session.parentID === undefined && cierre.assistant.finish === "stop" && Afirmaciones.activo()) {
-        const aviso = Afirmaciones.aviso(historial, cierre.parts)
-        if (aviso) {
-          yield* mensajeSintetico(sessionID, lastUser, aviso, { [Afirmaciones.MARCA]: "aviso" })
-          return { seguir: true, ganchos }
-        }
+      // Lazunox: un solo turno para hacer o corregir lo que falta por comprobar.
+      const aviso = propio && cierre.assistant.finish === "stop" ? yield* comprobar : undefined
+      if (aviso) {
+        // Mirar las instantáneas tarda. Si entretanto llegó otro pedido, se atiende ese y no se le pone delante un aviso del anterior.
+        const recientes = yield* MessageV2.stream(sessionID, (m) => m.info.role === "user").pipe(
+          Effect.provideService(Database.Service, database),
+        )
+        if (recientes.at(-1)?.info.id === lastUser.id) yield* mensajeSintetico(sessionID, lastUser, aviso.texto, aviso.metadata)
+        return { seguir: true, ganchos }
       }
       if (ganchos >= MAX_CONTINUACIONES_GANCHO) return { seguir: false }
       const salida = yield* plugin.trigger(
@@ -1554,9 +1674,10 @@ const layer = Layer.effect(
       ganchos?: number,
       todoProgress?: ReturnType<typeof SessionReminders.todoProgress>,
       closeTodo?: boolean,
+      leidos?: ComprobacionCambio.Leidos,
     ) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
       "SessionPrompt.run",
-    )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false) {
+    )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false, leidos = ComprobacionCambio.leidos()) {
         const ctx = yield* InstanceState.context
         // La fecha y las referencias se fijan al primer paso del turno, por modelo. El listado de la carpeta se lee una vez por turno.
         // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.
@@ -2026,14 +2147,14 @@ const layer = Layer.effect(
           if (historial !== msgs && historial.at(-1)?.info.id !== msgs.at(-1)?.info.id)
             return yield* lastAssistant(sessionID)
           const intentos = compacto ? Continuidad.intentos(historial) : msgs
-          const despues = yield* despuesDelBucle(sessionID, ganchos, msgs, historial, intentos)
-          if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos, todoProgress)
+          const despues = yield* despuesDelBucle(sessionID, ganchos, msgs, historial, intentos, leidos)
+          if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos)
 
           const asistente = CierreTurno.paraPlan(intentos, session, step)
           if (!despues.detener && asistente && !Presupuesto.estaAgotado(String(sessionID), session.metadata)) {
             const plan = yield* todos.get(sessionID)
             if (SessionReminders.falloPendiente(historial, plan)) yield* avisarFalloPlan(asistente)
-            else if (Todo.pendientes(plan)) return yield* runLoop(sessionID, ganchos, todoProgress, true)
+            else if (Todo.pendientes(plan)) return yield* runLoop(sessionID, ganchos, todoProgress, true, leidos)
           }
         }
 
@@ -2330,6 +2451,7 @@ export const node = LayerNode.make({
     Database.node,
     Todo.node,
     Storage.node,
+    Snapshot.node,
   ],
 })
 
