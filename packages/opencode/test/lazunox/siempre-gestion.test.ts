@@ -6,6 +6,7 @@ import { Effect, Layer, Option } from "effect"
 import { HttpClientResponse } from "effect/unstable/http"
 import { archivo, borrarTodas, borrarUno, guardar, idDe, leer, persistible } from "../../src/permission/siempre-disco"
 import { Permission } from "../../src/permission"
+import { Plugin } from "../../src/plugin"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -193,7 +194,7 @@ describe("rutas /permission/siempre", () => {
 // --- El servicio: lo borrado deja de valer en memoria ---
 const noopBootstrap = Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))
 const envServicio = AppNodeBuilder.build(
-  LayerNode.group([Permission.node, EventV2Bridge.node, CrossSpawnSpawner.node, InstanceStore.node]),
+  LayerNode.group([Permission.node, Plugin.node, EventV2Bridge.node, CrossSpawnSpawner.node, InstanceStore.node]),
   [[InstanceStore.bootstrapNode, noopBootstrap]],
 )
 const itServicio = testEffect(envServicio)
@@ -215,6 +216,8 @@ describe("Permission.siempre (servicio)", () => {
       const lista = yield* svc.siempre!.listar()
       expect(lista.activo).toBe(true)
       expect(lista.reglas).toHaveLength(2)
+      // La primera petición sin aprobar carga configuración y complementos: ese tiempo no es parte del plazo que mide si quedó esperando.
+      yield* (yield* Plugin.Service).init()
       expect(yield* pide("git status -s")).toEqual(Option.some("aprobada"))
       expect(yield* svc.siempre!.borrar(lista.reglas[0]!.id)).toBe(true)
       expect(yield* svc.siempre!.borrar(lista.reglas[0]!.id)).toBe(false)
