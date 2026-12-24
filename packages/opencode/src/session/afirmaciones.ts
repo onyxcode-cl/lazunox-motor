@@ -53,9 +53,13 @@ export function programasSinEjecutar(texto: string, hechos: string): string[] {
 
 /**
  * La respuesta final afirma una comprobación que en ESTE pedido no ocurrió, o da por buenas unas pruebas que fallaron o que son de antes
- * del último cambio. Devuelve el aviso para el modelo, o `undefined`. Solo hechos observables; ante la duda, nada.
+ * del último cambio. Devuelve el aviso para el modelo, o `undefined`. Solo hechos observables; ante la duda, nada. `pide`: qué hacer ahora.
  */
-export function aviso(historial: readonly SessionV1.WithParts[], respuesta: readonly SessionV1.Part[]): string | undefined {
+export function aviso(
+  historial: readonly SessionV1.WithParts[],
+  respuesta: readonly SessionV1.Part[],
+  pide = CIERRE,
+): string | undefined {
   const inicio = historial.findLastIndex(Continuidad.pedidoReal)
   if (inicio === -1) return
   const turno = historial.slice(inicio)
@@ -71,7 +75,7 @@ export function aviso(historial: readonly SessionV1.WithParts[], respuesta: read
   const programas = programasSinEjecutar(final, ejecutado(partes))
   const evidencia = EvidenciaTurno.resumir(historial)
   const pruebas =
-    (evidencia.fallidas > 0 || evidencia.anteriores > 0) &&
+    (evidencia.fallidas > 0 || evidencia.anteriores > 0 || !!evidencia.dudosas) &&
     final.split("\n").some((l) => PRUEBAS_BIEN.test(l) && !PRUEBAS_MAL.test(l) && !NO_HECHO.test(l))
   if (!programas.length && !pruebas) return
   return [
@@ -79,16 +83,27 @@ export function aviso(historial: readonly SessionV1.WithParts[], respuesta: read
       ? `Tu respuesta da por hecha una comprobación con ${programas.map((n) => `\`${n}\``).join(", ")}, pero en este pedido no se ejecutó.`
       : "",
     pruebas && evidencia.fallidas > 0 ? "Tu respuesta da las pruebas por buenas, pero su última ejecución falló." : "",
-    pruebas && !evidencia.fallidas
-      ? "Tu respuesta da las pruebas por buenas, pero se ejecutaron antes del último cambio."
+    pruebas && !evidencia.fallidas && evidencia.anteriores > 0
+      ? evidencia.correctas > 0
+        ? "Tu respuesta da las pruebas por buenas. Tras el último cambio pasó una, pero otra que habías ejecutado antes no se ha repetido."
+        : "Tu respuesta da las pruebas por buenas, pero se ejecutaron antes del último cambio."
       : "",
-    "Haz ahora esa comprobación de verdad, sin repetir cambios ya hechos, y responde de nuevo completo con lo que salga. Si no puedes hacerla o no tienes permiso, corrige la respuesta y di con claridad qué quedó sin comprobar.",
+    pruebas && !evidencia.fallidas && !evidencia.anteriores
+      ? "Tu respuesta da las pruebas por buenas. Las repetiste tras el último cambio, pero dentro de una orden cuyo código de salida no deja ver si pasaron. Ejecútalas solas."
+      : "",
+    pide,
   ]
     .filter(Boolean)
     .join(" ")
 }
 
+const CIERRE =
+  "Haz ahora esa comprobación de verdad, sin repetir cambios ya hechos, y responde de nuevo completo con lo que salga. Si no puedes hacerla o no tienes permiso, corrige la respuesta y di con claridad qué quedó sin comprobar."
+/** Junto a la petición de comprobar el cambio, que ya dice cómo cerrar. */
+export const JUNTO = "Hazlo en el mismo turno que lo siguiente, sin repetir lo que ya pasó sobre esta versión."
+
 /** Sin turno para corregirlo, al menos la persona debe saberlo. */
-export const LIMITE = "Aviso de Lazunox: esta respuesta da por hecha una comprobación que no se completó en este pedido."
+export const LIMITE =
+  "Aviso de Lazunox: esta respuesta da por hecha una comprobación que no se completó en este pedido."
 
 export * as Afirmaciones from "./afirmaciones"

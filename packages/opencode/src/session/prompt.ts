@@ -1444,8 +1444,19 @@ const layer = Layer.effect(
       restantes: number
       leidos: ComprobacionCambio.Leidos
     }) {
-      const { session, msgs } = input
+      const { session } = input
       if (!ComprobacionCambio.activo() || session.parentID !== undefined || Objetivo.activo(String(session.id))) return
+      // Si el resumen dejó fuera el pedido, mandan sus palabras y lo hecho desde entonces. Solo se lee tras editar o ejecutar algo.
+      const oculto = input.msgs.some(Continuidad.marcador) && !input.msgs.some(Continuidad.pedidoReal)
+      if (oculto && !ComprobacionCambio.interesa(input.msgs)) return
+      const msgs = oculto
+        ? (yield* MessageV2.stream(session.id, Continuidad.pedidoReal).pipe(
+            Effect.provideService(Database.Service, database),
+          ))
+            .toReversed()
+            // La respuesta de este paso ya está guardada, y todavía vacía.
+            .filter((m, i, todos) => i <= todos.findLastIndex((x) => x.info.id === input.msgs.at(-1)?.info.id))
+        : input.msgs
       const destino = ComprobacionCambio.anotable(msgs)
       if (!destino) return
       const dadas = ComprobacionCambio.notas(msgs)
@@ -1481,7 +1492,7 @@ const layer = Layer.effect(
         ...part,
         state: { ...state, metadata: { ...state.metadata, [ComprobacionCambio.NOTA]: nota } },
       } satisfies SessionV1.ToolPart)
-      const mensaje = msgs.find((m) => m.info.id === part.messageID)
+      const mensaje = input.msgs.find((m) => m.info.id === part.messageID)
       if (mensaje) mensaje.parts = mensaje.parts.map((p) => (p.id === part.id ? anotada : p))
     })
 
@@ -1547,7 +1558,16 @@ const layer = Layer.effect(
       const aviso = sinTurno || !cambio ? undefined : ComprobacionCambio.siguiente(cambio, dados)
       if (!sinTurno && (afirmacion || aviso))
         return {
-          texto: [afirmacion, aviso && cambio && ComprobacionCambio.texto(aviso, cambio)].filter(Boolean).join("\n\n"),
+          // Un solo encargo: con los dos avisos, el del cambio ya dice cómo comprobar y cómo cerrar.
+          texto:
+            aviso && cambio
+              ? [
+                  afirmacion && Afirmaciones.aviso(historial, input.parts, Afirmaciones.JUNTO),
+                  ComprobacionCambio.texto(aviso, cambio),
+                ]
+                  .filter(Boolean)
+                  .join("\n\n")
+              : (afirmacion ?? ""),
           metadata: {
             ...(afirmacion ? { [Afirmaciones.MARCA]: "aviso" } : {}),
             ...(aviso ? { [ComprobacionCambio.MARCA]: aviso } : {}),

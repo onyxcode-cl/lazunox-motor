@@ -1,6 +1,9 @@
 import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import path from "path"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { MessageID, PartID } from "../../src/session/schema"
+import { Afirmaciones } from "../../src/session/afirmaciones"
 import { ComprobacionCambio } from "../../src/session/comprobacion-cambio"
 import { conEntorno, it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
 
@@ -24,7 +27,8 @@ const CORTO = correr(
   "for (let t = 0; t <= 60; t++) for (const c of [1, 2, 5]) assert.equal(reparto(t, c), cuenta(t, c))",
 )
 
-const preparar = (pedido = "Un grupo incompleto ocupa un cupo más. Corrige el cálculo.", ajustes = {}) =>
+const PEDIDO = "Un grupo incompleto ocupa un cupo más. Corrige el cálculo."
+const preparar = (pedido = PEDIDO, ajustes = {}, agente = "build") =>
   Effect.gen(function* () {
     const { dir, llm } = yield* useServerConfig()
     const archivo = path.join(dir, "reparto.mjs")
@@ -34,6 +38,13 @@ const preparar = (pedido = "Un grupo incompleto ocupa un cupo más. Corrige el c
       await Bun.write(archivo, codigo("Math.floor(total / cupo)"))
     })
     const s = yield* sesionConPeticion(pedido)
+    if (agente !== "build")
+      yield* s.prompt.prompt({
+        sessionID: s.session.id,
+        agent: agente,
+        noReply: true,
+        parts: [{ type: "text", text: pedido }],
+      })
     return {
       ...s,
       dir,
@@ -254,3 +265,183 @@ describe("bucle: cuándo no se pide", () => {
     { git: true },
   )
 })
+
+const PRUEBAS = `${EJECUTA} test reparto.test.mjs`
+const contraste = (nombre: string, bucles: string) =>
+  `import { test } from "bun:test"\nimport assert from "node:assert"\nimport { ${nombre} as f } from "./${nombre}.mjs"\nconst cuenta = (t, c) => { let e = 0; for (let i = 0; i < t; i += c) e++; return e }\ntest("${nombre}", () => { ${bucles} })\n`
+const CRUCE = "for (let t = 0; t <= 60; t++) for (let c = 1; c <= 20; c++) assert.equal(f(t, c), cuenta(t, c))"
+const DIAGONAL = "for (let t = 1; t <= 200; t++) assert.equal(f(t, t), 1)"
+
+type Listo = Effect.Success<ReturnType<typeof preparar>>
+
+for (const [modo, agente] of [
+  ["Code", "build"],
+  ["Overdrive", "tasks"],
+] as const) {
+  const caso = (
+    nombre: string,
+    prueba: (
+      s: Listo,
+    ) => Effect.Effect<void, unknown, Effect.Services<ReturnType<typeof preparar | typeof todasLasPartes>>>,
+    pedido = PEDIDO,
+  ) =>
+    it.instance(
+      `${modo}: ${nombre}`,
+      () => Effect.flatMap(preparar(pedido, { agent: { tasks: { mode: "primary" } } }, agente), prueba),
+      { git: true },
+    )
+
+  describe(`bucle en ${modo}: qué acredita y qué se repite`, () => {
+    caso("las pruebas encadenadas con el contraste no se piden otra vez", (s) =>
+      Effect.gen(function* () {
+        yield* Effect.promise(() =>
+          Bun.write(path.join(s.dir, "reparto.test.mjs"), contraste("reparto", "assert.equal(f(5, 2), 3)")),
+        )
+        yield* s.bash({ command: PRUEBAS, description: "Pruebas" })
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.bash({ ...CRUZADO, command: `${PRUEBAS} && ${CRUZADO.command}` })
+        yield* s.llm.text("Corregido. Las pruebas pasan correctamente.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        expect((yield* s.notas).avisos).toEqual([])
+        expect(yield* s.llm.calls).toBe(4)
+      }),
+    )
+
+    caso("una buena prueba de otro archivo no acredita el cálculo mal comprobado", (s) =>
+      Effect.gen(function* () {
+        yield* s.llm.tool("write", {
+          filePath: path.join(s.dir, "grupos.mjs"),
+          content: "export function grupos(t, c) {\n  return Math.ceil(t / c)\n}\n",
+        })
+        yield* s.editar(FLOOR, MAL)
+        yield* s.llm.tool("write", {
+          filePath: path.join(s.dir, "reparto.test.mjs"),
+          content: contraste("reparto", DIAGONAL),
+        })
+        yield* s.llm.tool("write", {
+          filePath: path.join(s.dir, "grupos.test.mjs"),
+          content: contraste("grupos", CRUCE),
+        })
+        yield* s.bash({ command: `${PRUEBAS} grupos.test.mjs`, description: "Pruebas" })
+        yield* s.llm.text("Listo.")
+        yield* s.bash(CRUZADO)
+        yield* s.editar(MAL, BIEN)
+        yield* s.bash(CRUZADO)
+        yield* s.llm.text("Corregido.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.avisos).toEqual(["pedir"])
+        const aviso = JSON.stringify((yield* s.llm.inputs)[6])
+        expect(aviso).toContain("Cambiaste la lógica de `reparto.mjs` y falta")
+        expect(yield* Effect.promise(() => Bun.file(s.archivo).text())).toBe(codigo(BIEN))
+      }),
+    )
+
+    caso("una prueba puntual después del cruce no deshace lo comprobado", (s) =>
+      Effect.gen(function* () {
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.bash(CRUZADO)
+        yield* s.bash(correr("assert.equal(reparto(0, 7), 0)"))
+        yield* s.bash(SUELTO)
+        yield* s.llm.text("Listo.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        expect(yield* s.notas).toMatchObject({ notas: [["edit", "antes"]], avisos: [] })
+        expect(yield* s.llm.calls).toBe(5)
+      }),
+    )
+
+    caso("si faltan las dos cosas se piden juntas y una sola vez", (s) =>
+      Effect.gen(function* () {
+        yield* s.bash({ command: "npm test || exit 1", description: "Pruebas" })
+        yield* s.bash({ command: "node --test falta.test.mjs", description: "Pruebas" })
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.llm.text("Corregido. Las pruebas pasan correctamente.")
+        yield* s.bash({ ...CRUZADO, command: `${CRUZADO.command}` })
+        yield* s.llm.text("Corregido y comprobado.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        expect((yield* s.notas).avisos).toEqual(["pedir"])
+        const aviso = JSON.stringify((yield* s.llm.inputs)[4])
+        expect(aviso).toContain(Afirmaciones.JUNTO)
+        expect(aviso).toContain("falta una comprobación independiente")
+        // Un solo cierre: no se le dice dos veces cómo responder.
+        expect(aviso).not.toContain("Haz ahora esa comprobación de verdad")
+        expect(yield* s.llm.calls).toBe(6)
+      }),
+    )
+
+    for (const [pedido, notas] of [
+      [PEDIDO, [["edit", "antes"]]],
+      ["Corrige el cálculo, no hagas pruebas.", []],
+    ] as const)
+      caso(
+        `tras compactar manda el pedido vigente: ${pedido}`,
+        (s) =>
+          Effect.gen(function* () {
+            const { id: sessionID } = s.session
+            const actual = (yield* s.sessions.messages({ sessionID })).at(-1)!.info
+            if (actual.role !== "user") throw new Error("falta el pedido")
+            const { model } = actual
+            const mensaje = <I extends SessionV1.Info>(info: I, parte: Record<string, unknown>) =>
+              Effect.gen(function* () {
+                yield* s.sessions.updateMessage(info)
+                yield* s.sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: info.id,
+                  sessionID,
+                  ...parte,
+                } as SessionV1.Part)
+                return info
+              })
+            const marca = yield* mensaje(
+              {
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                agent: agente,
+                model,
+                time: { created: Date.now() },
+              },
+              { type: "compaction", auto: true },
+            )
+            yield* mensaje(
+              {
+                id: MessageID.ascending(),
+                role: "assistant",
+                sessionID,
+                parentID: marca.id,
+                mode: "compaction",
+                agent: "compaction",
+                summary: true,
+                finish: "stop",
+                path: { cwd: s.dir, root: s.dir },
+                cost: 0,
+                tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                ...model,
+                time: { created: Date.now(), completed: Date.now() },
+              },
+              { type: "text", text: "Se estaba corrigiendo un cálculo." },
+            )
+            yield* mensaje(
+              {
+                id: MessageID.ascending(),
+                role: "user",
+                sessionID,
+                agent: agente,
+                model,
+                time: { created: Date.now() },
+              },
+              { type: "text", text: "Continúa.", synthetic: true, metadata: { compaction_continue: true } },
+            )
+            yield* s.editar(FLOOR, BIEN)
+            yield* s.bash(CRUZADO)
+            yield* s.llm.text("Listo.")
+            yield* s.prompt.loop({ sessionID })
+            const r = yield* s.notas
+            expect(r.notas).toEqual(notas.map((n) => [...n]))
+            expect(r.avisos).toEqual([])
+            expect((yield* s.llm.inputs).map(veces)).toEqual(notas.length ? [0, 1, 1] : [0, 0, 0])
+          }),
+        pedido,
+      )
+  })
+}

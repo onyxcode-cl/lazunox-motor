@@ -4,6 +4,7 @@ import { CambioLogica } from "./cambio-logica"
 import { Continuidad } from "./continuidad"
 import { OrdenShell } from "./orden-shell"
 import { ProgramaComprobacion } from "./programa-comprobacion"
+import { VariedadCasos } from "./variedad-casos"
 
 /** Marca del aviso. Queda en el historial guardado: reiniciar o compactar no da otra oportunidad. */
 export const MARCA = "lazunox_comprobacion"
@@ -348,8 +349,15 @@ export function resumir(
         ...lanzado.map((o) => o.ruta),
       ]),
     ]
-    const codigo = programas.map(ProgramaComprobacion.limpio).join("\n")
-    const contrasta = CONTRASTA.test(codigo)
+    const vistos = programas.map((p) => {
+      const codigo = ProgramaComprobacion.limpio(p)
+      return {
+        p,
+        codigo,
+        contrasta: CONTRASTA.test(codigo),
+        temas: ProgramaComprobacion.ejerce(p, objetivos, proyecto),
+      }
+    })
     // Un tiempo agotado o una señal no demuestran ninguna diferencia.
     const parado = Number.isSafeInteger(c.exit) && c.exit !== 0 && noArranca(c.exit!, c.salida)
     const termino = Number.isSafeInteger(c.exit) && c.exit! >= 0 && c.exit! < 124
@@ -361,30 +369,56 @@ export function resumir(
       return termino && c.exit === 0 && segmento.acredita ? { ...datos, resultado: "existente" as const } : undefined
     }
     if (!temas.length) return
-    if (fallo) return contrasta ? { ...datos, resultado: "fallo" as const } : undefined
-    const debil = (motivo: NonNullable<Resultado["motivo"]>) => ({ ...datos, resultado: "debil" as const, motivo })
-    if (parado) return debil("arranque")
-    if (!termino || c.exit !== 0 || c.truncada) return debil("salida")
-    if (!temas.some((t) => logica.get(t)?.nivel === "calculo")) {
-      // Ver correr lo que cambió basta, si se ve algo y el fallo no quedó tapado.
-      if (!contrasta && callado) return debil("contraste")
-      return !segmento.acredita && (contrasta || /\b(?:\w*Error|Traceback|Exception|panic(?:ked)?)\b/.test(c.salida))
-        ? debil("salida")
-        : { ...datos, resultado: "bien" as const }
+    if (fallo) return vistos.some((v) => v.contrasta) ? { ...datos, resultado: "fallo" as const } : undefined
+    const tapado = parado ? "arranque" : !termino || c.exit !== 0 || c.truncada ? "salida" : undefined
+    /** Cada objetivo responde por sí mismo: una buena prueba de otro archivo no dice nada de este. */
+    const demuestra = (tema: string): Prueba => {
+      if (tapado) return { motivo: tapado }
+      const suyos = vistos.filter((v) => v.temas.includes(tema))
+      const contrastan = suyos.filter((v) => v.contrasta)
+      const cambio = logica.get(tema)!
+      if (cambio.nivel !== "calculo") {
+        // Ver correr lo que cambió basta, si se ve algo y el fallo no quedó tapado.
+        if (!contrastan.length && callado) return { motivo: "contraste" }
+        return !segmento.acredita &&
+          (contrastan.length || /\b(?:\w*Error|Traceback|Exception|panic(?:ked)?)\b/.test(c.salida))
+          ? { motivo: "salida" }
+          : { casos: [] }
+      }
+      if (!contrastan.length) return { motivo: "contraste" }
+      const propios = contrastan.filter((v) => !CambioLogica.copia(cambio.lineas, v.p.codigo, tema))
+      if (!propios.length) return { motivo: "copia" }
+      if (!segmento.acredita) return { motivo: "salida" }
+      const objetivo = objetivos.find((o) => o.ruta === tema)!
+      const casos = propios.flatMap((v) => {
+        const visto = ProgramaComprobacion.observar(v.p, objetivo, objetivos, proyecto)
+        if (visto?.ignorada) return []
+        const asertos = v.codigo.match(/\bassert\w*(?:\.\w+)?!?\s*\(?|\bexpect\s*\(/g)?.length ?? 0
+        return [
+          { llamadas: visto?.llamadas ?? [], seguido: !!visto, asertos: RECORRE.test(v.codigo) ? CASOS : asertos },
+        ]
+      })
+      return casos.length ? { casos } : { motivo: "contraste" }
     }
-    if (!contrasta) return debil("contraste")
-    const crudo = programas.map((p) => p.codigo).join("\n")
-    if (cambiados.some(([archivo, l]) => temas.includes(archivo) && CambioLogica.copia(l.lineas, crudo, archivo)))
-      return debil("copia")
-    if (!RECORRE.test(codigo) && (codigo.match(/\bassert\w*(?:\.\w+)?!?\s*\(?|\bexpect\s*\(/g)?.length ?? 0) < CASOS)
-      return debil("casos")
-    if (!segmento.acredita) return debil("salida")
-    // Recorrer cada entrada por su lado no ejercita la operación que las combina.
-    const vistas = programas.flatMap((p) => ProgramaComprobacion.combina(p, objetivos, proyecto) ?? [])
-    if (vistas.includes("cruzada")) return { ...datos, resultado: "bien" as const }
-    return vistas.includes("sueltas")
-      ? debil("sueltas")
-      : { ...datos, resultado: "bien" as const, corta: vistas.includes("corta") }
+    return {
+      ...datos,
+      resultado: "visto" as const,
+      pruebas: temas.map((tema) => ({ tema, prueba: demuestra(tema) })),
+    }
+  }
+
+  /** Qué dicen juntas las comprobaciones de un objetivo, vengan en una orden o en varias. */
+  const juzgar = (casos: Caso[]): { motivo?: Resultado["motivo"]; corta?: boolean } => {
+    const visto = casos.every((v) => v.seguido)
+      ? VariedadCasos.veredicto(
+          casos.flatMap((v) => v.llamadas),
+          CASOS,
+        )
+      : undefined
+    if (visto === "sueltas") return { motivo: "sueltas" }
+    if (visto === "pocos") return { motivo: "casos" }
+    if (visto) return { corta: visto === "corta" }
+    return casos.reduce((n, v) => n + v.asertos, 0) < CASOS ? { motivo: "casos" } : {}
   }
 
   /** Fallos sin resolver. Que pase otra comprobación no los borra. */
@@ -396,10 +430,12 @@ export function resumir(
   const deAntes = new Set<string>()
   /** Cálculos comprobados sobre su última versión. */
   const cubiertos = new Set<string>()
-  let bien = false
-  let corta = false
+  /** Casos vistos de cada objetivo en su última versión, y qué les falta si no bastan. */
+  const casosDe = new Map<string, Caso[]>()
+  const motivos = new Map<string, NonNullable<Resultado["motivo"]>>()
+  const cortos = new Set<string>()
+  const vigentes = new Set<string>()
   let anterior = false
-  let motivo: Resultado["motivo"]
   for (const c of corridas(pasos)) {
     const partes = OrdenShell.segmentos(c.orden)
     for (const [i, segmento] of partes.entries()) {
@@ -424,19 +460,41 @@ export function resumir(
         partes.slice(0, i).some((s) => ESCRIBE.test(s.texto)) &&
         !partes.slice(i + 1).some((s) => ESCRIBE.test(s.texto))
       const vigente = c.inicio >= ultima || propia
-      if (r.resultado === "debil") {
-        if (vigente) motivo = r.motivo
-        else anterior = true
-        continue
+      const bien = new Set<string>()
+      for (const { tema, prueba } of r.resultado === "visto" ? r.pruebas : []) {
+        const alDia = propia || c.inicio >= logica.get(tema)!.fin
+        if (!vigente) anterior = true
+        if (prueba.motivo) {
+          if (vigente && !cubiertos.has(tema)) motivos.set(tema, prueba.motivo)
+          continue
+        }
+        if (!alDia) {
+          if (!juzgar(prueba.casos).motivo || logica.get(tema)!.nivel !== "calculo") bien.add(tema)
+          continue
+        }
+        const juntos = [...(casosDe.get(tema) ?? []), ...prueba.casos]
+        casosDe.set(tema, juntos)
+        const juicio = logica.get(tema)!.nivel === "calculo" ? juzgar(juntos) : {}
+        cortos.delete(tema)
+        if (juicio.corta) cortos.add(tema)
+        if (juicio.motivo) {
+          cubiertos.delete(tema)
+          if (vigente) motivos.set(tema, juicio.motivo)
+          continue
+        }
+        bien.add(tema)
+        cubiertos.add(tema)
+        motivos.delete(tema)
+        if (vigente) vigentes.add(tema)
       }
       for (const [id, p] of pendientes) {
         // Dos llamadas de una misma respuesta pueden correr a la vez: un éxito simultáneo no corrige el fallo.
         if (p.paso === c.paso) continue
-        const misma = id === r.id
         // Otra comprobación solo lo resuelve si contrasta lo mismo y entre medio se corrigió el código o se avisó de revisar cuál se equivoca.
         const cubre = p.existente
           ? r.corredor && (!r.alcance.length || (p.alcance.length > 0 && p.alcance.every((a) => r.alcance.includes(a))))
-          : r.resultado === "bien" && p.temas.every((t) => r.temas.includes(t))
+          : p.temas.every((t) => bien.has(t))
+        const misma = id === r.id && (existente || cubre)
         const revisada =
           cubre &&
           (ediciones.some((e) => logica.has(path.normalize(e.archivo)) && e.fin >= p.inicio && e.fin <= c.inicio) ||
@@ -444,12 +502,6 @@ export function resumir(
             contraejemplo(messages, p.inicio, c.inicio))
         if (misma || revisada) pendientes.delete(id)
       }
-      if (r.resultado === "existente") continue
-      for (const t of r.temas) if (propia || c.inicio >= logica.get(t)!.fin) cubiertos.add(t)
-      if (vigente) {
-        bien = true
-        corta = "corta" in r && r.corta === true
-      } else anterior = true
     }
   }
   const base = { nivel, archivos, rutas, fallo: pendientes.size > 0 }
@@ -457,7 +509,9 @@ export function resumir(
     return { ...base, estado: [...pendientes.values()].some((p) => p.inicio >= ultima) ? "fallida" : "anterior" }
   // Comprobar una cuenta no dice nada de otra que también cambió.
   const faltan = cambiados.flatMap(([ruta, l]) => (l.nivel === "calculo" && !cubiertos.has(ruta) ? [ruta] : []))
-  if (bien && !faltan.length) return { ...base, estado: "suficiente", ...(corta ? { corta } : {}) }
+  const bien = [...vigentes].some((t) => cubiertos.has(t))
+  const motivo = [...(bien ? faltan : rutas)].flatMap((t) => motivos.get(t) ?? [])[0]
+  if (bien && !faltan.length) return { ...base, estado: "suficiente", ...(cortos.size ? { corta: true } : {}) }
   if (bien)
     return {
       ...base,
@@ -469,6 +523,10 @@ export function resumir(
   if (motivo) return { ...base, estado: "insuficiente", motivo }
   return { ...base, estado: anterior ? "anterior" : "ninguna" }
 }
+
+/** Lo que una orden deja ver de un objetivo: por qué no vale, o con qué casos lo recorrió cada programa. */
+type Caso = { llamadas: VariedadCasos.Llamada[]; seguido: boolean; asertos: number }
+type Prueba = { motivo: NonNullable<Resultado["motivo"]> } | { motivo?: undefined; casos: Caso[] }
 
 /** Opciones cuyo valor va detrás, para no tomarlo por un archivo. */
 const CON_VALOR =
@@ -544,9 +602,28 @@ const contraejemplo = (messages: readonly SessionV1.WithParts[], desde: number, 
 /** Respuestas del asistente en el pedido actual, sin contar las de pedidos anteriores que sigan visibles. */
 export const pasosDados = (messages: readonly SessionV1.WithParts[]) => turno(messages).length
 
-const SIN_EJECUTAR =
-  /\b(?:no|sin|don't|do not|without)\s+(?:ejecutes|ejecutar|corras|correr|pruebes|probar|verifiques|verificar|compruebes|comprobar|run|running|test|testing|verify|verifying)\b/i
-export const prohibe = (pedido: string) => SIN_EJECUTAR.test(pedido)
+const NIEGA = String.raw`(?:no|sin|nunca|don't|do not|without|never)`
+/** Lo que se pide no ejecutar es todo, o son las pruebas. «No ejecutes el script en producción» deja probar aquí. */
+const SIN_EJECUTAR = new RegExp(
+  String.raw`\b${NIEGA}\s+(?:lo\s+|la\s+|los\s+|las\s+)?(?:ejecutes|ejecutar|ejecutarlo|corras|correr|lances|lanzar|run|running|execute|executing)(?:\s+(?:(?:ning[uú]n[ao]?|las?|los?|el|más|any|the|it|this)\s+)*(?:pruebas?|tests?|suite|nada|anything|código|code|programas?|comandos?|commands?|it|this))?\s*(?=$|[.,;:!?)\n]|\s(?:y|e|ni|o|and|or|nor|por|porque|please|solo|just|todavía|aún|yet|ahora|now)\b)`,
+  "iu",
+)
+const SIN_PROBAR = new RegExp(
+  String.raw`\b${NIEGA}\s+(?:lo\s+|la\s+|los\s+|las\s+)?(?:pruebes|probar|verifiques|verificar|compruebes|comprobar|test|testing|verify|verifying)\b`,
+  "iu",
+)
+const SIN_PRUEBAS =
+  /(?:\b(?:no\s+(?:hagas|realices|necesito|quiero|hace(?:n)?\s+falta)|omite|s[aá]ltate|sin(?:\s+(?:hacer|realizar))?|without|don't\s+(?:do|need|want)|do\s+not\s+(?:do|need|want))|(?<!\b(?:not|n't|never)\s)\bskip(?:ping)?)\s+(?:(?:ning[uú]n[ao]?|las?|los?|más|any|the|more)\s+)*(?:pruebas?|tests?|testing|verificaci(?:ón|ones)|comprobaci(?:ón|ones))\b/iu
+/** Solo limita dónde, o habla de algo que está sin pruebas. */
+const ACOTA =
+  /\ben\s+(?:producci[oó]n|prod|el\s+servidor|la\s+nube)\b|\b(?:in|on|against)\s+(?:production|prod|the\s+server)\b/iu
+const DESCRIBE =
+  /\b(?:est[aá]n?|sigue|qued[oóa]|hay|tiene|había|is|are|was)\s+(?:\S+\s+){0,2}?(?:sin|without)\s+(?:pruebas?|tests?)\b/iu
+export const prohibe = (pedido: string) =>
+  pedido.split(/(?<=[.;!?\n])\s*/).some((frase) => {
+    if (ACOTA.test(frase)) return false
+    return SIN_EJECUTAR.test(frase) || SIN_PROBAR.test(frase) || (SIN_PRUEBAS.test(frase) && !DESCRIBE.test(frase))
+  })
 
 export function avisados(messages: readonly SessionV1.WithParts[]) {
   const inicio = messages.findLastIndex(Continuidad.pedidoReal)
@@ -611,6 +688,16 @@ export function anotable(messages: readonly SessionV1.WithParts[]) {
     : undefined
 }
 
+/** El último paso editó o ejecutó algo. Lo demás no cambia qué falta por comprobar. */
+export function interesa(messages: readonly SessionV1.WithParts[]) {
+  const ultimo = messages.findLast((m) => m.info.role === "assistant")
+  return !!ultimo?.parts.some(
+    (p) =>
+      p.type === "patch" ||
+      (p.type === "tool" && /^(?:edit|write|apply_patch|multiedit|bash|shell|shell_wait)$/.test(p.tool)),
+  )
+}
+
 /** Qué indicación toca tras este paso, si toca alguna. */
 export function nota(r: Resultado, dadas: ReadonlySet<Nota>): { tipo: Nota; texto: string } | undefined {
   if (falta(r) && !dadas.has("antes"))
@@ -650,7 +737,7 @@ const POR_QUE: Record<NonNullable<Resultado["motivo"]>, string> = {
   copia: "La comprobación que hiciste repite la misma fórmula del código, así que comparte sus errores.",
   casos: "La comprobación que hiciste cubre muy pocos valores para un cálculo que puede fallar solo con algunos.",
   sueltas:
-    "La comprobación que hiciste varía cada entrada por separado, con las demás fijas, y así no se ven los fallos que solo aparecen al combinarlas.",
+    "La comprobación que hiciste no mueve las entradas de forma independiente: cada una cambia con las demás fijas o atada a otra, y así no se ven los fallos que solo aparecen al combinarlas.",
   contraste: "Imprimiste resultados, pero nada los comparó con un valor esperado.",
   salida: "La comprobación que hiciste no permite ver si falló: su salida o su código quedaron tapados o recortados.",
   arranque:

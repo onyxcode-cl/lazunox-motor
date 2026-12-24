@@ -67,31 +67,38 @@ export const limpio = (p: Programa) =>
     p.python ? "x.py" : "x.js",
   )
 
-/** Nombres locales de `a, { b, c as d }`, `{ a: b }`, `* as x` o `a as b`. */
-const locales = (enlace: string) =>
+/** Nombres de `a, { b, c as d }`, `{ a: b }`, `* as x` o `a as b`: el local y el que tiene en su archivo. */
+const parejas = (enlace: string) =>
   enlace
     .replace(/[{}()]/g, ",")
     .split(",")
-    .flatMap((x) => /([\p{L}_$][\p{L}\p{N}_$]*)\s*(?:=.*)?$/u.exec(x.trim())?.[1] ?? [])
+    .flatMap((x) => {
+      const local = /([\p{L}_$][\p{L}\p{N}_$]*)\s*(?:=.*)?$/u.exec(x.trim())?.[1]
+      if (!local) return []
+      return [{ local, propio: /^([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::|\s+as\s)/u.exec(x.trim())?.[1] ?? local }]
+    })
 
 interface Enlace {
   origen: string
   nombres: string[]
+  parejas: { local: string; propio: string }[]
   python: boolean
 }
 
 function enlaces(p: Programa): Enlace[] {
+  const enlace = (origen: string, texto: string, python: boolean): Enlace => {
+    const vistas = parejas(texto)
+    return { origen, nombres: vistas.map((x) => x.local), parejas: vistas, python }
+  }
   if (p.python)
     return [
-      ...[...p.codigo.matchAll(/(?:^|[\n;])\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n;]+)/g)].map((m) => ({
-        origen: m[1]!,
-        nombres: locales(m[2]!),
-        python: true,
-      })),
+      ...[...p.codigo.matchAll(/(?:^|[\n;])\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n;]+)/g)].map((m) =>
+        enlace(m[1]!, m[2]!, true),
+      ),
       ...[...p.codigo.matchAll(/(?:^|[\n;])\s*import\s+([^\n;]+)/g)].flatMap((m) =>
         m[1]!.split(",").map((x) => {
           const [origen, alias] = x.trim().split(/\s+as\s+/)
-          return { origen: origen!, nombres: [alias ?? origen!], python: true }
+          return { origen: origen!, nombres: [alias ?? origen!], parejas: [], python: true }
         }),
       ),
     ]
@@ -107,7 +114,7 @@ function enlaces(p: Programa): Enlace[] {
         /\bimport\s*\(\s*["'`]([^"'`]+)["'`]\s*\)\s*\.then\s*\(\s*(?:async\s*)?(?:\(\s*)?([\w$]+|\{[^}]*\})/g,
       ),
     ].map((m) => [m[1]!, m[2]!]),
-  ].map(([origen, enlace]) => ({ origen: origen!, nombres: locales(enlace!), python: false }))
+  ].map(([origen, texto]) => enlace(origen!, texto!, false))
 }
 
 /** `copia`: se llama igual que un archivo cambiado, pero está en otra carpeta. */
@@ -140,6 +147,11 @@ function destino(e: Enlace, p: Programa, cambiados: readonly Cambiado[]): Cambia
   return cambiados.find((c) => modulo(c.ruta) === sinExtension(path.posix.basename(origen)))
 }
 
+const redefine = (codigo: string, nombre: string) =>
+  new RegExp(
+    `\\b(?:function\\*?|def|fn|func|class)\\s+${escapar(nombre)}\\b|\\b(?:const|let|var)\\s+${escapar(nombre)}\\s*=\\s*(?:async\\s*)?(?:function\\b|[\\w$]+\\s*=>|\\([^()]*\\)\\s*=>)|(?:^|[\\n;])\\s*${escapar(nombre)}\\s*=\\s*lambda\\b`,
+  ).test(codigo)
+
 /** Archivos cambiados cuya lógica llama el programa. Cargar el módulo, nombrarlo o redefinir la función no es llamarla. */
 export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: boolean): string[] {
   const codigo = limpio(p)
@@ -149,10 +161,7 @@ export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: bo
       `(?<![\\p{L}\\p{N}_$])${escapar(nombre)}(?:\\s*\\??\\.\\s*[\\p{L}_$][\\p{L}\\p{N}_$]*|::\\w+)*\\s*!?\\(`,
       "u",
     ).test(usados.replace(/\b(?:async\s+)?(?:function\*?|def|fn|func)\s+[\p{L}_$][\p{L}\p{N}_$]*\s*\(/gu, "("))
-  const define = (nombre: string) =>
-    new RegExp(
-      `\\b(?:function\\*?|def|fn|func|class)\\s+${escapar(nombre)}\\b|\\b(?:const|let|var)\\s+${escapar(nombre)}\\s*=\\s*(?:async\\s*)?(?:function\\b|[\\w$]+\\s*=>|\\([^()]*\\)\\s*=>)|(?:^|[\\n;])\\s*${escapar(nombre)}\\s*=\\s*lambda\\b`,
-    ).test(codigo)
+  const define = (nombre: string) => redefine(codigo, nombre)
   const vistos = enlaces(p).map((e) => ({ ...e, destino: destino(e, p, cambiados) }))
   const ajenos = new Set(vistos.flatMap((e) => (e.destino === "copia" ? e.nombres : [])))
   return cambiados.flatMap((c) => {
@@ -162,7 +171,7 @@ export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: bo
     ].some(
       (m) =>
         !/^\.(?:then|catch|finally)$/.test(m[2]!) &&
-        destino({ origen: m[1]!, nombres: [], python: false }, p, cambiados) === c,
+        destino({ origen: m[1]!, nombres: [], parejas: [], python: false }, p, cambiados) === c,
     )
     // Sin una importación a la vista (una prueba ampliada, otro lenguaje) vale el nombre de lo que cambió, dentro del proyecto.
     const sueltos = proyecto ? c.nombres.filter((n) => !ajenos.has(n) && !define(n)) : []
@@ -170,19 +179,37 @@ export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: bo
   })
 }
 
-/** Si el programa combina las entradas de las funciones que cambiaron. Sin definir cuando no se puede saber. */
-export function combina(p: Programa, cambiados: readonly Cambiado[], proyecto: boolean) {
-  const importados = enlaces(p).flatMap((e) => {
-    const cambiado = destino(e, p, cambiados)
-    return cambiado && cambiado !== "copia" ? e.nombres : []
-  })
-  const tocados = cambiados.flatMap((c) => c.nombres)
-  const llamados = [...new Set([...importados, ...(proyecto ? tocados : [])])].filter((n) =>
-    new RegExp(`(?<![\\p{L}\\p{N}_$])${escapar(n)}\\s*\\(`, "u").test(p.codigo),
-  )
+/** Con qué valores llama el programa a lo que cambió en `objetivo`. Sin definir cuando no se ve ninguna llamada directa. */
+export function observar(p: Programa, objetivo: Cambiado, cambiados: readonly Cambiado[], proyecto: boolean) {
+  const vistos = enlaces(p).map((e) => ({ ...e, destino: destino(e, p, cambiados) }))
+  const importados = vistos.flatMap((e) => (e.destino === objetivo ? e.parejas : []))
+  const ajenos = new Set(vistos.flatMap((e) => (e.destino === objetivo ? [] : e.nombres)))
+  const codigo = limpio(p)
+  const llamados = [
+    ...importados,
+    ...(proyecto ? objetivo.nombres : [])
+      .filter((n) => !importados.some((i) => i.local === n) && !ajenos.has(n) && !redefine(codigo, n))
+      .map((n) => ({ local: n, propio: n })),
+  ].filter(({ local }) => new RegExp(`(?<![\\p{L}\\p{N}_$])${escapar(local)}\\s*\\(`, "u").test(codigo))
   // Si se sabe qué función cambió, las demás del mismo archivo no cuentan.
-  const propios = llamados.filter((n) => tocados.includes(n))
-  return VariedadCasos.variedad(p.codigo, propios.length ? propios : llamados, (codigo) => limpio({ ...p, codigo }))
+  const tocados = llamados.filter((n) => objetivo.nombres.includes(n.propio))
+  return VariedadCasos.observar(
+    p.codigo,
+    tocados.length ? tocados : llamados,
+    (texto) => limpio({ ...p, codigo: texto }),
+    p.python,
+  )
+}
+
+/** Qué demuestra por sí solo un programa sobre lo que cambió. */
+export function combina(p: Programa, cambiados: readonly Cambiado[], proyecto: boolean, casos = 8) {
+  const vistas = cambiados.flatMap((c) => observar(p, c, cambiados, proyecto) ?? [])
+  return vistas.length
+    ? VariedadCasos.veredicto(
+        vistas.flatMap((v) => v.llamadas),
+        casos,
+      )
+    : undefined
 }
 
 export * as ProgramaComprobacion from "./programa-comprobacion"

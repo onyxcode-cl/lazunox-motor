@@ -114,16 +114,24 @@ export function segmentos(orden: string): Segmento[] {
       if (sigue === "&" || sigue === "||") return false
       if (j === partes.length - 1) return true
       if (sigue === "&&") lista = true
-      else if (sigue === "|" && !opciones[j]!.tuberia) return false
+      // Tras un && la tubería es de otra parte: si esta falla, ni siquiera arranca.
+      else if (sigue === "|" && !lista && !opciones[j]!.tuberia) return false
       // Dentro de una lista con &&, `set -e` no corta por las partes anteriores a la última.
       else if (sigue !== "|") return opciones[j]!.estricto && !lista
     }
+    return true
+  }
+  /** Corrió de verdad: si una parte anterior unida con && la hubiera saltado, también se habría visto. */
+  const corrio = (i: number) => {
+    for (let j = i - 1; j >= 0 && ["&&", "|"].includes(partes[j]!.sigue); j--)
+      if (partes[j]!.sigue === "&&" && !acredita(j)) return false
     return true
   }
   return partes.map((p, i) => ({
     texto: p.texto.replace(PREFIJO, ""),
     acredita:
       acredita(i) &&
+      corrio(i) &&
       partes[i - 1]?.sigue !== "||" &&
       !/^(?:!|(?:if|while|until|for|case|do|then|else)\b)/.test(p.texto),
   }))
