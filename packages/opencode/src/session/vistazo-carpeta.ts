@@ -5,7 +5,8 @@
 // Ahora el sistema conserva el primer listado y cada cambio se avisa una vez, en el pedido en curso, con el listado completo que lo sustituye.
 //
 // El estado vive en el historial, como partes del mensaje de la persona. Así sobrevive a un reinicio o a una bifurcación; si se rebobina
-// el aviso, se repite; y si la compactación retira el primer listado, se toma otro.
+// el aviso, se repite. La compactación puede retirar el primer listado y dejar a la vista un aviso posterior: entonces ese aviso pasa a ser el
+// listado del sistema. Si se tomara la carpeta actual, el aviso viejo, que va después, la dejaría sin efecto.
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 
 export const MARCA = "lazunox_carpeta"
@@ -56,10 +57,9 @@ export function paso(
   pedido: string,
 ): { sistema: string; parte?: Parte } {
   const marcas = msgs.flatMap((m) => (m.info.role === "user" ? m.parts.flatMap((p) => marcaDe(p) ?? []) : []))
-  const inicial = marcas.findLastIndex((m) => m.tipo === "base")
-  if (inicial < 0) return { sistema: lista, parte: base(lista) }
-  const sistema = marcas[inicial]!.lista
-  const conocida = marcas.slice(inicial).at(-1)!.lista
+  if (!marcas.length) return { sistema: lista, parte: base(lista) }
+  const sistema = marcas[0]!.lista
+  const conocida = marcas.at(-1)!.lista
   const empezado = msgs.some((m) => m.info.role === "assistant" && m.info.parentID === pedido && m.parts.length > 0)
   return conocida === lista || empezado ? { sistema } : { sistema, parte: cambio(lista) }
 }

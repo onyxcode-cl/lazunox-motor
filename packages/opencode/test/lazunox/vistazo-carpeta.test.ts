@@ -7,6 +7,8 @@ import { VistazoCarpeta } from "../../src/session/vistazo-carpeta"
 const A = `  Working directory (all 1 entries):\n  ["carta.txt"]`
 const B = `  Working directory (all 2 entries):\n  ["carta.txt","resumen.txt"]`
 
+const C = `  Working directory (all 3 entries):\n  ["carta.txt","notas.txt","resumen.txt"]`
+
 const pedido = (id: string, ...parts: unknown[]) =>
   ({
     info: { id, role: "user", sessionID: "s", agent: "build" },
@@ -61,13 +63,42 @@ describe("listado de la carpeta fijo en el sistema", () => {
     expect(VistazoCarpeta.paso([...msgs, respuesta("m2")], A, "m2").parte?.text).toContain(A)
   })
 
-  test("rebobinar el aviso lo repite, y compactar toma otro listado inicial", () => {
+  test("rebobinar el aviso lo repite", () => {
     const msgs: SessionV1.WithParts[] = []
     turno(msgs, "m1", A)
     turno(msgs, "m2", B)
     expect(turno(msgs.slice(0, 1), "m2b", B).parte?.text).toContain(B)
-    // Tras compactar puede quedar visible el aviso sin su listado inicial.
-    expect(turno(msgs.slice(1), "m3", B)).toMatchObject({ sistema: B, parte: { ignored: true } })
+  })
+
+  // Lo que el modelo da por vigente: el último aviso a la vista o, si no hay ninguno, el listado del sistema.
+  const vigente = (msgs: SessionV1.WithParts[], sistema: string) =>
+    msgs
+      .flatMap((m) => m.parts)
+      .findLast((p): p is SessionV1.TextPart => p.type === "text" && p.text.startsWith("<directory-snapshot>"))
+      ?.text.split("\n")
+      .slice(2, -1)
+      .join("\n") ?? sistema
+
+  test.each([
+    ["cambia después", C],
+    ["no cambia", B],
+    ["vuelve al primer listado", A],
+  ])("tras compactar queda un aviso sin su listado inicial y la carpeta %s", (_, lista) => {
+    const antes: SessionV1.WithParts[] = []
+    turno(antes, "m1", A)
+    turno(antes, "m2", B)
+    // La compactación conserva desde m2: el primer listado ya no está.
+    let msgs = antes.slice(1)
+    const tercero = turno(msgs, "m3", lista)
+    expect(vigente(msgs, tercero.sistema)).toBe(lista)
+    // Otro proceso lee lo guardado: mismo sistema y nada que añadir.
+    msgs = JSON.parse(JSON.stringify(msgs))
+    expect(turno(msgs, "m4", lista)).toEqual({ sistema: tercero.sistema })
+    expect(vigente(msgs, tercero.sistema)).toBe(lista)
+    // Otra compactación que solo deja m4, sin marcas: el sistema toma la carpeta actual.
+    const solo = msgs.slice(-1)
+    expect(turno(solo, "m5", lista)).toMatchObject({ sistema: lista, parte: { ignored: true } })
+    expect(vigente(solo, lista)).toBe(lista)
   })
 
   test("un reinicio o una bifurcación leen lo mismo del historial guardado", () => {

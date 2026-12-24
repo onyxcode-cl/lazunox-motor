@@ -724,6 +724,50 @@ it.instance("Q12 (d) tras compactar: sistema y herramientas siguen iguales", () 
   40_000,
 )
 
+for (const [caso, preparar, esperado] of [
+  ["cambia tras compactar", "tres.txt", ["dos.txt", "tres.txt", "uno.txt"]],
+  ["compactar sin cambios", undefined, ["dos.txt", "uno.txt"]],
+] as const)
+  it.instance(`Q12 (d2) la compactación conserva un turno con aviso de carpeta: ${caso}`, () =>
+    Effect.gen(function* () {
+      reinicio()
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        compaction: { auto: false, tail_turns: 1 },
+      }))
+      const chat = yield* sesion()
+      const compaction = yield* SessionCompaction.Service
+      yield* writeText(path.join(dir, "uno.txt"), "x")
+      yield* llm.text("uno")
+      yield* turno(chat.id, "primero")
+      yield* writeText(path.join(dir, "dos.txt"), "x")
+      yield* llm.text("dos")
+      yield* turno(chat.id, "segundo")
+      yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+      yield* llm.text("resumen de la conversación")
+      yield* (yield* SessionPrompt.Service).loop({ sessionID: chat.id })
+      const antes = (yield* llm.hits).length
+      if (preparar) yield* writeText(path.join(dir, preparar), "x")
+      yield* llm.text("tres")
+      yield* turno(chat.id, "tercero")
+      yield* llm.text("cuatro")
+      yield* turno(chat.id, "cuarto")
+      const cuerpos = (yield* llm.hits).slice(antes).map((h) => h.body as Cuerpo)
+      expect(cuerpos).toHaveLength(2)
+      for (const c of cuerpos) {
+        const [sistema, ...resto] = c.messages!
+        const avisos = JSON.stringify(resto).match(/<directory-snapshot>.*?<\/directory-snapshot>/g) ?? []
+        expect(avisos.length).toBe(preparar ? 2 : 1) // el conservado y, si hubo cambio, el nuevo
+        const nombres = (t: string) => [...new Set(t.match(/\w+\.txt/g))].sort()
+        // Lo último que lee el modelo es la carpeta de verdad.
+        expect(nombres(avisos.at(-1)!)).toEqual([...esperado])
+        expect(nombres(JSON.stringify(sistema))).toEqual(["dos.txt", "uno.txt"])
+      }
+      expect(comparar(cuerpos[0]!, cuerpos[1]!).ok).toBe(true)
+    }),
+    40_000,
+  )
+
 it.instance("Q12 (h) salida larga de una herramienta (20 000 líneas) y pasos siguientes", () =>
   Effect.gen(function* () {
     reinicio()
