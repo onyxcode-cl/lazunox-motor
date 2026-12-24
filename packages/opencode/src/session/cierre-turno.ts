@@ -1,7 +1,7 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { MessageV2 } from "./message-v2"
 import { SessionReminders } from "./reminders"
-import { activo, MAX_RACHA, racha } from "./salida-cortada"
+import { activo, ERROR_RACHA, MAX_RACHA, racha } from "./salida-cortada"
 import type { Session } from "./session"
 
 /** Decide sobre la historia ya compactada. El bucle conserva los efectos, incluidos los avisos y la publicación de errores. */
@@ -11,7 +11,9 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
 
   // La tercera salida cortada tiene prioridad incluso si hay herramientas o se está cerrando el plan.
   if (activo(env) && assistant?.finish === "length" && !assistant.error && racha(msgs) >= MAX_RACHA)
-    return { accion: "error-racha", assistant } as const
+    return { accion: "error-racha", assistant, mensaje: ERROR_RACHA } as const
+  if (assistant && !assistant.error && sinCierre(msgs, user.id) >= MAX_SIN_CIERRE)
+    return { accion: "error-racha", assistant, mensaje: ERROR_SIN_CIERRE } as const
 
   // Un resumen que se cerró sin contenido no termina el turno: su compactación sigue pendiente.
   if (assistant && assistant === finished && finalizo(assistant.finish) && assistant.parentID === user.id && !closeTodo) {
@@ -31,6 +33,29 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
 function interrumpida(part: SessionV1.ToolPart) {
   // cleanup() marca así las llamadas abandonadas tras reintentos o cancelaciones. No requieren otra petición.
   return part.state.status === "error" && part.state.metadata?.interrupted === true
+}
+
+/**
+ * Respuestas seguidas de este pedido que el proveedor dio por terminadas sin cierre y sin ninguna herramienta ejecutada. Volver a pedir
+ * el paso tiene sentido una vez o dos; un proveedor que siempre corta así repetiría la petición sin fin. Ejecutar algo rompe la cuenta,
+ * y un error ya mostrado también: reanudar después empieza de nuevo.
+ */
+export const MAX_SIN_CIERRE = 3
+export const ERROR_SIN_CIERRE =
+  "El proveedor cortó la respuesta 3 veces seguidas sin terminarla. Lo recibido está guardado. Pide que continúe o prueba con otro modelo."
+
+function sinCierre(msgs: SessionV1.WithParts[], pedido: SessionV1.User["id"]) {
+  const otro = msgs.findLastIndex(
+    ({ info, parts }) =>
+      info.role !== "assistant" ||
+      info.parentID !== pedido ||
+      info.error ||
+      info.summary ||
+      finalizo(info.finish) ||
+      info.finish === "tool-calls" ||
+      parts.some((part) => part.type === "tool" && part.tool !== "invalid" && !interrumpida(part)),
+  )
+  return msgs.length - 1 - otro
 }
 
 export function finalizo(finish?: string) {

@@ -1810,7 +1810,7 @@ const layer = Layer.effect(
 
           const paso = CierreTurno.antesDelPaso(msgs, closeTodo)
           if (paso.accion === "error-racha") {
-            paso.assistant.error = new NamedError.Unknown({ message: SalidaCortada.ERROR_RACHA }).toObject()
+            paso.assistant.error = new NamedError.Unknown({ message: paso.mensaje }).toObject()
             yield* sessions.updateMessage(paso.assistant)
             yield* events.publish(Session.Event.Error, { sessionID, error: paso.assistant.error })
             break

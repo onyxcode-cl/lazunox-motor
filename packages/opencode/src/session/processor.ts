@@ -41,6 +41,7 @@ import { HistorialSeguro } from "./historial-seguro"
 import { Objetivo } from "./objetivo"
 
 const DOOM_LOOP_THRESHOLD = 3
+const largo = (texto: SessionV1.TextPart | undefined) => texto?.text.length ?? 0
 export type Result = "compact" | "stop" | "continue"
 
 export interface Handle {
@@ -87,6 +88,8 @@ interface ProcessorContext extends Input {
   shouldBreak: boolean
   // Lazunox: esperando para reintentar. Con una herramienta enviada no se reintenta, así que el paso no ha tocado archivos.
   enEspera: boolean
+  // Lazunox: el texto visible más largo de los intentos cortados. Solo se guarda si el paso acaba en error; si un reintento responde, lo sustituye.
+  textoCortado: SessionV1.TextPart | undefined
   snapshot: string | undefined
   blocked: boolean
   needsCompaction: boolean
@@ -136,6 +139,7 @@ const layer = Layer.effect(
         toolcalls: {},
         shouldBreak: false,
         enEspera: false,
+        textoCortado: undefined,
         snapshot: initialSnapshot,
         blocked: false,
         needsCompaction: false,
@@ -809,6 +813,9 @@ const layer = Layer.effect(
           ctx.snapshot = undefined
         }
 
+        if (ctx.assistantMessage.error && largo(ctx.textoCortado) > largo(ctx.currentText))
+          ctx.currentText = ctx.textoCortado
+        ctx.textoCortado = undefined
         if (ctx.currentText) {
           const end = Date.now()
           ctx.currentText.time = { start: ctx.currentText.time?.start ?? end, end }
@@ -997,8 +1004,10 @@ const layer = Layer.effect(
           const intento = (parar: (e: SessionRetry.Err) => boolean, vigilar: boolean) =>
             Effect.gen(function* () {
               ctx.enEspera = false
+              if (largo(ctx.currentText) > largo(ctx.textoCortado)) ctx.textoCortado = ctx.currentText
               ctx.currentText = undefined
               ctx.reasoningMap = {}
+              herramientas.reiniciar()
               yield* status.set(ctx.sessionID, { type: "busy" })
               // Lazunox (3B): si el presupuesto ya estaba agotado, ni se llama al modelo.
               if (ctx.presupuesto) ctx.agotado = Presupuesto.agotada(ctx.presupuesto.est, ctx.presupuesto.cfg)

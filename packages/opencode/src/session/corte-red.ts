@@ -19,6 +19,8 @@ export function seguimiento() {
       if (event.type === "tool-input-start" || event.type === "tool-call") enMarcha.add(event.id)
       if ((event.type === "tool-result" || event.type === "tool-error") && enMarcha.delete(event.id)) terminadas++
     },
+    /** Empieza otro intento del mismo paso. Las llamadas a medias del anterior nunca se ejecutaron: con una enviada no se reintenta. */
+    reiniciar: () => enMarcha.clear(),
     /** Hay trabajo hecho y ninguna llamada a medias: el modelo puede seguir desde los resultados guardados. */
     completo: () => terminadas > 0 && enMarcha.size === 0 && !delProveedor,
     /** Llegó el cierre del paso: ya se contó. */

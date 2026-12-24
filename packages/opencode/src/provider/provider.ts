@@ -43,7 +43,6 @@ const validarRutaGratis = rutaProveedorGratis(process.env)
 function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   if (typeof ms !== "number" || ms <= 0) return res
   if (!res.body) return res
-  if (!res.headers.get("content-type")?.includes("text/event-stream")) return res
 
   const reader = res.body.getReader()
   const body = new ReadableStream<Uint8Array>({
@@ -136,7 +135,10 @@ function timeoutFetch(options: Record<string, any>) {
     }).finally(() => headerTimeoutCtl?.clear())
 
     if (!chunkAbortCtl) return res
-    return wrapSSE(res, chunkTimeout, chunkAbortCtl)
+    // Lazunox: un cuerpo que no es SSE (un error a medio enviar, otro formato de flujo) también puede quedarse mudo para siempre. No tiene
+    // por qué dar señales entre partes: se le concede el mayor de los dos plazos.
+    const sse = res.headers.get("content-type")?.includes("text/event-stream")
+    return wrapSSE(res, sse ? chunkTimeout : Math.max(chunkTimeout, headerTimeoutMs ?? 300_000), chunkAbortCtl)
   }
 }
 

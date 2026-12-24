@@ -54,6 +54,31 @@ describe("cierre del paso", () => {
     expect(paso).toMatchObject({ accion: "continuar", user, tasks: [tarea] })
   })
 
+  test("tres respuestas seguidas sin cierre se detienen; una herramienta, un error o un pedido nuevo reinician la cuenta", () => {
+    const cortada = mensaje({ ...assistant, finish: "unknown" })
+    const accion = (...msgs: SessionV1.WithParts[]) => CierreTurno.antesDelPaso([mensaje(user), ...msgs], false).accion
+    expect(accion(cortada, cortada)).toBe("continuar")
+    expect(accion(cortada, cortada, cortada)).toBe("error-racha")
+    expect(accion(cortada, mensaje({ ...assistant, finish: undefined }), cortada)).toBe("error-racha")
+
+    const ejecutada = mensaje({ ...assistant, finish: "unknown" }, fallo("no existe"))
+    const abandonada = mensaje(
+      { ...assistant, finish: "unknown" },
+      fallo("Tool execution aborted", { interrupted: true }),
+    )
+    expect(accion(cortada, ejecutada, cortada, cortada)).toBe("continuar")
+    expect(accion(cortada, abandonada, cortada)).toBe("error-racha")
+
+    const mostrado = mensaje({
+      ...assistant,
+      finish: "unknown",
+      error: { name: "UnknownError", data: { message: "corte" } },
+    })
+    expect(accion(cortada, cortada, mostrado, cortada)).toBe("continuar")
+    const nuevo = { ...user, id: MessageID.make("msg_zz"), time: { created: 9 } }
+    expect(accion(cortada, cortada, cortada, mensaje(nuevo))).toBe("continuar")
+  })
+
   test("solo un final explícito de la petición actual termina el paso normal", () => {
     for (const finish of [undefined, "", "unknown", "tool-calls"]) {
       const msgs = [mensaje(user), mensaje({ ...assistant, finish })]
