@@ -31,7 +31,7 @@ export interface Resultado {
   /** La última comprobación que se ejecutó encontró una diferencia, aunque después se editara. */
   fallo: boolean
   /** Por qué no basta la comprobación hecha. */
-  motivo?: "copia" | "casos" | "contraste" | "salida"
+  motivo?: "copia" | "casos" | "contraste" | "salida" | "arranque"
 }
 
 /**
@@ -70,9 +70,23 @@ const CORREDOR =
 /** Revisa la sintaxis, compila o lista, pero no llega a llamar a la lógica. */
 const NO_EJERCE =
   /^(?:node|nodejs)\s+(?:\S+\s+)*(?:--check|-c)\b|^(?:php\s+-l|(?:ruby|perl)\s+(?:-\w*c))\b|^(?:python[\d.]*|py)\s+-m\s+(?:py_compile|compileall|json\.tool|pip|venv)\b|^(?:bun|deno)\s+(?:build|check|lint|fmt|install|add|x)\b|^(?:go|cargo|dotnet|swift)\s+(?:build|check|vet|fmt|clippy|mod|get|add|restore|install)\b|^(?:npm|pnpm|yarn|make|gradlew?|mvn)\b(?!.*\btest)|\s(?:-h|--(?:help|version|collect-only|dry-run|list|listTests|showConfig|no-run))(?=\s|$)/i
-/** El programa no llegó a comparar: no arrancó, no encontró algo o se escribió mal. */
-const NO_ARRANCA =
-  /\b(?:SyntaxError|IndentationError|ModuleNotFoundError|ERR_MODULE_NOT_FOUND)\b|Cannot find (?:module|package)|command not found|missing script|no tests? (?:found|ran|files)|No such file or directory/i
+/** El programa no llegó a comparar: no cargó, no encontró algo o se escribió mal. */
+const NO_CARGA =
+  /\b(?:SyntaxError|IndentationError|ModuleNotFoundError|ERR_MODULE_NOT_FOUND)\b|Cannot find (?:module|package)|command not found|missing script|no tests? (?:found|ran|files)|No such file or directory|^(?:\S*[\\/])?node(?:\.exe)?: .*(?:bad option|requires an argument|not allowed)/im
+/** Es la propia shell la que dice que no pudo lanzar la orden. */
+const NO_LANZA =
+  /^(?:\S*[\\/])?-?(?:zsh|bash|sh|dash|ksh|ash|env)(?:\.exe)?:.*(?:here.?document|permission denied|operation not permitted|not found|no such file|no matches found|no space left|read-only file system|too many open files|argument list too long|resource temporarily unavailable|cannot (?:fork|execute|create)|can't create|bad interpreter|exec format error|unmatched|(?:parse|syntax) error|unexpected (?:EOF|end of file))|\b(?:CommandNotFoundException|PSSecurityException)\b|is not recognized as an internal or external command/im
+/** Una comparación que falló de verdad manda, aunque el texto comparado se parezca a un error de arranque. */
+const COMPARO =
+  /\bERR_ASSERTION\b|^\W*(?:[\w.]+\.)?Assertion(?:Failed)?Error(?=:|\s*$)|\bassertion\b.{0,200}\bfailed\b|^\s*--- FAIL\b|\bpanicked at\b|^\W*Expected\b[\s\S]{0,2000}?^\W*(?:Received|Actual)\b/im
+/** Lo que una shell avisa sin dejar de ejecutar, como un idioma que no está instalado. */
+const AVISA = /^.*\bwarning: .*$/gim
+/** Por convención de las shells: 126, no se pudo ejecutar; 127, no se encontró. */
+const noArranca = (exit: number, salida: string) => {
+  if (COMPARO.test(salida)) return false
+  const dicho = salida.replace(AVISA, "")
+  return exit === 126 || exit === 127 || NO_CARGA.test(dicho) || NO_LANZA.test(dicho)
+}
 /** Termina con error si algo no coincide. Imprimir valores deja la comparación sin hacer. */
 const CONTRASTA =
   /\bassert\w*\b|\bexpect\s*\(|\bthrow\b|\braise\b|\bpanic!?\s*\(|\bt\.(?:Fatal|Error)\w*\(|\b(?:process\.exit|sys\.exit|os\.Exit|System\.exit|exit)\s*\(\s*(?!0?\s*\))|\bexitCode\s*=\s*(?!0\b)|\bdie\b/
@@ -335,8 +349,9 @@ export function resumir(
     const codigo = programas.map(ProgramaComprobacion.limpio).join("\n")
     const contrasta = CONTRASTA.test(codigo)
     // Un tiempo agotado o una señal no demuestran ninguna diferencia.
+    const parado = Number.isSafeInteger(c.exit) && c.exit !== 0 && noArranca(c.exit!, c.salida)
     const termino = Number.isSafeInteger(c.exit) && c.exit! >= 0 && c.exit! < 124
-    const fallo = termino && c.exit !== 0 && !NO_ARRANCA.test(c.salida)
+    const fallo = termino && c.exit !== 0 && !parado
     const datos = { id: JSON.stringify([cwd, texto]), temas, corredor: corredor !== null, alcance: filtros }
     if (corredor && !temas.length) {
       // Las pruebas que ya existían no dicen nada nuevo del cambio cuando pasan. Si fallan, sí.
@@ -346,6 +361,7 @@ export function resumir(
     if (!temas.length) return
     if (fallo) return contrasta ? { ...datos, resultado: "fallo" as const } : undefined
     const debil = (motivo: NonNullable<Resultado["motivo"]>) => ({ ...datos, resultado: "debil" as const, motivo })
+    if (parado) return debil("arranque")
     if (!termino || c.exit !== 0 || c.truncada) return debil("salida")
     if (!temas.some((t) => logica.get(t)?.nivel === "calculo")) {
       // Ver correr lo que cambió basta, si se ve algo y el fallo no quedó tapado.
@@ -551,6 +567,8 @@ const POR_QUE: Record<NonNullable<Resultado["motivo"]>, string> = {
   casos: "La comprobación que hiciste cubre muy pocos valores para un cálculo que puede fallar solo con algunos.",
   contraste: "Imprimiste resultados, pero nada los comparó con un valor esperado.",
   salida: "La comprobación que hiciste no permite ver si falló: su salida o su código quedaron tapados o recortados.",
+  arranque:
+    "La comprobación que intentaste no llegó a arrancar, así que no dice nada del código. Lánzala de otra forma.",
 }
 
 export function texto(aviso: Aviso, r: Resultado) {
@@ -582,6 +600,8 @@ export function limite(r: Resultado) {
     return `Aviso de Lazunox: una comprobación de ${de} falló y sigue sin resolverse, así que el cambio no está confirmado.`
   if (r.estado === "anterior")
     return `Aviso de Lazunox: ${de} se volvió a editar después de comprobarlo. La versión final quedó sin comprobar.`
+  if (r.motivo === "arranque")
+    return `Aviso de Lazunox: la comprobación de ${de} no llegó a arrancar, así que el cambio quedó sin comprobar.`
   if (r.estado === "insuficiente")
     return `Aviso de Lazunox: la comprobación de ${de} no basta para confirmar que el cambio sea correcto en todos los casos.`
   return `Aviso de Lazunox: el cambio en ${de} quedó sin una comprobación independiente.`

@@ -127,6 +127,58 @@ describe("qué acredita un cambio", () => {
     const escrita = orden(contraste(), { exit: 1 }, "SyntaxError: Unexpected token")
     expect(estado([editar()], [escrita])).toMatchObject({ estado: "insuficiente", fallo: false })
   })
+
+  const PARADAS: [string, number, string][] = [
+    ["zsh sin temporal", 1, "zsh:1: can't create temp file for here document: operation not permitted"],
+    ["disco lleno", 1, "zsh:1: cannot create temp file for here-document: No space left on device"],
+    ["bash sin temporal", 1, "bash: line 1: cannot create temp file for here-document: Read-only file system"],
+    ["comodín sin archivos", 1, "zsh:1: no matches found: *.mjs"],
+    ["comillas sin cerrar", 2, "/bin/bash: -c: line 1: unexpected EOF while looking for matching `\"'"],
+    ["sin permiso", 126, "bash: node: Permission denied"],
+    ["sin comando, en otro idioma", 127, "bash: línea 1: node: orden no encontrada"],
+    ["opción desconocida", 9, "/usr/local/bin/node: bad option: --input"],
+    ["PowerShell", 1, "    + FullyQualifiedErrorId : CommandNotFoundException"],
+    ["módulo ausente", 1, "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x'"],
+  ]
+  test.each(PARADAS)("no arrancar no es encontrar una diferencia: %s", (_, exit, salida) => {
+    const r = estado([editar()], [orden(contraste(), { exit }, salida)])
+    expect(r).toMatchObject({ estado: "insuficiente", motivo: "arranque", fallo: false })
+    expect(ComprobacionCambio.siguiente(r, new Set(["pedir"]))).toBeUndefined()
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBe("pedir")
+    expect(ComprobacionCambio.texto("pedir", r)).toContain("no llegó a arrancar")
+    expect(ComprobacionCambio.limite(r)).toContain("no llegó a arrancar")
+    // Lanzada de otra forma y en verde, basta. Y no arrancar no borra un fallo visto antes.
+    const parada = orden(contraste(), { exit }, salida)
+    expect(estado([editar()], [parada], [orden(contraste())]).estado).toBe("suficiente")
+    expect(estado([editar()], [orden(contraste(), { exit: 1 })], [parada])).toMatchObject({ fallo: true })
+  })
+
+  test.each([
+    ["sin salida", ""],
+    ["aserción", "AssertionError [ERR_ASSERTION]: 0 !== 1"],
+    ["Python", 'Traceback (most recent call last):\n  File "<stdin>", line 3\nAssertionError'],
+    ["excepción", "TypeError: tarifa is not a function\n    at file:///x.mjs:2:3"],
+    [
+      "aserción sobre un texto parecido",
+      "AssertionError: 'bash: x: command not found' == 'bash: x: Permission denied'",
+    ],
+    [
+      "esperado y recibido",
+      'error: expect(received).toBe(expected)\n\nExpected: "No such file or directory"\nReceived: ""',
+    ],
+    [
+      "aviso inofensivo de la shell",
+      "bash: warning: setlocale: LC_ALL: cannot change locale (es_CL.UTF-8): No such file or directory\nsuma 3 != 4",
+    ],
+    [
+      "permiso que falla dentro del programa",
+      "Error: EACCES: permission denied, open 'x'\n    at tarifa (file:///x.mjs:1:1)",
+    ],
+  ])("un fallo real se conserva: %s", (_, salida) => {
+    const r = estado([editar()], [orden(contraste(), { exit: 1 }, salida)])
+    expect(r).toMatchObject({ estado: "fallida", fallo: true })
+    expect(ComprobacionCambio.siguiente(r, new Set(["pedir"]))).toBe("contraejemplo")
+  })
 })
 
 describe("qué programa corrió de verdad", () => {
