@@ -114,10 +114,10 @@ const forma = (s: string) =>
 const conNumeros = (expresion: string) =>
   expresion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/(?<![a-z])v(?![a-z(])/g, "(?:v|\\d[\\d.]*n?)")
 
-/** Cálculos cambiados cuya misma forma aparece en `comprobacion`: repetir la fórmula no es otra vía. */
-export function copia(cambiadas: readonly string[], comprobacion: string, archivo: string) {
+/** Cálculo cambiado cuya misma forma aparece en `comprobacion`: repetir la fórmula no es otra vía. */
+export function copiada(cambiadas: readonly string[], comprobacion: string, archivo: string) {
   const otra = forma(limpiar(comprobacion, archivo))
-  return cambiadas.some((l) => {
+  return cambiadas.find((l) => {
     if (!calcula(l, archivo) || DECLARA.test(l)) return false
     const expresion = forma(/(?:\breturn\b|=>|(?<![=!<>])=(?!=))\s*(.+)$/.exec(l)?.[1] ?? l)
     // Sin una cifra ni dos operaciones, casi cualquier cálculo tiene la misma forma.
@@ -125,6 +125,9 @@ export function copia(cambiadas: readonly string[], comprobacion: string, archiv
     return operaciones >= 2 && expresion.length >= 7 && new RegExp(conNumeros(expresion)).test(otra)
   })
 }
+
+export const copia = (cambiadas: readonly string[], comprobacion: string, archivo: string) =>
+  copiada(cambiadas, comprobacion, archivo) !== undefined
 
 /** Nombres propios que define o toca el parche, para reconocer una comprobación que los usa. */
 export function simbolos(parche: string) {

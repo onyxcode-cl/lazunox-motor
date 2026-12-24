@@ -197,6 +197,77 @@ describe("bucle: pedir la comprobación antes de la primera respuesta final", ()
   )
 })
 
+describe("bucle: el fallo superado y lo que falta se dicen por separado", () => {
+  const recorre = (mas: string, cupos: string, debe: string) =>
+    `for (const t of [0, 1, 7, 10, 11, 25, 60${mas}]) for (const c of [1, 2, 3, 5, 7, 9, 10, 20${cupos}]) { const debe = ${debe}; assert.equal(reparto(t, c), debe) }`
+  const FALLA = correr(recorre("", "", "cuenta(t, c)"))
+  const AMPLIA = correr(recorre(", 90, 400", ", 2.5", "Number.isInteger(c) ? cuenta(t, c) : Math.ceil(t / c)"))
+  const SUELTA = correr("assert.equal(reparto(10, 5), 2)")
+
+  for (const agente of ["build", "tasks"])
+    it.instance(
+      `una repetición más amplia supera el fallo y solo falta contrastar lo copiado: ${agente}`,
+      () =>
+        Effect.gen(function* () {
+          const s = yield* preparar(PEDIDO, { agent: { tasks: { mode: "primary" } } }, agente)
+          yield* s.editar(FLOOR, MAL)
+          yield* s.bash(FALLA)
+          yield* s.editar(MAL, BIEN)
+          yield* s.bash({ ...AMPLIA, command: `git status --short && ${AMPLIA.command}` })
+          yield* s.bash(CRUZADO)
+          yield* s.llm.text("Corregido y comprobado.")
+          yield* s.prompt.loop({ sessionID: s.session.id })
+          const r = yield* s.notas
+          expect(r.notas.map((n) => n[1])).toEqual(["antes", "repetir", "ampliar"])
+          expect(r.avisos).toEqual([])
+          expect(yield* s.llm.calls).toBe(6)
+          const ultima = JSON.stringify((yield* s.llm.inputs).at(-1))
+          expect(ultima).toContain("repite la misma fórmula del código, `return Math.ceil(total / cupo)`")
+          expect(ultima).not.toContain("no ha pasado esa misma comprobación")
+        }),
+      { git: true },
+    )
+
+  it.instance(
+    "un fallo que no se repitió se señala por su función antes de cerrar",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, MAL)
+        yield* s.bash(CRUZADO)
+        yield* s.editar(MAL, BIEN)
+        yield* s.bash(SUELTA)
+        yield* s.bash(CRUZADO)
+        yield* s.llm.text("Corregido y comprobado.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.notas.map((n) => n[1])).toEqual(["antes", "repetir", "precisar"])
+        expect(r.avisos).toEqual([])
+        expect(yield* s.llm.calls).toBe(6)
+        expect(JSON.stringify((yield* s.llm.inputs).at(-1))).toContain("Una comprobación de `reparto` encontró una")
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "sin repetir la que falló el cierre sigue retenido, y acaba con el límite dicho",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, MAL)
+        yield* s.bash(FALLA)
+        yield* s.editar(MAL, BIEN)
+        yield* s.bash(SUELTA)
+        yield* s.llm.text("Listo.")
+        yield* s.llm.text("Listo de verdad.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        expect((yield* s.notas).avisos).toEqual(["contraejemplo", "limite"])
+        expect(yield* s.llm.calls).toBe(6)
+      }),
+    { git: true },
+  )
+})
+
 describe("bucle: cuándo no se pide", () => {
   it.instance(
     "documento, formato, reescritura sin cambios de lógica y lectura",

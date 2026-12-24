@@ -354,3 +354,56 @@ test("los parches leídos no pasan de un pedido a otro", () => {
   expect(leidos.de("b").size).toBe(0)
   expect(leidos.de("a").size).toBe(0)
 })
+
+describe("un fallo superado y lo que aún falta son cosas distintas", () => {
+  const lista = (extra = "") => `[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10${extra}]`
+  const programa = (as: string, debe = "suma(a, b)") =>
+    `import assert from 'node:assert'; import { tarifa } from './tarifa.mjs'; const suma = (a, b) => { let s = 0; for (let i = 0; i < b; i++) s += a; return s }; for (const a of ${as}) { for (const b of [1, 2]) { const debe = ${debe}; assert.equal(tarifa(a, b), debe) } }`
+  const corre = (codigo: string, exit = 0, extra: Record<string, unknown> = {}, detras = "") =>
+    orden(
+      `node --input-type=module -e "${codigo}"${detras}`,
+      { exit, ...extra },
+      exit ? "AssertionError [ERR_ASSERTION]: distinto" : "bien",
+    )
+  const mal = editar()
+  const bien = editar("tarifa.mjs", "tarifa", "Math.round(a * b / 3)")
+  const copia = "a < 11 ? suma(a, b) : Math.round(a * b / 3)"
+  const falla = corre(programa(lista()), 1)
+  const amplia = programa(lista(", 90"), copia)
+
+  test("ampliada con una fórmula copiada: superado, y falta solo esa línea", () => {
+    const r = estado([mal], [falla], [bien], [corre(amplia)])
+    expect(r).toMatchObject({ estado: "insuficiente", motivo: "copia", fallo: false })
+    expect(r.formula).toContain("Math.round(a * b / 3)")
+  })
+
+  test.each<[string, Hecho[][]]>([
+    ["sin corregir nada entre medio", [[corre(amplia)]]],
+    ["con casos de menos", [[bien], [corre(programa("[0, 1, 2, 90]", copia))]]],
+    ["con el fallo tapado", [[bien], [corre(amplia, 0, {}, " || true")]]],
+    ["interrumpida", [[bien], [corre(amplia, 0, { interrupted: true })]]],
+    ["con la salida recortada", [[bien], [corre(amplia, 0, { truncated: true })]]],
+    ["a la vez que la que falla", [[bien, falla, corre(amplia)]]],
+    ["sobre otro archivo", [[bien], [corre(amplia.replace("./tarifa.mjs", "./otra.mjs"))]]],
+  ])("sigue pendiente: %s", (_, despues) => {
+    expect(estado([mal], [falla], ...despues).fallo).toBe(true)
+  })
+
+  test("editar después de superarlo deja la versión final sin comprobar", () => {
+    const otra = editar("tarifa.mjs", "tarifa", "Math.floor(a * b / 3)")
+    expect(estado([mal], [falla], [bien], [corre(amplia)], [otra]).estado).not.toBe("suficiente")
+  })
+
+  test("mirar valores sueltos no borra el punto que falta", () => {
+    const mirar = corre("import { tarifa } from './tarifa.mjs'; console.log(tarifa(1, 2))")
+    expect(estado([mal], [falla], [bien], [corre(amplia)], [mirar])).toMatchObject({ motivo: "copia", fallo: false })
+  })
+
+  test("la guía pide decimales solo donde caben, en el mismo recorrido", () => {
+    const r = estado([mal])
+    const texto = ComprobacionCambio.nota(r, new Set())!.texto
+    for (const x of ["si puede llevar decimales", "en ese mismo recorrido", "si solo puede ser entera"])
+      expect(texto).toContain(x)
+    expect(ComprobacionCambio.nota({ ...r, nivel: "decision" }, new Set())!.texto).not.toContain("decimales")
+  })
+})
