@@ -989,7 +989,7 @@ const layer = Layer.effect(
                 const medida = LatenciaMotor.abrir(entrada, ctx.assistantMessage)
                 const flujo = llm.stream(medida ? { ...entrada, medida } : entrada).pipe(
                   Stream.tap((event) => {
-                    medida?.evento(event)
+                    medida?.evento(event, entrada.tools)
                     if (
                       event.type === "tool-input-start" ||
                       event.type === "tool-input-delta" ||

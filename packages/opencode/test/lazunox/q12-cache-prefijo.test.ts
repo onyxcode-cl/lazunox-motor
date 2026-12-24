@@ -8,6 +8,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect, setSystemTime, afterAll, spyOn } from "bun:test"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { LLMEvent } from "@opencode-ai/llm"
+import { readFileSync } from "node:fs"
 import path from "path"
 import { fileURLToPath } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
@@ -54,6 +55,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
+import { LatenciaMotor } from "../../src/util/latencia-motor"
 import { reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -766,6 +768,48 @@ for (const [caso, preparar, esperado] of [
       expect(comparar(cuerpos[0]!, cuerpos[1]!).ok).toBe(true)
     }),
     40_000,
+  )
+
+for (const busqueda of ["off", "on"] as const)
+  it.instance(`Q12 (m) la medición separa lecturas, ayudantes y MCP de solo lectura (búsqueda diferida: ${busqueda})`, () =>
+    Effect.gen(function* () {
+      reinicio()
+      const { dir, llm } = yield* useServerConfig(providerCfg)
+      const archivo = path.join(dir, "medicion.jsonl")
+      const antes = process.env.LAZUNOX_TOOL_SEARCH
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          LatenciaMotor.iniciar("")
+          if (antes === undefined) delete process.env.LAZUNOX_TOOL_SEARCH
+          else process.env.LAZUNOX_TOOL_SEARCH = antes
+        }),
+      )
+      process.env.LAZUNOX_TOOL_SEARCH = busqueda
+      const lee = tool("privada_lee")
+      Object.assign(lee.def, { annotations: { readOnlyHint: true } })
+      mcpEstado.tools = { privada_lee: lee, privada_cambia: tool("privada_cambia") }
+      LatenciaMotor.iniciar(archivo)
+      yield* writeText(path.join(dir, "a.txt"), "uno")
+      const chat = yield* sesion()
+      const mcp = (r: ReturnType<typeof reply>, i: number, nombre: string) =>
+        busqueda === "on"
+          ? r.toolAt(i, "mcp_call", { tool: nombre, arguments: { q: "secreto" } })
+          : r.toolAt(i, nombre, { q: "secreto" })
+      let r = reply()
+        .toolAt(0, "read", { filePath: path.join(dir, "a.txt") })
+        .toolAt(1, "glob", { pattern: "*.txt" })
+        .toolAt(2, "task", { description: "ayuda", prompt: "mira", subagent_type: "no-existe" })
+      r = mcp(mcp(r, 3, "privada_lee"), 4, "privada_cambia").toolAt(5, "bash", { command: "true", description: "nada" })
+      yield* llm.push(r, reply().text("listo").stop())
+      yield* turno(chat.id, "revisa")
+      yield* Effect.promise(() => LatenciaMotor.terminar())
+      const texto = readFileSync(archivo, "utf8")
+      const fines = texto.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.hito === "fin_intento" && l.llamadas)
+      expect(fines).toHaveLength(1)
+      expect(fines[0]).toMatchObject({ llamadas: 6, lecturas: 2, delegadas: 1, lecturas_mcp: 1 })
+      expect(texto).not.toMatch(/privada|secreto|no-existe/)
+    }),
+    30_000,
   )
 
 it.instance("Q12 (h) salida larga de una herramienta (20 000 líneas) y pasos siguientes", () =>

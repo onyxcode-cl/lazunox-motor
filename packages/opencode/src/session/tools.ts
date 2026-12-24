@@ -41,7 +41,7 @@ import { isRecord } from "@/util/record"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { marcaModoPlan } from "./plan-modo"
 import { metadatosGuardados, resultadoParaElModelo } from "./sanitizar-partes"
-import { conCandado, esSoloLectura, mcpSoloLectura } from "./paralelismo"
+import { conCandado, esSoloLectura, mcpSoloLectura, recordarMcp } from "./paralelismo"
 import { activa as repararActiva, repararEntrada } from "@/tool/reparar-entrada"
 import { Politica } from "@/permission/politica"
 
@@ -507,6 +507,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     for (const [key, def] of Object.entries(tools)) {
       const original = def.execute
       if (!original) continue
+      recordarMcp(def, (args) => mcpLectura(key, args))
       const bruto: unknown = repararActiva() ? asSchema(def.inputSchema).jsonSchema : undefined
       const esquema = bruto && typeof (bruto as { then?: unknown }).then !== "function" ? bruto : undefined
       def.execute = ((rawArgs: unknown, opts: ToolExecutionOptions) => {

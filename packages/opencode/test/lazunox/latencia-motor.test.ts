@@ -290,6 +290,8 @@ describe("latencia del motor (bucle real, proveedor falso)", () => {
         motivo: "tool-calls",
         llamadas: 3,
         lecturas: 2,
+        delegadas: 0,
+        lecturas_mcp: 0,
       })
       expect(hitos(deIntento(uno, 2, 1))).toContain("primer_texto")
       expect(deIntento(uno, 2, 1).at(-1)).not.toHaveProperty("llamadas")
@@ -379,7 +381,7 @@ describe("latencia del motor (bucle real, proveedor falso)", () => {
       const claves = new Set(filas.flatMap((f) => Object.keys(f)))
       expect([...claves].sort()).toEqual(
         // prettier-ignore
-        ["estado", "hito", "intento", "lecturas", "llamadas", "modelo", "motivo", "n", "origen", "papel", "proceso", "proveedor", "resultado", "sesion", "t", "transporte", "turno", "v", "vuelta"],
+        ["delegadas", "estado", "hito", "intento", "lecturas", "lecturas_mcp", "llamadas", "modelo", "motivo", "n", "origen", "papel", "proceso", "proveedor", "resultado", "sesion", "t", "transporte", "turno", "v", "vuelta"],
       )
     }),
   )

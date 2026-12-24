@@ -18,7 +18,7 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { LLMEvent } from "@opencode-ai/llm"
 import { Cause, Effect, Exit } from "effect"
 import type { Provider } from "@/provider/provider"
-import { esSoloLectura } from "@/session/paralelismo"
+import { clase } from "@/session/paralelismo"
 
 export type Hito =
   /** Se pide una respuesta al modelo. Lleva proveedor, modelo y variante efectivos de ESTE intento. */
@@ -247,7 +247,7 @@ export class Intento {
   private motivo: string | undefined
   private servicio: string | undefined
   private llamadas = 0
-  private lecturas = 0
+  private readonly clases = { lectura: 0, delegada: 0, mcp: 0 }
   private cerrado = false
 
   constructor(
@@ -284,14 +284,15 @@ export class Intento {
     })
   }
 
-  evento(event: LLMEvent) {
+  evento(event: LLMEvent, herramientas: Record<string, object> = {}) {
     if (event.type === "text-delta" && event.text) this.primera("primer_texto")
     else if (event.type === "reasoning-delta" && event.text) this.primera("primer_razonamiento")
     else if (event.type === "tool-input-start") this.primera("primera_herramienta")
     else if (event.type === "tool-call") {
       this.primera("primera_herramienta")
       this.llamadas++
-      if (esSoloLectura(event.name)) this.lecturas++
+      const tipo = clase(event.name, herramientas[event.name], event.input)
+      if (tipo) this.clases[tipo]++
     }
     else if (event.type === "step-finish") {
       this.motivo = MOTIVOS.has(event.reason) ? event.reason : "unknown"
@@ -313,8 +314,16 @@ export class Intento {
       resultado,
       ...(this.motivo ? { motivo: this.motivo } : {}),
       ...(this.servicio ? { servicio: this.servicio } : {}),
-      // Cuántas herramientas pidió en esta respuesta y cuántas solo leen (corren a la vez). Sin nombres ni argumentos.
-      ...(this.llamadas ? { llamadas: this.llamadas, lecturas: this.lecturas } : {}),
+      // Cuántas herramientas pidió en esta respuesta. Aparte, las que pueden correr a la vez: lecturas propias, ayudantes (`task`) y MCP que
+      // declaran `readOnlyHint`. Sin nombres ni argumentos.
+      ...(this.llamadas
+        ? {
+            llamadas: this.llamadas,
+            lecturas: this.clases.lectura,
+            delegadas: this.clases.delegada,
+            lecturas_mcp: this.clases.mcp,
+          }
+        : {}),
     })
     this.cerrado = true
   }

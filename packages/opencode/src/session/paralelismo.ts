@@ -41,6 +41,20 @@ export function mcpSoloLectura(def: unknown): boolean {
   return (def as { annotations?: { readOnlyHint?: unknown } } | undefined)?.annotations?.readOnlyHint === true
 }
 
+/** Qué pide una llamada, para medir: una lectura propia, un ayudante (`task` comparte el candado, pero no es una lectura) o una MCP que declara solo leer. */
+export type Clase = "lectura" | "delegada" | "mcp"
+const lecturasMcp = new WeakMap<object, (args: unknown) => boolean>()
+
+/** Recuerda cómo saber si esa herramienta MCP solo lee. La anotación la declara el servidor: aquí no se comprueba. */
+export const recordarMcp = (herramienta: object, soloLee: (args: unknown) => boolean) =>
+  void lecturasMcp.set(herramienta, soloLee)
+
+export function clase(id: string, herramienta: object | undefined, args: unknown): Clase | undefined {
+  if (herramienta && lecturasMcp.get(herramienta)?.(args)) return "mcp"
+  if (id === "task") return "delegada"
+  return esSoloLectura(id) ? "lectura" : undefined
+}
+
 type Espera = { modo: "lectura" | "escritura"; entrar: () => void }
 
 export class Candado {
