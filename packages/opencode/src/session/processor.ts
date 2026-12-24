@@ -1013,6 +1013,7 @@ const layer = Layer.effect(
               if (ctx.presupuesto) ctx.agotado = Presupuesto.agotada(ctx.presupuesto.est, ctx.presupuesto.cfg)
               let entrada = streamInput
               let continuaciones = 0
+              let escrito = ""
               while (!ctx.agotado) {
                 ctx.textoPaso = ""
                 if (input.pausa) yield* input.pausa.esperar
@@ -1047,6 +1048,9 @@ const layer = Layer.effect(
                   ctx.needsCompaction ||
                   ctx.assistantMessage.error ||
                   Object.keys(ctx.toolcalls).length > 0 ||
+                  // Sin texto no hay de dónde seguir: el bucle vuelve a pedir el paso con el razonamiento ya guardado en la historia.
+                  (SalidaCortada.activo() &&
+                    !(ctx.textoPaso + ((ctx.currentText as SessionV1.TextPart | undefined)?.text ?? "")).trim()) ||
                   continuaciones >= Presupuesto.MAX_CONTINUACIONES
                 )
                   break
@@ -1059,11 +1063,12 @@ const layer = Layer.effect(
                   ctx.textoPaso += abierto.text
                   ctx.currentText = undefined
                 }
+                escrito += ctx.textoPaso
                 entrada = {
                   ...streamInput,
                   messages: [
                     ...streamInput.messages,
-                    ...(ctx.textoPaso ? [{ role: "assistant" as const, content: ctx.textoPaso }] : []),
+                    ...(escrito ? [{ role: "assistant" as const, content: escrito }] : []),
                     { role: "user" as const, content: Presupuesto.MENSAJE_CONTINUACION },
                   ],
                 }

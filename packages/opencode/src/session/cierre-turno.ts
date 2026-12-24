@@ -1,7 +1,7 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { MessageV2 } from "./message-v2"
 import { SessionReminders } from "./reminders"
-import { activo, ERROR_RACHA, MAX_RACHA, racha } from "./salida-cortada"
+import { activo, errorRacha, MAX_RACHA, racha } from "./salida-cortada"
 import type { Session } from "./session"
 
 /** Decide sobre la historia ya compactada. El bucle conserva los efectos, incluidos los avisos y la publicación de errores. */
@@ -9,9 +9,9 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
   const { user, assistant, finished, tasks } = MessageV2.latest(msgs)
   if (!user) throw new Error("No user message found in stream. This should never happen.")
 
-  // La tercera salida cortada tiene prioridad incluso si hay herramientas o se está cerrando el plan.
+  // La tercera salida cortada sin avance tiene prioridad incluso si hay herramientas o se está cerrando el plan.
   if (activo(env) && assistant?.finish === "length" && !assistant.error && racha(msgs) >= MAX_RACHA)
-    return { accion: "error-racha", assistant, mensaje: ERROR_RACHA } as const
+    return { accion: "error-racha", assistant, mensaje: errorRacha(msgs) } as const
   if (assistant && !assistant.error && sinCierre(msgs, user.id) >= MAX_SIN_CIERRE)
     return { accion: "error-racha", assistant, mensaje: ERROR_SIN_CIERRE } as const
 

@@ -1614,12 +1614,16 @@ const layer = Layer.effect(
       const inicio = intentos.findLast((m) => m.info.role === "user")
       const rechazo = CierreTurno.huboRechazo(intentos, inicio?.info.id ?? lastUser.id)
       // Lazunox (7.4): la última respuesta se cortó por el límite de salida y no dejó llamadas a herramienta: aviso sintético y otro turno
-      // (la racha de 3 se corta en el inicio del bucle). Con `presupuesto.continuar` la continuación ya la hace el procesador.
+      // (la racha de 3 se corta en el inicio del bucle). Con `presupuesto.continuar` la continuación de un texto ya la hizo el
+      // procesador.
       if (
         cierre.cortada &&
         !rechazo &&
-        !Presupuesto.leer((yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata)?.continuar &&
-        !cierre.parts.some((p) => p.type === "tool")
+        !cierre.parts.some((p) => p.type === "tool") &&
+        !(
+          cierre.parts.some((p) => p.type === "text" && p.text.trim()) &&
+          Presupuesto.leer((yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata)?.continuar
+        )
       ) {
         yield* mensajeSintetico(sessionID, lastUser, SalidaCortada.AVISO_SINTETICO, { [SalidaCortada.MARCA]: "aviso" })
         return { seguir: true, ganchos }

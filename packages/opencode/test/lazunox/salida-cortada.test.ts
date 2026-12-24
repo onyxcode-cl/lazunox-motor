@@ -35,6 +35,33 @@ describe("salida cortada (núcleo)", () => {
     expect(SalidaCortada.racha([a("length"), persona, a("length")])).toBe(1)
     expect(SalidaCortada.racha([a("stop")])).toBe(0)
   })
+  test("racha: lo nuevo es avance; repetir, una llamada cortada o un arranque suelto no", () => {
+    const con = (parts: object[], finish = "length") => ({ info: { role: "assistant", finish }, parts }) as never
+    const texto = (t: string) => con([{ type: "text", text: t }])
+    const usa = (n: number, status = "completed", tool = "write") =>
+      con([{ type: "tool", tool, state: { status, input: { filePath: `${n}.txt` } } }])
+    const partes = (n: number) => Array.from({ length: n }, (_, k) => texto(`Apartado ${k + 1} terminado.`))
+    expect(SalidaCortada.racha([usa(1), usa(2), usa(3), usa(4)])).toBe(0)
+    expect(SalidaCortada.racha(partes(4))).toBe(0)
+    expect(SalidaCortada.racha([usa(1), usa(1), usa(1), usa(1)])).toBe(3)
+    expect(SalidaCortada.racha([usa(1, "error"), usa(2, "error"), usa(3, "error")])).toBe(3)
+    expect(SalidaCortada.racha([usa(1, "completed", "invalid"), usa(2, "completed", "invalid")])).toBe(2)
+    expect(SalidaCortada.racha([texto("Primera parte.\nSegunda"), texto("Primera parte.\nSegunda p"), texto("Primera parte.")])).toBe(2)
+    expect(SalidaCortada.racha([usa(1), texto("a"), texto("b"), texto("c")])).toBe(3)
+    // Lo que se dice junto a una llamada que quedó a medias no la termina.
+    const intento = (n: number) =>
+      con([
+        { type: "text", text: `Lo intento otra vez, vuelta ${n}.` },
+        { type: "tool", tool: "write", state: { status: "error", input: {} } },
+      ])
+    expect(SalidaCortada.racha([intento(1), intento(2), intento(3)])).toBe(3)
+    // Texto siempre nuevo: tiene tope, y una herramienta terminada lo renueva.
+    expect(SalidaCortada.racha(partes(SalidaCortada.MAX_ENTREGAS - 1))).toBe(0)
+    expect(SalidaCortada.racha(partes(SalidaCortada.MAX_ENTREGAS))).toBe(SalidaCortada.MAX_RACHA)
+    expect(SalidaCortada.errorRacha(partes(SalidaCortada.MAX_ENTREGAS))).toBe(SalidaCortada.ERROR_ENTREGAS)
+    expect(SalidaCortada.racha([...partes(7), usa(1), ...partes(1)])).toBe(1)
+    expect(SalidaCortada.errorRacha([usa(1), usa(1), usa(1), usa(1)])).toBe(SalidaCortada.ERROR_RACHA)
+  })
   test("interruptor", () => {
     expect(SalidaCortada.activo({})).toBe(true)
     expect(SalidaCortada.activo({ LAZUNOX_SALIDA_CORTADA: "1" })).toBe(true)
@@ -207,6 +234,87 @@ describe("salida cortada (bucle real)", () => {
         expect(res.info.finish).toBe("length")
         expect((res.info.error?.data as { message?: string } | undefined)?.message).toBe(SalidaCortada.ERROR_RACHA)
       }
+    }),
+  )
+
+  for (const agente of ["build", "tasks"])
+    it.instance(`cuatro archivos distintos, cada respuesta cortada: llegan los cuatro, una sola vez (${agente})`, () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig()
+        yield* Effect.promise(async () => {
+          const f = path.join(dir, "opencode.json")
+          await Bun.write(f, JSON.stringify({ ...(await Bun.file(f).json()), agent: { tasks: { mode: "primary" } } }))
+        })
+        const { prompt, session } = yield* sesionConPeticion("escribe las partes")
+        yield* prompt.prompt({ sessionID: session.id, agent: agente, noReply: true, parts: [{ type: "text", text: "en cuatro archivos" }] })
+        const destino = path.join(dir, "orden.txt")
+        for (const n of [1, 2, 3, 4])
+          yield* llm.push(cortada(reply().tool("bash", { command: `echo ${n} >> ${JSON.stringify(destino)}`, description: "Escribe" })))
+        yield* llm.text("listo")
+        const res = yield* prompt.loop({ sessionID: session.id })
+        expect(fs.readFileSync(destino, "utf8")).toBe("1\n2\n3\n4\n")
+        expect(yield* llm.calls).toBe(5)
+        if (res.info.role === "assistant") expect(res.info.error).toBeUndefined()
+        expect(res.parts.some((p) => p.type === "text" && p.text === "listo")).toBe(true)
+      }),
+    )
+
+  it.instance("cuatro entregas de texto distintas y cortadas: siguen y terminan", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("cuéntame todo por apartados")
+      for (const n of [1, 2, 3, 4]) yield* llm.push(cortada(reply().text(`Apartado ${n} terminado.`)))
+      yield* llm.text("Eso es todo.")
+      const res = yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(5)
+      if (res.info.role === "assistant") expect(res.info.error).toBeUndefined()
+      const dicho = JSON.stringify((yield* llm.inputs).at(-1))
+      for (const n of [1, 2, 3, 4]) expect(dicho.split(`Apartado ${n} terminado.`)).toHaveLength(2)
+    }),
+  )
+
+  it.instance("la misma entrega una y otra vez se detiene igual que antes", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("cuéntame todo por apartados")
+      for (const _ of [1, 2, 3, 4, 5, 6]) yield* llm.push(cortada(reply().text("Apartado 1 terminado.")))
+      const res = yield* prompt.loop({ sessionID: session.id })
+      // La primera es nueva; las tres siguientes no aportan nada.
+      expect(yield* llm.calls).toBe(4)
+      if (res.info.role === "assistant")
+        expect((res.info.error?.data as { message?: string } | undefined)?.message).toBe(SalidaCortada.ERROR_RACHA)
+    }),
+  )
+
+  const conContinuar = (texto: string) =>
+    Effect.gen(function* () {
+      const s = yield* sesionConPeticion(texto)
+      yield* s.sessions.setMetadata({ sessionID: s.session.id, metadata: { presupuesto: { continuar: true } } })
+      return s
+    })
+  it.instance("con «continuar», un corte en pleno razonamiento no lo tira: el modelo lo recibe de vuelta", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* conContinuar("calcula el total")
+      yield* llm.push(cortada(reply().reason("Sumo primero las tres cajas.")))
+      yield* llm.text("Son doce.")
+      const res = yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(2)
+      expect(JSON.stringify((yield* llm.inputs)[1])).toContain("Sumo primero las tres cajas.")
+      expect(res.parts.some((p) => p.type === "text" && p.text === "Son doce.")).toBe(true)
+    }),
+  )
+
+  it.instance("con «continuar», la segunda continuación conserva todo lo ya escrito", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* conContinuar("cuéntame todo")
+      yield* llm.push(cortada(reply().text("Trozo uno. ")), cortada(reply().text("Trozo dos. ")))
+      yield* llm.text("Trozo tres.")
+      yield* prompt.loop({ sessionID: session.id })
+      expect(yield* llm.calls).toBe(3)
+      const tercera = (yield* llm.inputs)[2]!.messages as { role: string; content: unknown }[]
+      expect(JSON.stringify(tercera.filter((m) => m.role === "assistant"))).toContain("Trozo uno. Trozo dos. ")
     }),
   )
 
