@@ -54,6 +54,8 @@ test("los modelos de la oferta gratuita reciben instrucciones coherentes sobre e
     expect(prompt).not.toMatch(/just stop|fewer than 4 lines|no summary of what you did/i)
     expect(prompt).toContain("Reproduce the bug")
     expect(prompt).toContain("rerun the failing check")
+    expect(prompt).toContain("For a fix or new behavior, exercise the requested case and the edge cases that the operations you changed make likely")
+    expect(prompt).toContain("compare with results not derived from the new code")
     expect(prompt).toContain("only if it ran after the last relevant change")
     expect(prompt).toContain("NEVER commit")
   }
