@@ -1,6 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Scope } from "effect"
 
+import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 
 import PROMPT_ANTHROPIC from "./prompt/anthropic.txt"
@@ -129,6 +130,23 @@ const layer = Layer.effect(
     const mcp = yield* MCP.Service
     const locations = yield* LocationServiceMap.Service
     const fs = yield* FSUtil.Service
+    const config = yield* Config.Service
+    const scope = yield* Scope.Scope
+
+    const referencias = Effect.fn("SystemPrompt.referencias")(function* () {
+      const listar = Effect.gen(function* () {
+        return (yield* (yield* Reference.Service).list()).filter((reference) => reference.description !== undefined)
+      }).pipe(Effect.provide(locations.get(Location.fromInstance(yield* InstanceState.context))))
+      const cfg = yield* config.get()
+      if (cfg.puede_referenciar || cfg.plugin_origins?.length) return yield* listar
+      // Lazunox: solo la configuración o un complemento añaden referencias. Sin ellos no hay nada que listar, y esperar aquí a que
+      // arranquen los servicios de la carpeta retrasaba el primer pedido. Arrancan igual, porque también vigilan los archivos.
+      yield* listar.pipe(
+        Effect.catchCause((cause) => Effect.logWarning("location services failed to boot", { cause })),
+        Effect.forkIn(scope),
+      )
+      return []
+    })
 
     const folder = Effect.fn("SystemPrompt.folder")(function* () {
       if (process.env.LAZUNOX_VISTAZO_CARPETA?.trim() === "0") return
@@ -148,9 +166,7 @@ const layer = Layer.effect(
       environment: Effect.fn("SystemPrompt.environment")(function* (model: Provider.Model, fixed?: string) {
         const ctx = yield* InstanceState.context
         const preview = fixed ?? (yield* folder())
-        const references = yield* Effect.gen(function* () {
-          return (yield* (yield* Reference.Service).list()).filter((reference) => reference.description !== undefined)
-        }).pipe(Effect.provide(locations.get(Location.fromInstance(ctx))))
+        const references = yield* referencias()
         return [
           [
             `You are powered by the model named ${model.api.id}. The exact model ID is ${model.providerID}/${model.api.id}`,
@@ -249,7 +265,7 @@ const locationServiceMapNode = LayerNode.make({
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Skill.node, MCP.node, locationServiceMapNode, FSUtil.node],
+  deps: [Skill.node, MCP.node, locationServiceMapNode, FSUtil.node, Config.node],
 })
 
 export * as SystemPrompt from "./system"

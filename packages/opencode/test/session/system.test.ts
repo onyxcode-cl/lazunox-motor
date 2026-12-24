@@ -13,7 +13,9 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { TestInstance, testInstanceStoreLayer } from "../fixture/fixture"
 import path from "node:path"
 import { Global } from "@opencode-ai/core/global"
+import { Config } from "../../src/config/config"
 import { InstanceState } from "../../src/effect/instance-state"
+import { InstanceRef } from "../../src/effect/instance-ref"
 
 const original = {
   LAZUNOX_VISTAZO_CARPETA: process.env.LAZUNOX_VISTAZO_CARPETA,
@@ -117,7 +119,10 @@ const it = testEffect(
 )
 
 const environment = testEffect(
-  Layer.mergeAll(LayerNode.compile(LayerNode.group([SystemPrompt.node, FSUtil.node])), testInstanceStoreLayer),
+  Layer.mergeAll(
+    LayerNode.compile(LayerNode.group([SystemPrompt.node, FSUtil.node, Config.node])),
+    testInstanceStoreLayer,
+  ),
 )
 const model = { providerID: "test", api: { id: "gpt-6-luna" } } as Provider.Model
 
@@ -292,6 +297,102 @@ Here is some useful information about the environment you are running in:
           expect(read).toHaveBeenCalledTimes(1)
         }).pipe(Effect.ensuring(Effect.sync(() => read.mockRestore())))
       }),
+  )
+
+  // Cada archivo elige entre `references` y la clave antigua `reference`. Lo que se anuncia tiene que salir igual venga de donde venga.
+  const guia = (path: string, description = `Guía ${path}`) => ({ path, description })
+  type Archivos = Record<string, object>
+  const conArchivos = (archivos: Archivos) =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const fs = yield* FSUtil.Service
+      for (const [archivo, datos] of Object.entries(archivos))
+        yield* fs.writeWithDirs(
+          path.join(directory, archivo),
+          JSON.stringify({ $schema: "https://opencode.ai/config.json", ...datos }),
+        )
+      const texto = (yield* (yield* SystemPrompt.Service).environment(model)).join("\n")
+      return {
+        alias: [...texto.matchAll(/<name>(.*?)<\/name>/g)].map((m) => m[1]).toSorted(),
+        cfg: yield* (yield* Config.Service).get(),
+        directory,
+      }
+    })
+  const raiz = "opencode.json"
+  const interior = ".opencode/opencode.json"
+  for (const [nombre, archivos, alias] of [
+    ["la clave de ahora", { [raiz]: { references: { a: guia("./a") } } }, ["a"]],
+    ["la clave antigua", { [raiz]: { reference: { a: guia("./a") } } }, ["a"]],
+    [
+      "vacía en un archivo y la antigua en otro",
+      { [raiz]: { references: {} }, [interior]: { reference: { a: guia("./a") } } },
+      ["a"],
+    ],
+    [
+      "la antigua primero y vacía después",
+      { [raiz]: { reference: { a: guia("./a") } }, [interior]: { references: {} } },
+      ["a"],
+    ],
+    [
+      "una en cada archivo",
+      { [raiz]: { reference: { a: guia("./a") } }, [interior]: { references: { b: guia("./b") } } },
+      ["a", "b"],
+    ],
+    [
+      "las dos en el mismo archivo: manda la de ahora",
+      { [raiz]: { references: { a: guia("./a") }, reference: { b: guia("./b") } } },
+      ["a"],
+    ],
+    ["sin descripción no se anuncia", { [raiz]: { references: { a: "./a", b: guia("./b") } } }, ["b"]],
+    ["las dos vacías", { [raiz]: { references: {}, reference: {} } }, []],
+    ["ninguna", { [raiz]: {} }, []],
+  ] as [string, Archivos, string[]][])
+    environment.instance(`referencias: ${nombre}`, () =>
+      Effect.gen(function* () {
+        const visto = yield* conArchivos(archivos)
+        expect(visto.alias).toEqual(alias)
+        // Solo se deja de esperar cuando ningún archivo trae nada.
+        const algo = Object.values(archivos).some((x) => Object.values(x).some((v) => Object.keys(v).length))
+        expect(visto.cfg.puede_referenciar === true).toBe(algo)
+      }),
+    )
+
+  for (const [nombre, archivos] of [
+    ["la clave nueva, que aquí se descarta", { [raiz]: { plugins: ["./nada.ts"] } }],
+    ["la clave clásica", { [raiz]: { plugin: ["./nada.ts"] } }],
+  ] as [string, Archivos][])
+    environment.instance(`un complemento puede añadir referencias: ${nombre}`, () =>
+      Effect.gen(function* () {
+        expect((yield* conArchivos(archivos)).cfg.puede_referenciar).toBe(true)
+      }),
+    )
+
+  environment.instance("un complemento suelto en la carpeta también cuenta", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      yield* (yield* FSUtil.Service).writeWithDirs(
+        path.join(directory, ".opencode/plugin/nada.ts"),
+        "export default { id: 'nada', effect: () => {} }\n",
+      )
+      expect((yield* conArchivos({})).cfg.plugin_origins).toHaveLength(1)
+    }),
+  )
+
+  environment.instance("cerrar mientras la carpeta aún arranca no falla ni se queda esperando", () =>
+    Effect.gen(function* () {
+      const ctx = yield* InstanceState.context
+      const inicio = Date.now()
+      for (const _ of [1, 2, 3])
+        yield* Effect.gen(function* () {
+          const texto = yield* (yield* SystemPrompt.Service).environment(model)
+          expect(texto).toHaveLength(1)
+        }).pipe(
+          Effect.provideService(InstanceRef, ctx),
+          Effect.provide(LayerNode.compile(SystemPrompt.node), { local: true }),
+          Effect.scoped,
+        )
+      expect(Date.now() - inicio).toBeLessThan(15_000)
+    }),
   )
 
   environment.instance("environment includes today's date, folder and a names-only preview before any tool call", () =>

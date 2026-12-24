@@ -116,6 +116,11 @@ type Info = ConfigV1.Info & {
   // plugin_origins is derived state, not a persisted config field. It keeps each winning plugin spec together
   // with the file and scope it came from so later runtime code can make location-sensitive decisions.
   plugin_origins?: ConfigPlugin.Origin[]
+  /**
+   * Lazunox: algún archivo trae referencias o complementos, en la clave de ahora o en la antigua. También derivado. Se mira en cada archivo
+   * tal como está escrito, porque aquí `plugins` se descarta y al mezclar no se sabe qué clave eligió cada uno.
+   */
+  puede_referenciar?: boolean
 }
 
 type State = {
@@ -165,7 +170,7 @@ function patchJsonc(input: string, patch: unknown, path: string[] = []): string 
 }
 
 function writable(info: Info) {
-  const { plugin_origins: _plugin_origins, ...next } = info
+  const { plugin_origins: _plugin_origins, puede_referenciar: _puede_referenciar, ...next } = info
   return next
 }
 
@@ -198,7 +203,11 @@ const layer = Layer.effect(
           action: diagnostic.message,
         }),
       )
-      return ConfigParse.schema(ConfigV1.Info, result.value, source)
+      const info: Info = ConfigParse.schema(ConfigV1.Info, result.value, source)
+      const conAlgo = ["reference", "references", "plugin", "plugins"].some(
+        (k) => isRecord(input) && typeof input[k] === "object" && Object.keys(input[k] ?? {}).length > 0,
+      )
+      return conAlgo ? { ...info, puede_referenciar: true } : info
     })
 
     const fetchRemoteJson = Effect.fnUntraced(function* <S extends Schema.Top>(
