@@ -881,7 +881,8 @@ const layer = Layer.effect(
         const citas = RecorteResumen.citas(
           anterior && history[anterior.assistantIndex],
           msgs,
-          Math.floor(usableTokens * 0.15),
+          // Sin ventana declarada no se conoce el espacio útil. Eso no es que no haya: vale el tope propio de las citas.
+          model.limit.context === 0 ? Infinity : Math.floor(usableTokens * 0.15),
           ajuste.descartados > 0,
         )
         if (citas.length && compactionPart && resumen.finish) {

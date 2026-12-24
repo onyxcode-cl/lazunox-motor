@@ -16,6 +16,7 @@ import {
   ref,
   reply,
   userMsg,
+  wide,
   withCompaction,
 } from "./compactacion-util"
 
@@ -253,3 +254,24 @@ itCompaction.instance(
   },
   120_000,
 )
+
+itCompaction.instance("un modelo que no declara su ventana también recibe el objetivo y la condición", () => {
+  const stub = llm()
+  stub.push(reply("RESUMEN Trabajo en curso."))
+  return Effect.gen(function* () {
+    const sesiones = yield* Session.Service
+    const { id } = yield* sesiones.create({})
+    for (const p of [objetivo, "No incluyas las coordenadas.", "Ahora cambia la ficha 1."]) {
+      const m = yield* userMsg(id, p)
+      yield* assistantMsg(id, m.id, { text: "Hecho" })
+    }
+    yield* SessionCompaction.use.create({ sessionID: id, agent: "build", model: ref, auto: false })
+    const messages = yield* MessageV2.filterCompactedEffect(id)
+    yield* SessionCompaction.use.process({ sessionID: id, messages, parentID: messages.at(-1)!.info.id, auto: false })
+    const visible = yield* MessageV2.filterCompactedEffect(id)
+    const citas = visible.flatMap((m) =>
+      m.parts.flatMap((p) => (p.type === "text" && p.metadata?.lazunoxPedidos ? [p.metadata.lazunoxPedidos] : [])),
+    )
+    expect(citas).toEqual([[objetivo, "No incluyas las coordenadas.", "Ahora cambia la ficha 1."]])
+  }).pipe(withCompaction({ llm: stub.llmLayer, provider: wide(0, 32_000) }))
+})
