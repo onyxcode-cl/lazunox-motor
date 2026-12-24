@@ -646,6 +646,30 @@ it.instance(
   },
 )
 
+it.instance(
+  "una clave `references` vacía no quita el permiso de la carpeta que otro archivo escribió en `reference`",
+  () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const build = yield* load((svc) => svc.get("build"))
+      const permiso = (ruta: string) =>
+        Permission.evaluate("external_directory", path.resolve(test.directory, ruta), build!.permission).action
+      expect(permiso("../docs/notas.md")).toBe("allow")
+      expect(permiso("../otra/notas.md")).toBe("ask")
+    }),
+  {
+    git: true,
+    config: { references: {} },
+    init: (directory) =>
+      Effect.promise(() =>
+        Bun.write(
+          path.join(directory, ".opencode/opencode.json"),
+          JSON.stringify({ reference: { docs: "../../docs" } }),
+        ),
+      ),
+  },
+)
+
 it.instance("defaultAgent returns build when no default_agent config", () =>
   Effect.gen(function* () {
     const agent = yield* load((svc) => svc.defaultAgent())

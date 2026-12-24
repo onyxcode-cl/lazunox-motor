@@ -99,9 +99,14 @@ const layer = Layer.effectDiscard(
       return plugin.add(PluginV2.ID.make(loaded.id), loaded.effect)
     }
 
+    // Lazunox: antes del lote. Dentro, las referencias no se veían hasta que cargaban todos los complementos, y el primer pedido de la
+    // carpeta salía sin ellas. Aquí ya están cuando los servicios quedan listos.
+    yield* add(ConfigReferencePlugin.Plugin).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("failed to load configured references", { cause })),
+    )
+
     yield* State.batch(
       Effect.gen(function* () {
-        yield* add(ConfigReferencePlugin.Plugin)
         yield* add(AgentPlugin.Plugin)
         yield* add(CommandPlugin.Plugin)
         yield* add(SkillPlugin.Plugin)
