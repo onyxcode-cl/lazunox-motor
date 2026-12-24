@@ -81,6 +81,7 @@ import { SessionProgreso } from "./progreso"
 import { marcaModoPlan } from "./plan-modo"
 import { ContextoMinimo } from "./contexto-minimo"
 import { InstruccionesDiff } from "./instrucciones-diff"
+import { VistazoCarpeta } from "./vistazo-carpeta"
 import { ultimoPasoSinHerramientas } from "../agent/parcial"
 import { AvisosCambios } from "./avisos-cambios"
 import * as ExhaustividadExplore from "../agent/exhaustividad"
@@ -1557,9 +1558,10 @@ const layer = Layer.effect(
       "SessionPrompt.run",
     )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false) {
         const ctx = yield* InstanceState.context
-        // El vistazo, la fecha y las referencias se fijan al primer paso del turno, por modelo.
+        // La fecha y las referencias se fijan al primer paso del turno, por modelo. El listado de la carpeta se lee una vez por turno.
         // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.
         const environments = new Map<string, Effect.Effect<string[]>>()
+        const folder = yield* Effect.cached(sys.folder())
         let origen: ReturnType<typeof Continuidad.referencia>
         let inicial: { id: MessageID; ref: ReturnType<typeof Continuidad.referencia> } | undefined
         // Si el pedido estaba sin empezar cuando se reanudó. Se fija por reanudación: cambiar la nota a mitad del trabajo volvería a
@@ -1831,6 +1833,19 @@ const layer = Layer.effect(
               !isLastStep && !closeTodo && lastUser.format?.type !== "json_schema"
                 ? (Bucles.avisoSinEfecto(msgs) ?? Bucles.avisoSinCambios(msgs))
                 : undefined
+            // Lazunox: el sistema conserva el primer listado de la conversación; un cambio va en el mensaje de la persona.
+            const actual = yield* folder
+            const vistazo = actual === undefined ? undefined : VistazoCarpeta.paso(msgs, actual)
+            const pedido = vistazo?.parte && msgs.findLast((m) => m.info.role === "user")
+            if (vistazo?.parte && pedido)
+              pedido.parts.push(
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: pedido.info.id,
+                  sessionID: pedido.info.sessionID,
+                  ...vistazo.parte,
+                } satisfies SessionV1.TextPart),
+              )
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
             // Lazunox (6.3): contexto mínimo para ayudantes de solo lectura (apagado por defecto). Solo recorta contexto fijo;
@@ -1845,8 +1860,9 @@ const layer = Layer.effect(
                 `contexto "minimo" ignorado para el agente ${agent.name} (${contexto === "rechazado-edita" ? "puede editar" : "agente que nunca lo usa"})`,
               )
             const minimo = contexto === "minimo"
-            const environmentKey = JSON.stringify([model.providerID, model.api.id])
-            const environment = environments.get(environmentKey) ?? (yield* Effect.cached(sys.environment(model)))
+            const environmentKey = JSON.stringify([model.providerID, model.api.id, vistazo?.sistema])
+            const environment =
+              environments.get(environmentKey) ?? (yield* Effect.cached(sys.environment(model, vistazo?.sistema)))
             environments.set(environmentKey, environment)
             const [skillsActual, env, instructionsActual, mcpInstructions] = yield* Effect.all([
               minimo ? Effect.succeed(undefined) : sys.skills(agent),

@@ -458,7 +458,7 @@ sinRed.instance("V23C sin red: crear, mover, borrar y cruzar medianoche no cambi
     expect(first.join("\n")).not.toContain("nuevo.txt")
     // En el segundo paso ya existe nuevo.txt, pero el listado corresponde al primer paso del modelo.
     const segundo = peticionesSinRed[1]!.system.join("\n")
-    expect(segundo).toContain("Directory snapshot taken at this model's first step in this turn")
+    expect(segundo).toContain("Directory snapshot taken earlier in this conversation")
     expect(segundo).toContain("Verify later changes with tools")
     expect(segundo).not.toContain("refreshed for this model call")
     for (const peticion of peticionesSinRed) {
@@ -471,7 +471,8 @@ sinRed.instance("V23C sin red: crear, mover, borrar y cruzar medianoche no cambi
     yield* writeText(path.join(dir.directory, "otro-turno.txt"), "externo")
     yield* turno(chat.id, "ahora esto")
     expect(peticionesSinRed).toHaveLength(5)
-    expect(peticionesSinRed[4]!.system.join("\n")).toContain("otro-turno.txt")
+    expect(peticionesSinRed[4]!.system.join("\n")).not.toContain("otro-turno.txt")
+    expect(JSON.stringify(peticionesSinRed[4]!.messages.at(-1))).toContain("otro-turno.txt")
     expect(peticionesSinRed[4]!.system.join("\n")).toContain("Today's date: Wed Nov 11 2026")
     expect(lecturas.mock.calls.filter(([directory]) => directory === dir.directory)).toHaveLength(2)
 
@@ -505,7 +506,7 @@ it.instance("Q12 (a) conversación normal: 4 pasos y un segundo mensaje", () =>
   30_000,
 )
 
-it.instance("V23C: crear un archivo conserva el prefijo entre pasos y el turno siguiente renueva el vistazo", () =>
+it.instance("V23C: crear un archivo conserva el prefijo entre pasos y entre turnos, y el turno siguiente avisa del cambio", () =>
   Effect.gen(function* () {
     reinicio()
     const { dir, llm } = yield* useServerConfig(providerCfg)
@@ -530,8 +531,21 @@ it.instance("V23C: crear un archivo conserva el prefijo entre pasos y el turno s
     yield* turno(chat.id, "ahora mira esto")
     const siguiente = (yield* llm.hits).map((hit) => hit.body as Cuerpo).filter((body) => (body.tools?.length ?? 0) > 0)
     expect(siguiente).toHaveLength(4)
-    expect(JSON.stringify(unica(siguiente[3]!))).toContain("carta.txt")
-    expect(JSON.stringify(unica(siguiente[3]!))).toContain("resumen.txt")
+    for (const fila of reportar("v23c-turno-siguiente", yield* llm.hits)) expect(fila.ok).toBe(true)
+    expect(unica(siguiente[3]!).content).not.toContain("resumen.txt")
+    const pedido = JSON.stringify(siguiente[3]!.messages!.at(-1))
+    expect(pedido).toContain("ahora mira esto")
+    expect(pedido).toContain("directory-snapshot")
+    expect(pedido).toContain("carta.txt")
+    expect(pedido).toContain("resumen.txt")
+
+    // Sin más cambios no se repite, y lo guardado basta: otro proceso arma la misma petición.
+    yield* llm.text("tercer turno")
+    yield* turno(chat.id, "y ahora esto otro")
+    const tercero = (yield* llm.hits).map((hit) => hit.body as Cuerpo).filter((body) => (body.tools?.length ?? 0) > 0)
+    for (const fila of reportar("v23c-tercer-turno", yield* llm.hits)) expect(fila.ok).toBe(true)
+    expect(JSON.stringify(tercero[4]!.messages!.at(-1))).not.toContain("directory-snapshot")
+    expect(JSON.stringify(tercero[4]).split("<directory-snapshot>\\n")).toHaveLength(2)
   }),
   30_000,
 )

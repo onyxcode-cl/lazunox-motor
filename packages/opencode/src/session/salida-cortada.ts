@@ -8,6 +8,8 @@
 //  - Tras 3 respuestas seguidas cortadas la sesión falla con un error propio.
 // Interruptor: `LAZUNOX_SALIDA_CORTADA=0` apaga todo (comportamiento anterior).
 
+import { VistazoCarpeta } from "./vistazo-carpeta"
+
 export const EXTRACTO_MAX = 2048
 export const MAX_RACHA = 3
 
@@ -64,7 +66,7 @@ export function racha(msgs: ReadonlyArray<MensajeMinimo>): number {
       n++
       continue
     }
-    if (m.info.role === "user" && m.parts.length > 0 && m.parts.every((p) => p.type === "text" && p.metadata?.[MARCA] !== undefined)) continue
+    if (m.info.role === "user" && m.parts.length > 0 && m.parts.every((p) => p.type === "text" && (p.metadata?.[MARCA] !== undefined || VistazoCarpeta.es(p)))) continue
     break
   }
   return n

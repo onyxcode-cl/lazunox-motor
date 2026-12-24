@@ -243,7 +243,7 @@ Here is some useful information about the environment you are running in:
               : [
                   previous[0].replace(
                     "\n</env>",
-                    `\n  Directory snapshot taken at this model's first step in this turn. It may include files you created earlier. Verify later changes with tools before relying on this list.\n  Working directory (all 1 entries):\n  ["carta.txt"]\n</env>`,
+                    `\n  Directory snapshot taken earlier in this conversation. It may include files you created. A later <directory-snapshot> replaces it. Verify later changes with tools before relying on this list.\n  Working directory (all 1 entries):\n  ["carta.txt"]\n</env>`,
                   ),
                 ],
           )

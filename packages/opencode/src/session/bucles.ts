@@ -1,6 +1,7 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { isDeepStrictEqual } from "node:util"
 import { isRecord } from "@/util/record"
+import { VistazoCarpeta } from "./vistazo-carpeta"
 
 export * as Bucles from "./bucles"
 
@@ -66,7 +67,12 @@ export function avisoSinCambios(msgs: readonly SessionV1.WithParts[]) {
       if (padre && padre !== m.info.id) return
       if (
         !m.parts.length ||
-        !m.parts.every((p) => p.type === "text" && p.synthetic && p.metadata?.lazunox_objetivo === "continuar")
+        !m.parts.every(
+          (p) =>
+            p.type === "text" &&
+            p.synthetic &&
+            (p.metadata?.lazunox_objetivo === "continuar" || VistazoCarpeta.es(p)),
+        )
       )
         return
       padre = undefined

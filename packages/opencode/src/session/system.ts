@@ -107,7 +107,10 @@ function previewName(entry: FSUtil.DirEntry, limit: number) {
 }
 
 export interface Interface {
-  readonly environment: (model: Provider.Model) => Effect.Effect<string[]>
+  /** Listado de la carpeta de trabajo, o `undefined` si está apagado. */
+  readonly folder: () => Effect.Effect<string | undefined>
+  /** `folder`: el listado ya fijado para la conversación. Sin él se lee la carpeta. */
+  readonly environment: (model: Provider.Model, folder?: string) => Effect.Effect<string[]>
   readonly skills: (agent: Agent.Info) => Effect.Effect<string | undefined>
   // `minimo` (Lazunox 6.3): solo los servidores con alguna herramienta que el agente pueda usar; los que no declaran herramientas, fuera.
   readonly mcp: (
@@ -127,19 +130,24 @@ const layer = Layer.effect(
     const locations = yield* LocationServiceMap.Service
     const fs = yield* FSUtil.Service
 
+    const folder = Effect.fn("SystemPrompt.folder")(function* () {
+      if (process.env.LAZUNOX_VISTAZO_CARPETA?.trim() === "0") return
+      const ctx = yield* InstanceState.context
+      return yield* fs.readDirectoryEntries(ctx.directory).pipe(
+        Effect.map(directoryPreview),
+        Effect.orElseSucceed(
+          () =>
+            "  Working directory (total unknown, showing 0 entries; INCOMPLETE — list the directory before acting on its files): unavailable",
+        ),
+      )
+    })
+
     return Service.of({
-      environment: Effect.fn("SystemPrompt.environment")(function* (model: Provider.Model) {
+      folder,
+
+      environment: Effect.fn("SystemPrompt.environment")(function* (model: Provider.Model, fixed?: string) {
         const ctx = yield* InstanceState.context
-        const preview =
-          process.env.LAZUNOX_VISTAZO_CARPETA?.trim() === "0"
-            ? undefined
-            : yield* fs.readDirectoryEntries(ctx.directory).pipe(
-                Effect.map(directoryPreview),
-                Effect.orElseSucceed(
-                  () =>
-                    "  Working directory (total unknown, showing 0 entries; INCOMPLETE — list the directory before acting on its files): unavailable",
-                ),
-              )
+        const preview = fixed ?? (yield* folder())
         const references = yield* Effect.gen(function* () {
           return (yield* (yield* Reference.Service).list()).filter((reference) => reference.description !== undefined)
         }).pipe(Effect.provide(locations.get(Location.fromInstance(ctx))))
@@ -161,7 +169,7 @@ const layer = Layer.effect(
             ...(preview === undefined
               ? []
               : [
-                  "  Directory snapshot taken at this model's first step in this turn. It may include files you created earlier. Verify later changes with tools before relying on this list.",
+                  "  Directory snapshot taken earlier in this conversation. It may include files you created. A later <directory-snapshot> replaces it. Verify later changes with tools before relying on this list.",
                   preview,
                 ]),
             `</env>`,
