@@ -389,6 +389,53 @@ describe("un fallo superado y lo que aún falta son cosas distintas", () => {
     expect(estado([mal], [falla], ...despues).fallo).toBe(true)
   })
 
+  test.each<[string, string, boolean]>([
+    ["un barrido sin el caso que falló no lo resuelve", "for (let a = 0; a < 10; a++)", true],
+    ["un barrido que lo incluye sí", "for (let a = 0; a <= 10; a++)", false],
+  ])("%s", (_, bucle, fallo) => {
+    const otro = programa(lista()).replace(`for (const a of ${lista()})`, bucle)
+    expect(otro).toContain(bucle)
+    expect(estado([mal], [falla], [bien], [corre(otro)]).fallo).toBe(fallo)
+  })
+
+  test("la misma indicación no se repite sin una comprobación nueva; con ella, solo se recuerda", () => {
+    const { NOTA, nota, notas, resumir } = ComprobacionCambio
+    const suelta = corre(
+      "import assert from 'node:assert'; import { tarifa } from './tarifa.mjs'; assert.equal(tarifa(9, 2), 18)",
+    )
+    const lee: Hecho = { tool: "read", input: { filePath: "/demo/tarifa.mjs" }, metadata: {} }
+    const h = historia([mal], [suelta], [lee], [orden("git status --short")], [suelta], [suelta])
+    // Paso a paso, como en el bucle: cada indicación queda guardada en su resultado.
+    const dadas = h.slice(1).map((_, i) => {
+      const hasta = h.slice(0, i + 2)
+      const n = nota(resumir(hasta), notas(hasta))
+      const part = hasta.at(-1)!.parts.find((p) => p.type === "tool")
+      if (n && part?.type === "tool" && part.state.status === "completed")
+        part.state.metadata = { ...part.state.metadata, [NOTA]: n }
+      return n
+    })
+    expect(dadas.map((n) => n?.tipo)).toEqual(["antes", "ampliar", undefined, undefined, "precisar", undefined])
+    expect(dadas[4]!.texto).toContain("La nueva comprobación tampoco basta.")
+    expect(dadas[4]!.texto.length).toBeLessThan(dadas[1]!.texto.length / 2)
+  })
+
+  test("si no se ve si pasó, se dice en el momento y por qué", () => {
+    const r = estado([mal], [falla], [bien], [corre(programa(lista()), 0, {}, "\ngit status --short")])
+    expect(r).toMatchObject({ fallo: true, otra: "tapada" })
+    const nota = ComprobacionCambio.nota(r, new Set(["antes", "repetir"]))!
+    expect(nota.tipo).toBe("precisar")
+    expect(nota.texto).toContain("no permite ver si falló")
+    expect(nota.texto).toContain("si puede llevar decimales")
+    expect(ComprobacionCambio.nota(r, new Set(["antes", "repetir", "precisar"]))?.tipo).not.toBe("precisar")
+  })
+
+  test("una exploración que solo imprime no gasta la indicación", () => {
+    const mirar = corre("import { tarifa } from './tarifa.mjs'; console.log(tarifa(1, 2))")
+    const r = estado([mal], [falla], [bien], [mirar])
+    expect(r.fallo).toBe(true)
+    expect(r.otra).toBeUndefined()
+  })
+
   test("editar después de superarlo deja la versión final sin comprobar", () => {
     const otra = editar("tarifa.mjs", "tarifa", "Math.floor(a * b / 3)")
     expect(estado([mal], [falla], [bien], [corre(amplia)], [otra]).estado).not.toBe("suficiente")

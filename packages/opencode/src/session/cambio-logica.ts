@@ -114,12 +114,23 @@ const forma = (s: string) =>
 const conNumeros = (expresion: string) =>
   expresion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/(?<![a-z])v(?![a-z(])/g, "(?:v|\\d[\\d.]*n?)")
 
+/** Solo cifras y longitudes, como `100 * 10 ** decimales.length`: fija la escala y no lleva ninguna entrada. */
+const escala = (expresion: string) =>
+  !/[\p{L}_$]/u.test(
+    expresion
+      .replace(/\blen\(\s*[\w$.]+\s*\)|\b[\w$]+(?:\.[\w$]+)*\.length\b/g, "1")
+      .replace(/\b(?:BigInt|Number|Math\.pow|int)\b/g, "")
+      .replace(/(?<=\d)n\b/g, ""),
+  )
+const resultado = (l: string) => /(?:\breturn\b|=>|(?<![=!<>])=(?!=))\s*(.+)$/.exec(l)?.[1] ?? l
+
 /** Cálculo cambiado cuya misma forma aparece en `comprobacion`: repetir la fórmula no es otra vía. */
 export function copiada(cambiadas: readonly string[], comprobacion: string, archivo: string) {
   const otra = forma(limpiar(comprobacion, archivo))
-  return cambiadas.find((l) => {
-    if (!calcula(l, archivo) || DECLARA.test(l)) return false
-    const expresion = forma(/(?:\breturn\b|=>|(?<![=!<>])=(?!=))\s*(.+)$/.exec(l)?.[1] ?? l)
+  const cuentas = cambiadas.filter((l) => calcula(l, archivo) && !DECLARA.test(l))
+  const formulas = cuentas.filter((l) => !escala(resultado(l)))
+  return (formulas.length ? formulas : cuentas).find((l) => {
+    const expresion = forma(resultado(l))
     // Sin una cifra ni dos operaciones, casi cualquier cálculo tiene la misma forma.
     const operaciones = expresion.match(/[*/%+-]|[a-z]\w*\(/g)?.length ?? 0
     return operaciones >= 2 && expresion.length >= 7 && new RegExp(conNumeros(expresion)).test(otra)

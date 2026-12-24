@@ -179,3 +179,110 @@ test("un programa grande se compara en milisegundos", () => {
   ).toBe(true)
   expect(performance.now() - inicio).toBeLessThan(500)
 })
+
+describe("cambios que parecen ampliar y cambian lo comprobado", () => {
+  const cabecera = "import assert from 'node:assert/strict'; import { doble } from './doble.mjs'; "
+  const contiene = (nuevo: string, viejo: string, python = false) =>
+    ProgramaAmpliado.contiene({ codigo: cabecera + nuevo, python }, { codigo: cabecera + viejo, python })
+
+  test.each<[string, string, string]>([
+    [
+      "imprimir extrae el último valor",
+      "const e = [1, 2, 9]; const x = e.at(-1); assert.equal(doble(x), x + x)",
+      "const e = [1, 2, 9]; console.log(e.pop()); const x = e.at(-1); assert.equal(doble(x), x + x)",
+    ],
+    [
+      "imprimir vacía lo que se recorre",
+      "const e = [1, 2, 9]; for (const x of e) assert.equal(doble(x), x + x)",
+      "const e = [1, 2, 9]; console.log(`${e.splice(0)}`); for (const x of e) assert.equal(doble(x), x + x)",
+    ],
+    [
+      "quita elementos con el método entre corchetes",
+      "const e = [1, 2, 9]; for (const x of e) assert.equal(doble(x), x + x)",
+      "const e = [1, 2, 9]; e['pop'](); for (const x of e) assert.equal(doble(x), x + x)",
+    ],
+    [
+      "la posición entra en la cuenta",
+      "[9, 1, 2].forEach((x, i) => assert.equal(doble(x + i), (x + i) * 2))",
+      "[1, 9, 2].forEach((x, i) => assert.equal(doble(x + i), (x + i) * 2))",
+    ],
+    [
+      "la lista se lee por posición",
+      "const e = [9, 1]; for (let i = 0; i < 2; i++) assert.equal(doble(e[i] + i), (e[i] + i) * 2)",
+      "const e = [1, 9]; for (let i = 0; i < 2; i++) assert.equal(doble(e[i] + i), (e[i] + i) * 2)",
+    ],
+    [
+      "la longitud es el propio valor",
+      "const x = Array.from({ length: 9 }).length; assert.equal(doble(x), x + x)",
+      "const x = Array.from({ length: 10 }).length; assert.equal(doble(x), x + x)",
+    ],
+    [
+      "cada vuelta depende de las anteriores",
+      "let t = 0; for (const x of [1, 2, 9]) { t += x; assert.equal(doble(t), t + t) }",
+      "let t = 0; for (const x of [5, 1, 2, 9]) { t += x; assert.equal(doble(t), t + t) }",
+    ],
+  ])("%s", (_, viejo, nuevo) => {
+    expect(contiene(viejo, viejo)).toBe(true)
+    expect(contiene(nuevo, viejo)).toBe(false)
+  })
+
+  test("en Python 9.0 no es un entero", () => {
+    const py = "for x in [1.0, 2.0, 9.0]:\n    debe = x + x\n    assert doble(x) == debe"
+    const reparte = (codigo: string) =>
+      codigo.replace("debe = x + x", "debe = x + x if isinstance(x, int) else int(x * 2)")
+    const mide = (codigo: string) =>
+      ProgramaAmpliado.contiene({ codigo: reparte(codigo), python: true }, { codigo, python: true })
+    expect(mide(py)).toBe(false)
+    expect(mide(py.replaceAll(".0", ""))).toBe(true)
+  })
+
+  test("un nombre propio de una función de apoyo no se confunde con el de fuera", () => {
+    const viejo =
+      "const suma = (n) => { let s = 0; for (let i = 0; i < n; i++) s += 2; return s }; let n = 0; for (const x of [1, 9]) { assert.equal(doble(x), suma(x)); n++ }"
+    expect(contiene(viejo.replace("[1, 9]", "[1, 9, 30]"), viejo)).toBe(true)
+  })
+})
+
+describe("pasa por las entradas que probaba otro programa", () => {
+  const carga = "import assert from 'node:assert/strict'; import { doble } from './doble.mjs'; "
+  const funciones = [{ local: "doble", propio: "doble" }]
+  const incluye = (nuevo: string, viejo: string) =>
+    ProgramaAmpliado.incluye([{ programa: { codigo: carga + nuevo, python: false }, funciones }], {
+      programa: { codigo: carga + viejo, python: false },
+      funciones,
+    })
+  const viejo = "for (const x of [1, 2, 9]) assert.equal(doble(x), x + x)"
+
+  test.each<[string, string]>([
+    ["un barrido que las contiene", "for (let i = 0; i <= 9; i++) assert.equal(doble(i), i + i)"],
+    ["una a una", "assert.equal(doble(1), 2); assert.equal(doble(9), 18); assert.equal(doble(2), 4)"],
+    [
+      "con el valor guardado antes",
+      "for (let i = 0; i < 40; i++) { const v = doble(i); assert.strictEqual(v, i + i) }",
+    ],
+  ])("sí: %s", (_, nuevo) => expect(incluye(nuevo, viejo)).toBe(true))
+
+  test.each<[string, string]>([
+    ["el barrido se queda antes", "for (let i = 0; i < 9; i++) assert.equal(doble(i), i + i)"],
+    ["el paso se la salta", "for (let i = 1; i < 90; i += 3) assert.equal(doble(i), i + i)"],
+    ["se salta un caso", "for (let i = 0; i < 40; i++) { if (i === 9) continue; assert.equal(doble(i), i + i) }"],
+    ["se compara consigo misma", "for (let i = 0; i < 40; i++) assert.equal(doble(i), doble(i))"],
+    [
+      "vacía la lista al mostrarla",
+      "const e = [1, 2, 9]; for (const x of e) { console.log(`${e.shift()}`); assert.equal(doble(x), x + x) }",
+    ],
+    ["anula la comparación", "for (const x of [1, 2, 9]) { assert.equal = () => {}; assert.equal(doble(x), x + x) }"],
+    ["no se compara", "for (let i = 0; i < 40; i++) doble(i)"],
+    ["no se sabe qué recibe", "for (let i = 0; i < 40; i++) assert.equal(doble(otra(i)), i + i)"],
+    ["valores al azar", "for (let i = 0; i < 40; i++) { const r = Math.random(); assert.equal(doble(i), i + i) }"],
+    [
+      "dentro de una función que quizá no corre",
+      "const f = () => { for (let i = 0; i < 40; i++) assert.equal(doble(i), i + i) }",
+    ],
+  ])("no: %s", (_, nuevo) => expect(incluye(nuevo, viejo)).toBe(false))
+
+  test("si no se sabe qué probaba la que falló, no se da por incluida", () => {
+    const todo = "for (let i = 0; i < 99; i++) assert.equal(doble(i), i + i)"
+    expect(incluye(todo, "for (const x of leer()) assert.equal(doble(x), x + x)")).toBe(false)
+  })
+})

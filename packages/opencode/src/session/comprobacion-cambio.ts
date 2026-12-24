@@ -38,10 +38,12 @@ export interface Resultado {
   corta?: boolean
   /** Funciones que llamaba la comprobación que sigue fallando. */
   funciones?: string[]
-  /** Después de ese fallo pasó otra comprobación sobre la versión final, pero no repite aquella. */
-  otra?: boolean
+  /** Después de ese fallo se comprobó la versión final sin resolverlo: no repite aquella o no se ve si falló. */
+  otra?: "distinta" | "tapada"
   /** Línea del código que la comprobación repite. */
   formula?: string
+  /** Última orden que llamó a lo cambiado. Distingue una comprobación nueva de volver a mirar lo mismo. */
+  contraste?: string
 }
 
 /**
@@ -375,6 +377,7 @@ export function resumir(
       corredor: corredor !== null,
       alcance: filtros,
       programas: vistos.filter((v) => v.contrasta && v.temas.length).map((v) => v.p),
+      proyecto,
     }
     if (corredor && !temas.length) {
       // Las pruebas que ya existían no dicen nada nuevo del cambio cuando pasan. Si fallan, sí.
@@ -441,18 +444,7 @@ export function resumir(
   }
 
   /** Fallos sin resolver. Que pase otra comprobación no los borra. */
-  const pendientes = new Map<
-    string,
-    {
-      paso: string
-      inicio: number
-      temas: string[]
-      existente: boolean
-      alcance: string[]
-      programas: ProgramaComprobacion.Programa[]
-      otra?: boolean
-    }
-  >()
+  const pendientes = new Map<string, Pendiente>()
   /** Pruebas del proyecto que ya fallaban antes de tocar la lógica. */
   const deAntes = new Set<string>()
   /** Cálculos comprobados sobre su última versión. */
@@ -464,14 +456,23 @@ export function resumir(
   const cortos = new Set<string>()
   const vigentes = new Set<string>()
   const funcionesDe = (temas: readonly string[]) => objetivos.flatMap((o) => (temas.includes(o.ruta) ? o.nombres : []))
+  type Contrastes = Pick<Pendiente, "temas" | "programas" | "proyecto">
+  const conFunciones = (c: Contrastes) =>
+    c.programas.map((programa) => ({
+      programa,
+      funciones: objetivos.flatMap((o) =>
+        c.temas.includes(o.ruta) ? ProgramaComprobacion.llamadas(programa, o, objetivos, c.proyecto) : [],
+      ),
+    }))
   /** Cada programa que falló está entero en alguno de los que ahora pasan. */
-  const repite = (
-    ahora: { temas: string[]; programas: ProgramaComprobacion.Programa[] },
-    antes: { temas: string[]; programas: ProgramaComprobacion.Programa[] },
-  ) =>
+  const repite = (ahora: Contrastes, antes: Contrastes) =>
     antes.programas.length > 0 &&
     antes.temas.every((t) => ahora.temas.includes(t)) &&
     antes.programas.every((v) => ahora.programas.some((n) => ProgramaAmpliado.contiene(n, v)))
+  /** O está escrito de otra forma, pero pasa por las mismas entradas que probaba el que falló. */
+  const incluye = (ahora: Contrastes, antes: Contrastes) =>
+    antes.programas.length > 0 && conFunciones(antes).every((v) => ProgramaAmpliado.incluye(conFunciones(ahora), v))
+  let contraste: string | undefined
   let anterior = false
   for (const c of corridas(pasos)) {
     const partes = OrdenShell.segmentos(c.orden)
@@ -495,6 +496,7 @@ export function resumir(
           existente,
           alcance: r.alcance,
           programas: r.programas,
+          proyecto: r.proyecto,
         })
         continue
       }
@@ -504,6 +506,7 @@ export function resumir(
         partes.slice(0, i).some((s) => ESCRIBE.test(s.texto)) &&
         !partes.slice(i + 1).some((s) => ESCRIBE.test(s.texto))
       const vigente = c.inicio >= ultima || propia
+      if (r.resultado === "visto" && r.pruebas.length) contraste = c.id
       const bien = new Set<string>()
       for (const { tema, prueba } of r.resultado === "visto" ? r.pruebas : []) {
         const alDia = propia || c.inicio >= logica.get(tema)!.fin
@@ -542,9 +545,10 @@ export function resumir(
         // Otra comprobación solo lo resuelve si contrasta lo mismo y entre medio se corrigió el código o se avisó de revisar cuál se equivoca.
         const cubre = p.existente
           ? r.corredor && (!r.alcance.length || (p.alcance.length > 0 && p.alcance.every((a) => r.alcance.includes(a))))
-          : p.temas.every((t) => bien.has(t)) ||
+          : r.resultado === "visto" &&
+            r.limpia &&
             // Repetir entera la que falló, o ampliarla, supera aquel caso. Si además basta para el cambio se juzga aparte.
-            (r.resultado === "visto" && r.limpia && repite(r, p))
+            (repite(r, p) || (p.temas.every((t) => bien.has(t)) && incluye(r, p)))
         const misma = id === r.id && (existente || cubre)
         const revisada =
           cubre &&
@@ -552,11 +556,11 @@ export function resumir(
             propia ||
             contraejemplo(messages, p.inicio, c.inicio))
         if (misma || revisada) pendientes.delete(id)
-        else if (vigente && r.resultado === "visto" && r.limpia) p.otra = true
+        else if (vigente && r.resultado === "visto" && r.programas.length) p.otra = r.limpia ? "distinta" : "tapada"
       }
     }
   }
-  const base = { nivel, archivos, rutas, fallo: pendientes.size > 0 }
+  const base = { nivel, archivos, rutas, fallo: pendientes.size > 0, contraste }
   if (pendientes.size) {
     const quedan = [...pendientes.values()]
     const codigo = quedan.flatMap((p) => p.programas.map(ProgramaComprobacion.limpio)).join("\n")
@@ -566,7 +570,7 @@ export function resumir(
       funciones: [...new Set(funcionesDe(quedan.flatMap((p) => p.temas)))].filter((n) =>
         new RegExp(`(?<![\\p{L}\\p{N}_$])${escapar(n)}\\s*\\(`, "u").test(codigo),
       ),
-      otra: quedan.some((p) => p.otra),
+      otra: quedan.flatMap((p) => p.otra ?? [])[0],
     }
   }
   // Comprobar una cuenta no dice nada de otra que también cambió.
@@ -591,6 +595,16 @@ export function resumir(
 
 /** Lo que una orden deja ver de un objetivo: por qué no vale, o con qué casos lo recorrió cada programa. */
 type Caso = { llamadas: VariedadCasos.Llamada[]; seguido: boolean; asertos: number }
+interface Pendiente {
+  paso: string
+  inicio: number
+  temas: string[]
+  existente: boolean
+  alcance: string[]
+  programas: ProgramaComprobacion.Programa[]
+  proyecto: boolean
+  otra?: Resultado["otra"]
+}
 type Prueba = { motivo: NonNullable<Resultado["motivo"]>; formula?: string } | { motivo?: undefined; casos: Caso[] }
 
 /** Opciones cuyo valor va detrás, para no tomarlo por un archivo. */
@@ -718,7 +732,7 @@ const lista = (archivos: readonly string[]) => {
 /**
  * Indicación guardada junto al resultado de una herramienta. El modelo la lee antes de redactar la respuesta final, así que no cuesta otro
  * turno. `antes`: hay un cambio de lógica por comprobar. `repetir`: se editó después de comprobarlo. `ampliar`: la comprobación hecha se queda
- * corta. `precisar`: ya se amplió y aún queda un punto concreto. Una vez cada una por pedido.
+ * corta. `precisar`: ya se amplió y aún queda un punto concreto. Una vez cada una por pedido, y nunca dos veces el mismo texto.
  */
 export const NOTA = "lazunox_comprobacion_nota"
 export type Nota = (typeof NOTAS)[number]
@@ -726,9 +740,9 @@ const NOTAS = ["antes", "repetir", "ampliar", "precisar"] as const
 
 const notaDe = (part: SessionV1.Part) => {
   if (part.type !== "tool" || part.state.status !== "completed") return
-  const nota = part.state.metadata?.[NOTA] as { tipo?: unknown; texto?: unknown } | undefined
+  const nota = part.state.metadata?.[NOTA] as { tipo?: unknown; texto?: unknown; contraste?: unknown } | undefined
   const tipo = NOTAS.find((n) => n === nota?.tipo)
-  if (tipo && typeof nota?.texto === "string") return { tipo, texto: nota.texto }
+  if (tipo && typeof nota?.texto === "string") return { tipo, texto: nota.texto, contraste: nota.contraste }
 }
 
 /** Lo que se añade al resultado al enviarlo. Aparte del propio resultado: quien lo analiza no debe leer esto como salida del programa. */
@@ -738,7 +752,9 @@ export const textoNota = (part: SessionV1.Part) => {
 }
 
 export function notas(messages: readonly SessionV1.WithParts[]) {
-  return new Set(turno(messages).flatMap((m) => m.parts.flatMap((p) => notaDe(p)?.tipo ?? [])))
+  return new Map(
+    turno(messages).flatMap((m) => m.parts.flatMap(notaDe).flatMap((n) => (n ? [[n.tipo, n] as const] : []))),
+  )
 }
 
 /** Resultado recién obtenido donde cabe una indicación. */
@@ -763,8 +779,13 @@ export function interesa(messages: readonly SessionV1.WithParts[]) {
   )
 }
 
+interface Dadas {
+  has(tipo: Nota): boolean
+  get?(tipo: Nota): { texto: string; contraste?: unknown } | undefined
+}
+
 /** Qué indicación toca tras este paso, si toca alguna. */
-export function nota(r: Resultado, dadas: ReadonlySet<Nota>): { tipo: Nota; texto: string } | undefined {
+export function nota(r: Resultado, dadas: Dadas): { tipo: Nota; texto: string; contraste?: string } | undefined {
   if (falta(r) && !dadas.has("antes"))
     return {
       tipo: "antes",
@@ -786,14 +807,33 @@ export function nota(r: Resultado, dadas: ReadonlySet<Nota>): { tipo: Nota; text
     }
   // Decirlo ahora, y con el punto que falta, evita redactar un cierre que habría que repetir.
   if (r.fallo && r.otra && !dadas.has("precisar"))
-    return { tipo: "precisar", texto: [pendiente(r), REPASA, "Hazlo antes de escribir la respuesta final."].join(" ") }
+    return {
+      tipo: "precisar",
+      texto: [
+        pendiente(r),
+        REPASA,
+        r.nivel === "calculo" ? DOMINIO : "",
+        UNA_ORDEN,
+        "Hazlo antes de escribir la respuesta final.",
+      ]
+        .filter(Boolean)
+        .join(" "),
+    }
   const tipo = (["ampliar", "precisar"] as const).find((t) => !dadas.has(t))
   if (!tipo) return
-  if (r.estado === "insuficiente" && r.motivo)
+  if (r.estado === "insuficiente" && r.motivo) {
+    const { contraste } = r
+    const texto = [porque(r), "Complétala antes de escribir la respuesta final.", como(r), UNA_ORDEN].join(" ")
+    const igual = NOTAS.map((n) => dadas.get?.(n)).find((n) => n?.texto === texto)
+    if (!igual) return { tipo, texto, contraste }
+    // Leer un archivo o mirar el estado no cambia nada: ya está dicho.
+    if (igual.contraste === contraste) return
     return {
       tipo,
-      texto: [porque(r), "Complétala antes de escribir la respuesta final.", como(r), UNA_ORDEN].join(" "),
+      texto: `La nueva comprobación tampoco basta. ${porque(r)} Sigue pendiente lo que se indicó antes: complétalo antes de escribir la respuesta final.`,
+      contraste,
     }
+  }
   if (r.corta && tipo === "ampliar")
     return {
       tipo: "ampliar",
@@ -819,7 +859,7 @@ const porque = (r: Resultado) =>
     ? `La comprobación que hiciste repite la misma fórmula del código, \`${r.formula}\`, así que comparte sus errores. Calcula por otra vía los casos que pasan por esa línea.`
     : POR_QUE[r.motivo!]
 const pendiente = (r: Resultado) =>
-  `Una comprobación de ${r.funciones?.length ? lista(r.funciones) : lista(r.archivos)} encontró una diferencia y la versión final no ha pasado esa misma comprobación.`
+  `Una comprobación de ${r.funciones?.length ? lista(r.funciones) : lista(r.archivos)} encontró una diferencia y la versión final no ha pasado esa misma comprobación.${r.otra === "tapada" ? " " + POR_QUE.salida : ""}`
 const REPASA =
   "Averigua qué lado se equivocaba y, si era el código, corrige la causa. Después ejecuta de nuevo sobre la última versión la comprobación que falló, con sus mismos casos y valores esperados; puedes añadir más."
 
@@ -844,7 +884,7 @@ export function texto(aviso: Aviso, r: Resultado) {
       : `Cambiaste la lógica de ${lista(r.archivos)} y falta una comprobación independiente posterior al último cambio. ${
           r.motivo ? porque(r) : "Repetir las pruebas que ya existían no la sustituye."
         } Hazla ahora, antes de cerrar.`,
-    aviso === "pedir" ? como(r) : "",
+    como(r),
     UNA_ORDEN,
     aviso === "pedir" ? REPETIR : "",
     PRUDENCIA,

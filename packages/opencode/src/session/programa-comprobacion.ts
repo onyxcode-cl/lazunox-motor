@@ -179,8 +179,8 @@ export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: bo
   })
 }
 
-/** Con qué valores llama el programa a lo que cambió en `objetivo`. Sin definir cuando no se ve ninguna llamada directa. */
-export function observar(p: Programa, objetivo: Cambiado, cambiados: readonly Cambiado[], proyecto: boolean) {
+/** Funciones de `objetivo` que llama el programa: con qué nombre y cuál es el propio. */
+export function llamadas(p: Programa, objetivo: Cambiado, cambiados: readonly Cambiado[], proyecto: boolean) {
   const vistos = enlaces(p).map((e) => ({ ...e, destino: destino(e, p, cambiados) }))
   const importados = vistos.flatMap((e) => (e.destino === objetivo ? e.parejas : []))
   const ajenos = new Set(vistos.flatMap((e) => (e.destino === objetivo ? [] : e.nombres)))
@@ -193,9 +193,14 @@ export function observar(p: Programa, objetivo: Cambiado, cambiados: readonly Ca
   ].filter(({ local }) => new RegExp(`(?<![\\p{L}\\p{N}_$])${escapar(local)}\\s*\\(`, "u").test(codigo))
   // Si se sabe qué función cambió, las demás del mismo archivo no cuentan.
   const tocados = llamados.filter((n) => objetivo.nombres.includes(n.propio))
+  return tocados.length ? tocados : llamados
+}
+
+/** Con qué valores llama el programa a lo que cambió en `objetivo`. Sin definir cuando no se ve ninguna llamada directa. */
+export function observar(p: Programa, objetivo: Cambiado, cambiados: readonly Cambiado[], proyecto: boolean) {
   return VariedadCasos.observar(
     p.codigo,
-    tocados.length ? tocados : llamados,
+    llamadas(p, objetivo, cambiados, proyecto),
     (texto) => limpio({ ...p, codigo: texto }),
     p.python,
   )

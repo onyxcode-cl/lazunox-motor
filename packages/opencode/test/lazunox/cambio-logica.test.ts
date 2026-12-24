@@ -60,6 +60,24 @@ describe("repetir la fórmula", () => {
     expect(CambioLogica.copia(lineas, "const e = Math.floor(t*(1-p/100))", "a.mjs")).toBe(true)
     expect(CambioLogica.copia(lineas, "const e = Number(BigInt(t) * BigInt(100 - p) / 100n)", "a.mjs")).toBe(false)
   })
+
+  test("compartir solo la escala no es copiar; compartir una cuenta con las entradas, sí", () => {
+    const escala = "  const base = 100n * 10n ** BigInt(decimales.length)"
+    const cuenta = "  return Number((BigInt(total) * (base - BigInt(pct))) / base)"
+    const inversa = "const den = 100n * 10n ** BigInt(d.length); while (k * den <= num) k++"
+    expect(CambioLogica.copia([escala, cuenta], inversa, "a.mjs")).toBe(false)
+    // Si la escala es todo lo que cambió, repetirla sí deja el cambio sin contrastar.
+    expect(CambioLogica.copia([escala], inversa, "a.mjs")).toBe(true)
+    const tasa = "  const iva = neto * 19 / 100"
+    expect(CambioLogica.copia([tasa, "  return Math.round(neto + iva)"], "const i = n * 19 / 100", "a.mjs")).toBe(true)
+    expect(
+      CambioLogica.copia(
+        ["    base = 10 ** len(dec) * 100", "    return total * tasa // base"],
+        "b = 10 ** len(x) * 100",
+        "a.py",
+      ),
+    ).toBe(false)
+  })
 })
 
 const prueba = (orden: string) => OrdenShell.segmentos(orden).find((s) => s.texto.includes("node "))
