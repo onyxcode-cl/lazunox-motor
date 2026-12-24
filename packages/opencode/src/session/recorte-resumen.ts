@@ -1,6 +1,7 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { sanitizar } from "@opencode-ai/core/sanitizar"
 import type { ModelMessage } from "ai"
+import { Condiciones } from "./condiciones"
 
 const separador = "\n\n"
 
@@ -23,7 +24,7 @@ function humano(m: SessionV1.WithParts) {
 
 // La heurística sólo cambia el orden de reserva cuando no caben todos los pedidos. Nunca concede permisos.
 const correccion =
-  /\b(?:no|nunca|sin|solo|sólo|evita|prohibido|corrige|cambia|destino|en vez de|mejor|ahora|pendiente|objetivo|instead|change|actually|must|never|don't|do not|only|avoid|without|destination|constraint|pending|goal)\b/i
+  /\b(?:no|nunca|sin|siempre|jamás|solo|sólo|evita|prohibido|corrige|cambia|destino|en vez de|mejor|ahora|pendiente|objetivo|instead|change|actually|must|never|always|don't|do not|only|avoid|without|destination|constraint|pending|goal)\b/i
 
 function prioridad(pedidos: string[]) {
   const indices = pedidos.flatMap((p, i) => (p ? [i] : [])).reverse()
@@ -162,6 +163,9 @@ export function mensajes(prompt: string, conversation: string, npm: string): Mod
 }
 
 const CORTE = " […] "
+const MAX_CITAS = 16
+// Sitio que las condiciones vigentes pueden ocupar antes que los cambios recientes. El resto sigue siendo para lo último que se pidió.
+const MAX_CONDICIONES = 6
 
 /** El mismo texto, o una copia que un resumen anterior recortó por el medio. */
 function mismoPedido(previo: string, posterior: string) {
@@ -192,20 +196,44 @@ export function citas(
   if (!pedidos.length) return []
   const elegidos = new Map<number, string>()
   let libre = Math.min(4000, max)
-  // El primer pedido suele fijar el objetivo. Si las correcciones lo desplazan una vez, ya no se puede recuperar.
-  for (const i of new Set([pedidos.length - 1, 0, ...prioridad(pedidos)])) {
-    if (libre < 16 || elegidos.size === 16) break
+  const cita = (i: number, hueco: number) => {
     const limpio = sanitizar(pedidos[i])
     let texto = limpio
-    for (let largo = Math.min(1200, libre); largo >= 16; largo = Math.floor(largo / 2)) {
+    for (let largo = Math.min(1200, hueco); largo >= 16; largo = Math.floor(largo / 2)) {
       const mitad = Math.floor((largo - 5) / 2)
       texto = limpio.length <= largo ? limpio : limpio.slice(0, mitad) + CORTE + limpio.slice(-mitad)
-      if (JSON.stringify(texto).length < libre) break
+      if (JSON.stringify(texto).length < hueco) break
     }
-    const coste = JSON.stringify(texto).length + 1
-    if (coste > libre) continue
+    return { texto, coste: JSON.stringify(texto).length + 1 }
+  }
+  const incluir = (i: number) => {
+    if (libre < 16 || elegidos.size === MAX_CITAS || elegidos.has(i)) return
+    const { texto, coste } = cita(i, libre)
+    if (coste > libre) return
     elegidos.set(i, texto)
     libre -= coste
+  }
+  // El primer pedido suele fijar el objetivo. Si las correcciones lo desplazan una vez, ya no se puede recuperar.
+  incluir(pedidos.length - 1)
+  incluir(0)
+  // Una condición entra con todo lo que la persona dijo después sobre ella, o no entra.
+  let reserva = Math.floor(libre / 3)
+  let huecos = MAX_CONDICIONES
+  const grupos = Condiciones.grupos(pedidos)
+  for (const grupo of grupos) {
+    const nuevas = grupo.filter((i) => !elegidos.has(i)).map((i) => ({ i, ...cita(i, 1200) }))
+    const coste = nuevas.reduce((total, n) => total + n.coste, 0)
+    if (nuevas.length > huecos || coste > reserva) continue
+    for (const n of nuevas) elegidos.set(n.i, n.texto)
+    huecos -= nuevas.length
+    reserva -= coste
+    libre -= coste
+  }
+  const despues = new Map(grupos.map(([i, ...resto]) => [i, resto]))
+  for (const i of prioridad(pedidos)) {
+    const resto = despues.get(i) ?? []
+    resto.toReversed().forEach(incluir)
+    if (resto.every((j) => elegidos.has(j))) incluir(i)
   }
   return [...elegidos.keys()].sort((a, b) => a - b).map((i) => elegidos.get(i)!)
 }

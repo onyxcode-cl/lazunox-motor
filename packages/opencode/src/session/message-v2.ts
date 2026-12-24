@@ -22,8 +22,10 @@ import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { NotFoundError } from "@/storage/storage"
 import { and } from "drizzle-orm"
+import { asc } from "drizzle-orm"
 import { desc } from "drizzle-orm"
 import { eq } from "drizzle-orm"
+import { gt } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
 import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
@@ -105,6 +107,9 @@ const part = (row: typeof PartTable.$inferSelect) =>
 
 const older = (row: Cursor) =>
   or(lt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), lt(MessageTable.id, row.id)))
+
+const newer = (row: Cursor) =>
+  or(gt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), gt(MessageTable.id, row.id)))
 
 function hydrate(db: Database.Interface["db"], rows: (typeof MessageTable.$inferSelect)[], partType?: Part["type"]) {
   const ids = rows.map((row) => row.id)
@@ -593,6 +598,29 @@ export function stream(sessionID: SessionID, hasta?: (msg: WithParts) => boolean
       before = next.cursor
     }
     return result
+  })
+}
+
+/** El mensaje más antiguo que cumple `vale`. Lee desde el principio y se detiene ahí: la conversación completa puede tener miles. */
+export function primero(sessionID: SessionID, vale: (msg: WithParts) => boolean) {
+  return Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    let desde: Cursor | undefined
+    // El primer pedido suele ser el primer mensaje. Las páginas crecen por si delante hay mensajes sintéticos o importados.
+    for (let size = 4; ; size = Math.min(50, size * 4)) {
+      const rows = yield* db
+        .select()
+        .from(MessageTable)
+        .where(desde ? and(eq(MessageTable.session_id, sessionID), newer(desde)) : eq(MessageTable.session_id, sessionID))
+        .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
+        .limit(size)
+        .all()
+        .pipe(Effect.orDie)
+      const hallado = (yield* hydrate(db, rows)).find(vale)
+      const ultimo = rows.at(-1)
+      if (hallado || !ultimo || rows.length < size) return hallado
+      desde = { id: ultimo.id, time: ultimo.time_created }
+    }
   })
 }
 

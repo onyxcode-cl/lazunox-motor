@@ -1923,10 +1923,8 @@ const layer = Layer.effect(
               reanudado = { id, pendiente: nuevos.length > 0 }
             }
             if (!inicial) {
-              // `stream` recorre de lo más nuevo a lo más viejo: el último pedido real de la lista es el primero de la sesión.
-              const primero = yield* MessageV2.stream(sessionID).pipe(
+              const primero = yield* MessageV2.primero(sessionID, Continuidad.pedidoReal).pipe(
                 Effect.provideService(Database.Service, database),
-                Effect.map((rows) => rows.findLast(Continuidad.pedidoReal)),
               )
               if (primero) inicial = { id: primero.info.id, ref: Continuidad.referencia(primero) }
             }
