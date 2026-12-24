@@ -18,6 +18,7 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { LLMEvent } from "@opencode-ai/llm"
 import { Cause, Effect, Exit } from "effect"
 import type { Provider } from "@/provider/provider"
+import { esSoloLectura } from "@/session/paralelismo"
 
 export type Hito =
   /** Se pide una respuesta al modelo. Lleva proveedor, modelo y variante efectivos de ESTE intento. */
@@ -245,6 +246,8 @@ export class Intento {
   private salidas = 0
   private motivo: string | undefined
   private servicio: string | undefined
+  private llamadas = 0
+  private lecturas = 0
   private cerrado = false
 
   constructor(
@@ -284,7 +287,12 @@ export class Intento {
   evento(event: LLMEvent) {
     if (event.type === "text-delta" && event.text) this.primera("primer_texto")
     else if (event.type === "reasoning-delta" && event.text) this.primera("primer_razonamiento")
-    else if (event.type === "tool-input-start" || event.type === "tool-call") this.primera("primera_herramienta")
+    else if (event.type === "tool-input-start") this.primera("primera_herramienta")
+    else if (event.type === "tool-call") {
+      this.primera("primera_herramienta")
+      this.llamadas++
+      if (esSoloLectura(event.name)) this.lecturas++
+    }
     else if (event.type === "step-finish") {
       this.motivo = MOTIVOS.has(event.reason) ? event.reason : "unknown"
       this.servicio = claseServicio(event.providerMetadata) ?? this.servicio
@@ -305,6 +313,8 @@ export class Intento {
       resultado,
       ...(this.motivo ? { motivo: this.motivo } : {}),
       ...(this.servicio ? { servicio: this.servicio } : {}),
+      // Cuántas herramientas pidió en esta respuesta y cuántas solo leen (corren a la vez). Sin nombres ni argumentos.
+      ...(this.llamadas ? { llamadas: this.llamadas, lecturas: this.lecturas } : {}),
     })
     this.cerrado = true
   }

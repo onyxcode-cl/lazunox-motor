@@ -265,7 +265,10 @@ describe("latencia del motor (bucle real, proveedor falso)", () => {
       const nota = path.join(directory, "nota.txt")
       writeFileSync(nota, "contenido")
       yield* llm.push(
-        reply().tool("read", { filePath: nota }),
+        reply()
+          .toolAt(0, "read", { filePath: nota })
+          .toolAt(1, "glob", { pattern: "*.txt" })
+          .toolAt(2, "bash", { command: "true", description: "nada" }),
         reply().text("leído").stop(),
         reply().text("otro").stop(),
       )
@@ -281,8 +284,15 @@ describe("latencia del motor (bucle real, proveedor falso)", () => {
         "primera_herramienta",
         "fin_intento",
       ])
-      expect(deIntento(uno, 1, 1).at(-1)).toMatchObject({ resultado: "bien", motivo: "tool-calls" })
+      // Cuántas herramientas pidió la respuesta y cuántas solo leen. Sin herramientas, los campos no aparecen.
+      expect(deIntento(uno, 1, 1).at(-1)).toMatchObject({
+        resultado: "bien",
+        motivo: "tool-calls",
+        llamadas: 3,
+        lecturas: 2,
+      })
       expect(hitos(deIntento(uno, 2, 1))).toContain("primer_texto")
+      expect(deIntento(uno, 2, 1).at(-1)).not.toHaveProperty("llamadas")
       expect(filas.filter((f) => f.turno === 2 && f.hito === "inicio_intento")).toMatchObject([
         { vuelta: 1, intento: 1 },
       ])
@@ -369,7 +379,7 @@ describe("latencia del motor (bucle real, proveedor falso)", () => {
       const claves = new Set(filas.flatMap((f) => Object.keys(f)))
       expect([...claves].sort()).toEqual(
         // prettier-ignore
-        ["estado", "hito", "intento", "modelo", "motivo", "n", "origen", "papel", "proceso", "proveedor", "resultado", "sesion", "t", "transporte", "turno", "v", "vuelta"],
+        ["estado", "hito", "intento", "lecturas", "llamadas", "modelo", "motivo", "n", "origen", "papel", "proceso", "proveedor", "resultado", "sesion", "t", "transporte", "turno", "v", "vuelta"],
       )
     }),
   )
