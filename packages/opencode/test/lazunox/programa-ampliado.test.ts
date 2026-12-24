@@ -319,3 +319,465 @@ describe("pasa por las entradas que probaba otro programa", () => {
     expect(incluye(todo, "for (const x of leer()) assert.equal(doble(x), x + x)")).toBe(false)
   })
 })
+
+describe("pasa por las mismas entradas cuando no son números sueltos", () => {
+  const funciones = ["reparte", "limpia"].map((n) => ({ local: n, propio: n }))
+  const js = (cuerpo: string) => ({
+    programa: {
+      codigo: `import assert from 'node:assert/strict'; import { reparte, limpia } from './turnos.mjs'\n${cuerpo}`,
+      python: false,
+    },
+    funciones,
+  })
+  const py = (cuerpo: string) => ({
+    programa: { codigo: `from turnos import reparte, limpia\n${cuerpo}`, python: true },
+    funciones,
+  })
+  const incluye = (nuevo: string, viejo: string, en = js) => ProgramaAmpliado.incluye([en(nuevo)], en(viejo))
+  const cuadro = (
+    dias = "[1, 5, 30]",
+    grupos = "['a', 'b']",
+    debe = "Math.ceil(d / 2)",
+    llamada = "reparte(gente, { dias: d })",
+  ) => `
+const dias = ${dias}
+let vistos = 0
+for (const g of ${grupos}) {
+  for (const d of dias) {
+    const gente = [{ grupo: g, horas: d * 2 }, { grupo: 'z', horas: 1 }]
+    const debe = ${debe}
+    assert.equal(${llamada}, debe, 'mal con ' + JSON.stringify({ g, d }))
+    vistos++
+  }
+}
+console.log(vistos)`
+
+  test.each<[string, string, string]>([
+    [
+      "más valores y otra forma de calcular lo esperado",
+      cuadro("[1, 5, 12, 30]", "['a', 'b', 'c']", "medio(d)"),
+      cuadro(),
+    ],
+    [
+      "los bucles en otro orden",
+      cuadro().replace(
+        /for \(const g of (.*)\) \{\n  for \(const d of dias\)/,
+        "for (const d of dias) {\n  for (const g of $1)",
+      ),
+      cuadro(),
+    ],
+    [
+      "una constante escrita en su sitio",
+      "for (const t of ['x', 'y']) assert.equal(limpia(' ' + t + ' '), t)",
+      "for (const t of ['x', 'y']) { const con = ' ' + t + ' '; assert.equal(limpia(con), t) }",
+    ],
+    [
+      "otra comilla y otros nombres",
+      'for (const r of ["x", "y"]) assert.equal(limpia(r), r)',
+      "for (const t of ['x', 'y']) assert.equal(limpia(t), t)",
+    ],
+    [
+      "un bucle que arranca donde va otro",
+      "const v = ['a', 'b', 'c']; for (let i = 0; i < v.length; i++) for (let j = i; j < v.length; j++) assert.deepEqual(reparte([v[i], v[j]]), otra(i, j))",
+      "const v = ['a', 'b', 'c']; for (let i = 0; i < v.length; i++) for (let j = i; j < v.length; j++) assert.deepEqual(reparte([v[i], v[j]]), [i, j])",
+    ],
+    [
+      "parejas repartidas en la cabecera",
+      "for (const [t, n] of [['x', 1], ['y', 2], ['z', 3]]) assert.equal(limpia(t, n), n)",
+      "for (const [a, b] of [['x', 1], ['y', 2]]) assert.equal(limpia(a, b), b)",
+    ],
+    [
+      "un caso suelto",
+      "assert.deepEqual(reparte([]), []); assert.deepEqual(reparte(['b']), ['b'])",
+      "assert.deepEqual(reparte(['b']), ['b'])",
+    ],
+    [
+      "el segundo de cada pareja",
+      "for (const [, t] of [['a', 'x'], ['b', 'y']]) assert.equal(limpia(t), t)",
+      "for (const [, t] of [['a', 'x']]) assert.equal(limpia(t), t)",
+    ],
+    [
+      "la misma posición con otro nombre al lado",
+      "for (const [, t] of [['a', 'x']]) assert.equal(limpia(t), t)",
+      "for (const [k, t] of [['a', 'x']]) assert.equal(limpia(t), k)",
+    ],
+    [
+      "una coma final",
+      "for (const t of ['x', 'y',]) assert.equal(limpia(t), t)",
+      "for (const t of ['x', 'y']) assert.equal(limpia(t), t)",
+    ],
+  ])("sí: %s", (_, nuevo, viejo) => expect(incluye(nuevo, viejo)).toBe(true))
+
+  test.each<[string, string, string]>([
+    ["falta un valor", cuadro("[1, 5, 12]"), cuadro()],
+    ["falta un texto", cuadro("[1, 5, 30]", "['a']"), cuadro()],
+    ["otra entrada con los mismos valores", cuadro().replace("horas: d * 2", "horas: d * 3"), cuadro()],
+    ["otro campo", cuadro().replace("{ dias: d }", "{ horas: d }"), cuadro()],
+    [
+      "dos campos con los valores cruzados",
+      "const a = 1; const b = 2; assert.equal(reparte({ b: a, a: b }), 1)",
+      "const a = 1; const b = 2; assert.equal(reparte({ a, b }), 1)",
+    ],
+    [
+      "otra posición de la pareja",
+      "for (const [, x] of [[-1, 1]]) assert.equal(limpia([x]), 1)",
+      "for (const [x] of [[-1, 1]]) assert.equal(limpia([x]), 1)",
+    ],
+    [
+      "otra posición, con el número suelto",
+      "for (const [, x] of [[-1, 1]]) assert.equal(limpia(x), 1)",
+      "for (const [x] of [[-1, 1]]) assert.equal(limpia(x), 1)",
+    ],
+    [
+      "dos huecos en vez de uno",
+      "for (const [, , x] of [['a', 'b', 'c']]) assert.equal(limpia(x), 1)",
+      "for (const [, x] of [['a', 'b', 'c']]) assert.equal(limpia(x), 1)",
+    ],
+    [
+      "un valor por defecto",
+      "for (const [x = 'z'] of [['a']]) assert.equal(limpia(x), 1)",
+      "for (const [x] of [['a']]) assert.equal(limpia(x), 1)",
+    ],
+    [
+      "el resto de la lista",
+      "for (const [...x] of [['a']]) assert.equal(limpia(x), 1)",
+      "for (const [x] of [['a']]) assert.equal(limpia(x), 1)",
+    ],
+    [
+      "un campo en vez de una posición",
+      "for (const { x } of [{ x: 'a' }]) assert.equal(limpia(x), 1)",
+      "for (const { x } of [{ x: 'a' }]) assert.equal(limpia(x), 1)",
+    ],
+    [
+      "falta el hueco de la lista recorrida",
+      "for (const t of ['x']) assert.equal(limpia(t), t)",
+      "for (const t of [, 'x']) assert.equal(limpia(t), t)",
+    ],
+    [
+      "falta el hueco de una lista de números",
+      "for (const t of [1]) assert.equal(limpia(t), t)",
+      "for (const t of [, 1]) assert.equal(limpia(t), t)",
+    ],
+    ["una expresión regular con otro espacio", "assert.equal(limpia(/[0-9]/), 1)", "assert.equal(limpia(/[0-9] /), 1)"],
+    [
+      "un nombre conocido con otro significado",
+      "function String(x) { return 'z' }; assert.equal(limpia(String(1)), 1)",
+      "assert.equal(limpia(String(1)), 1)",
+    ],
+    [
+      "un parámetro que se llama igual",
+      "const t = 'x'; test('a', (t) => { assert.equal(limpia([t]), 1) })",
+      "assert.equal(limpia(['x']), 1)",
+    ],
+    [
+      "se compara a través de otra función escrita después",
+      "const debe = g('x'); assert.equal(limpia('x'), debe); function g(t) { return limpia(t) }",
+      "assert.equal(limpia('x'), 'x')",
+    ],
+    [
+      "la misma variable dos veces",
+      "for (const a of ['x', 'y']) for (const b of ['x', 'y']) assert.equal(limpia([a, a]), a)",
+      "for (const a of ['x', 'y']) for (const b of ['x', 'y']) assert.equal(limpia([a, b]), a)",
+    ],
+    [
+      "la lista por posición es otra",
+      "const v = ['b', 'a', 'c']; for (let i = 0; i < 2; i++) assert.equal(limpia(v[i]), i)",
+      "const v = ['a', 'b']; for (let i = 0; i < 2; i++) assert.equal(limpia(v[i]), i)",
+    ],
+    [
+      "dentro de un bucle sin vueltas",
+      "for (const n of []) assert.equal(limpia('x'), 'x')",
+      "assert.equal(limpia('x'), 'x')",
+    ],
+    [
+      "dentro de un bucle que quizá no gira",
+      "for (const n of leer()) assert.equal(limpia('x'), 'x')",
+      "assert.equal(limpia('x'), 'x')",
+    ],
+    [
+      "no se sabe qué recibe",
+      "for (const t of leer()) assert.equal(limpia(t), t)",
+      "for (const t of leer()) assert.equal(limpia(t), t)",
+    ],
+    [
+      "la entrada sale de una función propia",
+      "const hace = () => 'x'; assert.equal(limpia(hace()), 'x')",
+      "const hace = () => 'x'; assert.equal(limpia(hace()), 'x')",
+    ],
+    [
+      "se compara con lo que ella misma da",
+      "const debe = limpia('x') + ''; assert.equal(limpia('x'), debe)",
+      "assert.equal(limpia('x'), 'x')",
+    ],
+    [
+      "se compara a través de otra función",
+      "const debe = (t) => limpia(t); assert.equal(limpia('x'), debe('x'))",
+      "assert.equal(limpia('x'), 'x')",
+    ],
+    [
+      "una variable que cambia",
+      "let t = 'x'; for (const n of [1]) { t = 'y' }; assert.equal(limpia(t), 'x')",
+      "assert.equal(limpia('x'), 'x')",
+    ],
+    [
+      "un texto con valores dentro",
+      "for (const t of ['x']) assert.equal(limpia(`${t}`), t)",
+      "for (const t of ['x']) assert.equal(limpia(`${t}`), t)",
+    ],
+    [
+      "se salta un caso",
+      "for (const t of ['x', 'y']) { if (t === 'y') continue; assert.equal(limpia(t), t) }",
+      "for (const t of ['x', 'y']) assert.equal(limpia(t), t)",
+    ],
+    [
+      "la lista se cambia después",
+      "const v = ['x']; v.push('y'); assert.equal(limpia(v), 'x')",
+      "const v = ['x']; assert.equal(limpia(v), 'x')",
+    ],
+  ])("no: %s", (_, nuevo, viejo) => expect(incluye(nuevo, viejo)).toBe(false))
+
+  // Tres reglas: qué posición se toma, con qué se mezcla lo que se sustituye y qué se recorre.
+  test.each<[string, string, string]>([
+    [
+      "resta delante",
+      "assert.equal(reparte({ n: 9 - 3 - 1 }), 1)",
+      "const x = 3 - 1; assert.equal(reparte({ n: 9 - x }), 1)",
+    ],
+    [
+      "en un campo",
+      "assert.equal(reparte({ n: 1 + 2 * 3 }), 1)",
+      "const x = 1 + 2; assert.equal(reparte({ n: x * 3 }), 1)",
+    ],
+    ["en una lista", "assert.equal(reparte([1 + 2 * 3]), 1)", "const x = 1 + 2; assert.equal(reparte([x * 3]), 1)"],
+    [
+      "con un método detrás",
+      "assert.equal(limpia('a' + 'b'.trim()), 1)",
+      "const x = 'a' + 'b'; assert.equal(limpia(x.trim()), 1)",
+    ],
+    [
+      "una lista abierta dentro de otra",
+      "const v = ['a']; assert.equal(limpia([...v]), 1)",
+      "const v = ['b']; assert.equal(limpia([...v]), 1)",
+    ],
+    [
+      "un nombre tapado en un bloque",
+      "const t = 'x'; for (const n of [1]) { const a = 1, t = 'y'; assert.equal(limpia([t]), 1) }",
+      "assert.equal(limpia(['x']), 1)",
+    ],
+    [
+      "un número tapado en la cabecera",
+      "const x = 5; for (const [x] of [[-1]]) assert.equal(limpia(x), 1)",
+      "assert.equal(limpia(5), 1)",
+    ],
+    [
+      "tapado dentro de otro grupo",
+      "const x = 'a'; for (const [[x]] of [[['b']]]) assert.equal(limpia([x]), 1)",
+      "assert.equal(limpia(['a']), 1)",
+    ],
+    [
+      "una variable que otro bloque cambia",
+      "let x = 5; for (const n of [1]) { x = 6 }; assert.equal(limpia(x), 1)",
+      "assert.equal(limpia(5), 1)",
+    ],
+    [
+      "la coma de JavaScript",
+      "for (const x of ('a', 'b')) assert.equal(limpia(x), 1)",
+      "for (const x of ['a', 'b']) assert.equal(limpia(x), 1)",
+    ],
+    [
+      "un texto recorrido letra a letra",
+      "for (const x of ('ab')) assert.equal(limpia(x), 1)",
+      "for (const x of ['ab']) assert.equal(limpia(x), 1)",
+    ],
+  ])("la misma escritura con otro valor, no: %s", (_, nuevo, viejo) => expect(incluye(nuevo, viejo)).toBe(false))
+  test.each<[string, string, string]>([
+    [
+      "entre paréntesis",
+      "assert.equal(reparte({ n: (1 + 2) * 3 }), 1)",
+      "const x = 1 + 2; assert.equal(reparte({ n: x * 3 }), 1)",
+    ],
+    [
+      "una lista abierta",
+      "const w = ['a', 'b']; assert.equal(limpia([...w]), 1)",
+      "const v = ['a', 'b']; assert.equal(limpia([...v]), 1)",
+    ],
+    [
+      "el mismo nombre con el mismo valor en un bloque",
+      "const t = 'x'; for (const n of [1]) { const t = 'y'; assert.equal(limpia([t]), 1) }",
+      "assert.equal(limpia(['y']), 1)",
+    ],
+  ])("lo mismo escrito de otra forma, sí: %s", (_, nuevo, viejo) => expect(incluye(nuevo, viejo)).toBe(true))
+
+  // Escrito dos veces son dos objetos; con nombre, uno solo, que además puede cambiar de una llamada a otra.
+  const igual = " assert.equal(reparte("
+  test.each<[string, string, string]>([
+    ["el mismo objeto dos veces", `${igual}[1], [1]), 1)`, `const a = [1];${igual}a, a), 1)`],
+    ["y al revés", `const a = [1];${igual}a, a), 1)`, `${igual}[1], [1]), 1)`],
+    [
+      "con otro nombre",
+      `const a = [1]; const b = [1];${igual}a, b), 1)`,
+      `const a = [1]; const b = a;${igual}a, b), 1)`,
+    ],
+    ["dentro de otro objeto", `${igual}{ p: [1], q: [1] }), 1)`, `const a = [1];${igual}{ p: a, q: a }), 1)`],
+    ["un elemento de una lista", `${igual}[[1]][0], [[1]][0]), 1)`, `const v = [[1]];${igual}v[0], v[0]), 1)`],
+    [
+      "el elemento que recorre un bucle",
+      `for (const x of [[1]])${igual}x, [1]), 1)`,
+      `const v = [[1]]; for (const x of v)${igual}x, v[0]), 1)`,
+    ],
+    ["lo que da la función", `${igual}limpia(1), limpia(1)), 1)`, `const a = limpia(1);${igual}a, a), 1)`],
+    [
+      "el mismo en dos llamadas",
+      `${igual}[2, 1]), 1);${igual}[2, 1]), 1)`,
+      `const a = [2, 1];${igual}a), 1);${igual}a), 1)`,
+    ],
+    [
+      "el mismo en todas las vueltas",
+      `for (const n of [1, 2])${igual}[2, 1], n), 1)`,
+      `const a = [2, 1]; for (const n of [1, 2])${igual}a, n), 1)`,
+    ],
+    [
+      "creado fuera del bucle de dentro",
+      `for (const n of [1, 2]) for (const m of [1, 2]) { const a = [n];${igual}a, m), 1) }`,
+      `for (const n of [1, 2]) { const a = [n]; for (const m of [1, 2])${igual}a, m), 1) }`,
+    ],
+    [
+      "la lista recorrida otra vez",
+      `for (const n of [1, 2]) for (const x of [[1]])${igual}x, n), 1)`,
+      `const v = [[1]]; for (const n of [1, 2]) for (const x of v)${igual}x, n), 1)`,
+    ],
+    ["también se pasa a otra función", `const a = [2, 1];${igual}a), 1)`, `const a = [2, 1]; limpia(a);${igual}a), 1)`],
+  ])("otro objeto con el mismo contenido, no: %s", (_, nuevo, viejo) => expect(incluye(nuevo, viejo)).toBe(false))
+  test.each<[string, string, string]>([
+    ["el mismo dos veces, con otro nombre", `const b = [1];${igual}b, b), 1)`, `const a = [1];${igual}a, a), 1)`],
+    ["usado una vez es como escribirlo", `${igual}[1], 2), 1)`, `const a = [1];${igual}a, 2), 1)`],
+    [
+      "el mismo en más vueltas",
+      `const a = [2, 1]; for (const n of [1, 2, 3])${igual}a, n), 9)`,
+      `const a = [2, 1]; for (const n of [1, 2])${igual}a, n), 1)`,
+    ],
+    [
+      "el mismo en más vueltas, con el resultado guardado y otro mensaje",
+      `for (const m of [1]) { const a = [2, m]; for (const n of [1, 2, 3]) { const r = reparte(a, n); assert.equal(r, otra(n), JSON.stringify({ a, n })) } }`,
+      `for (const m of [1]) { const a = [2, m]; for (const n of [1, 2]) { const r = reparte(a, n); assert.equal(r, n) } }`,
+    ],
+    [
+      "un texto o un número da igual cuántas veces",
+      `${igual}'x', 'x', 3), 1)`,
+      `const a = 'x'; const n = 3;${igual}a, a, n), 1)`,
+    ],
+    [
+      "elementos de una lista de valores",
+      `const v = ['x', 'y']; for (const n of [1])${igual}v[0], v[0]), 1)`,
+      `const v = ['x', 'y'];${igual}v[0], v[0]), 1)`,
+    ],
+  ])("el mismo objeto o un valor, sí: %s", (_, nuevo, viejo) => expect(incluye(nuevo, viejo)).toBe(true))
+  test.each<[string, string, boolean]>([
+    ["assert limpia([1], [1]) == 1", "a = [1]\nassert limpia(a, a) == 1", false],
+    ["b = [1]\nassert limpia(b, b) == 1", "a = [1]\nassert limpia(a, a) == 1", true],
+    [
+      "for n in [1, 2]:\n    assert limpia([1], n) == 1",
+      "a = [1]\nfor n in [1, 2]:\n    assert limpia(a, n) == 1",
+      false,
+    ],
+    [
+      "a = [1]\nfor n in [1, 2, 3]:\n    assert limpia(a, n) == 1",
+      "a = [1]\nfor n in [1, 2]:\n    assert limpia(a, n) == 1",
+      true,
+    ],
+    ["assert limpia([1] + [2], [1] + [2]) == 1", "a = [1] + [2]\nassert limpia(a, a) == 1", false],
+  ])("identidad en Python: %j frente a %j", (nuevo, viejo, bien) => expect(incluye(nuevo, viejo, py)).toBe(bien))
+
+  const listas = (lista: string) => `for x in ${lista}:\n    assert limpia(x) == 1`
+  test.each<[string, string, boolean]>([
+    [listas('("ab",)'), listas('["ab"]'), true],
+    [listas('("ab", "c")'), listas('("ab",)'), true],
+    [listas('("ab")'), listas('["ab"]'), false],
+    [listas('("ab")'), listas('("ab",)'), false],
+    [listas("(5)"), listas("[5]"), false],
+    [listas("(5,)"), listas("[5]"), true],
+    ["x = 1, 2\nassert limpia(x) == 1", "assert limpia(1, 2) == 1", false],
+    ["a = 5\na, b = 1, 2\nassert limpia(a) == 1", "assert limpia(5) == 1", false],
+    ["a = 5\na, b = 1, 2\nassert limpia([a]) == 1", "assert limpia([5]) == 1", false],
+    [
+      'for *r, x in [("a", "b", "c")]:\n    assert limpia(x) == 1',
+      'for r, x in [("a", "b", "c")]:\n    assert limpia(x) == 1',
+      false,
+    ],
+    [
+      'for a, b in [("a", 1), ("b", 2)]:\n    assert limpia(a, b) == 1',
+      'for x, y in [("a", 1)]:\n    assert limpia(x, y) == 1',
+      true,
+    ],
+  ])("Python: %j frente a %j", (nuevo, viejo, bien) => expect(incluye(nuevo, viejo, py)).toBe(bien))
+
+  const recorre = (textos: string, debe = "t.strip()") =>
+    `for t in ${textos}:\n    fila = {"texto": t, "n": 2}\n    assert limpia(fila) == ${debe}, t`
+  test.each<[string, string, boolean]>([
+    ["más textos y otro cálculo", recorre('["a ", " b", "c"]', "a_mano(t)"), true],
+    ["un texto menos", recorre('["a "]'), false],
+    ["otra clave", recorre('["a ", " b"]').replace('"n": 2', '"n": 3'), false],
+    ["una comprobación fuera del bucle", recorre('["a ", " b"]').replace("    assert", "assert"), false],
+  ])("Python: %s", (_, nuevo, bien) => expect(incluye(nuevo, recorre('["a ", " b"]'), py)).toBe(bien))
+
+  test("un dato preparado con otra función vale si viene del mismo archivo", () => {
+    const con = (cuerpo: string, de = "./turnos.mjs", nombre = "arma") => ({
+      programa: {
+        codigo: `import assert from 'node:assert'; import { reparte } from './turnos.mjs'; import { ${nombre} } from '${de}'; ${cuerpo}`,
+        python: false,
+      },
+      funciones,
+    })
+    const viejo = "const d = [arma(1)]; assert.equal(reparte(d), 1)"
+    const nuevo = "assert.equal(reparte([arma(1)]), otra(1))"
+    expect(ProgramaAmpliado.incluye([con(nuevo)], con(viejo))).toBe(true)
+    expect(ProgramaAmpliado.incluye([con(nuevo, undefined, "vieja as arma")], con(viejo))).toBe(false)
+    expect(ProgramaAmpliado.incluye([con(nuevo, "./azar.mjs")], con(viejo, "./azar.mjs"))).toBe(false)
+    expect(ProgramaAmpliado.incluye([con(nuevo.replace("arma(1)", "arma(2)"))], con(viejo))).toBe(false)
+  })
+
+  test.each([
+    "const v = [v]; assert.equal(limpia(v), 1)",
+    "const v = w; const w = v; assert.equal(limpia([v]), 1)",
+    "const v = w; const w = v; for (const x of v) assert.equal(limpia(x), 1)",
+  ])(
+    "una constante que se nombra a sí misma no lo deja dando vueltas: %s",
+    (p) => expect(incluye(p, p)).toBe(false),
+    5000,
+  )
+
+  test("sustituir constantes encadenadas no crece sin fin", () => {
+    const nombres = Array.from({ length: 40 }, (_, k) => `v${k}`)
+    const cadena = `const v0 = ['x', 'y'];${nombres
+      .slice(1)
+      .map((n, k) => `const ${n} = [v${k}, v${k}];`)
+      .join("")} assert.equal(limpia(v39), 1)`
+    const inicio = performance.now()
+    expect(incluye(cadena, cadena)).toBe(false)
+    expect(performance.now() - inicio).toBeLessThan(1000)
+  }, 5000)
+})
+
+describe("una lista con huecos no es la misma sin ellos", () => {
+  const en = (lista: string) =>
+    `import assert from 'node:assert'; import { doble } from './doble.mjs'; for (const x of ${lista}) assert.equal(doble(x), x + x)`
+  test.each<[string, string, boolean]>([
+    ["[1, 2]", "[, 1]", false],
+    ["[, 1, 2]", "[, 1]", false],
+    ["[1, 2,]", "[1]", true],
+    ["(1, 2)", "(1, 2, 3)", false],
+  ])("%s frente a %s", (nuevo, viejo, bien) =>
+    expect(ProgramaAmpliado.contiene({ codigo: en(nuevo), python: false }, { codigo: en(viejo), python: false })).toBe(
+      bien,
+    ),
+  )
+})
+
+test("en Python un paréntesis sin coma no es una lista que se amplía", () => {
+  const en = (lista: string) => ({
+    codigo: `from doble import doble\nfor x in ${lista}:\n    assert doble(x) == x + x`,
+    python: true,
+  })
+  expect(ProgramaAmpliado.contiene(en('("ab", "c")'), en('("ab")'))).toBe(false)
+  expect(ProgramaAmpliado.contiene(en('("ab", "c")'), en('("ab",)'))).toBe(true)
+})

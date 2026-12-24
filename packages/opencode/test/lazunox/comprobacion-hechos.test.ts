@@ -566,3 +566,58 @@ describe("no haber comprobado y no poder confirmarlo son cosas distintas", () =>
     expect(nota(r, dadas("anterior"))?.tipo).toBe("repetir")
   })
 })
+
+describe("un fallo con objetos solo se da por superado si se repite de verdad", () => {
+  const programa = (cuerpo: string) =>
+    `import assert from 'node:assert'; import { turno } from './turno.mjs'; const cuadra = (n) => { let s = 0; for (let i = 0; i < n; i++) s += 2; return s }; ${cuerpo}`
+  const barrido = (pares: string, uno = "[n, m]", dato = "{ horas: n, dias: [m] }", debe = "cuadra(n) + m") =>
+    programa(
+      `for (const ${uno} of ${pares}) { const debe = ${debe}; assert.equal(turno(${dato}, 1), debe) } for (let k = 0; k < 40; k++) for (const j of [1, 2, 5, 9]) assert.equal(turno(k, j), cuadra(k) * j)`,
+    )
+  const corre = (codigo: string, exit = 0) =>
+    orden(
+      `node --input-type=module -e "${codigo}"`,
+      { exit },
+      exit ? "AssertionError [ERR_ASSERTION]: distinto" : "bien",
+    )
+  const cambia = (cuenta: string) => editar("turno.mjs", "turno", cuenta)
+  const tras = (codigo: string) =>
+    estado(
+      [cambia("a.horas * b / 3")],
+      [corre(barrido("[[-1, 1], [9, 4]]"), 1)],
+      [cambia("a.horas * b / 2")],
+      [corre(codigo)],
+    )
+
+  test.each<[string, string]>([
+    ["el mismo barrido", barrido("[[-1, 1], [9, 4]]")],
+    ["más casos y otro valor esperado", barrido("[[-1, 1], [9, 4], [30, 2]]", "[n, m]", undefined, "n * 2 + m")],
+    [
+      "las mismas entradas con una constante",
+      barrido("[[-1, 1], [9, 4]]")
+        .replace("const debe", "const dias = [m]; const debe")
+        .replace("dias: [m] }", "dias }"),
+    ],
+  ])("superado: %s", (_, codigo) => expect(tras(codigo)).toMatchObject({ fallo: false, estado: "suficiente" }))
+
+  test.each<[string, string]>([
+    ["sin el caso que falló", barrido("[[9, 4], [30, 2]]")],
+    ["con las posiciones cambiadas", barrido("[[-1, 1], [9, 4]]", "[m, n]")],
+    ["con un hueco delante", barrido("[[-1, 1, 0], [9, 4, 0]]", "[, n, m]")],
+    ["con otra cuenta en la entrada", barrido("[[-1, 1], [9, 4]]", "[n, m]", "{ horas: n + 1, dias: [m] }")],
+    ["con otro campo", barrido("[[-1, 1], [9, 4]]", "[n, m]", "{ horas: m, dias: [n] }")],
+    ["comparada consigo misma", barrido("[[-1, 1], [9, 4]]", "[n, m]", undefined, "turno({ horas: n, dias: [m] }, 1)")],
+  ])("sigue pendiente: %s", (_, codigo) => expect(tras(codigo).fallo).toBe(true))
+
+  test("el mismo objeto repetido no se supera con copias", () => {
+    const repite = (a: string) =>
+      programa(
+        `${a} for (let k = 0; k < 40; k++) for (const j of [1, 2, 5, 9]) assert.equal(turno(k, j), cuadra(k) * j)`,
+      )
+    const viejo = repite("const x = [1]; assert.equal(turno(x, x), 0);")
+    const con = (codigo: string) =>
+      estado([cambia("a.horas * b / 3")], [corre(viejo, 1)], [cambia("a.horas * b / 2")], [corre(codigo)]).fallo
+    expect(con(repite("assert.equal(turno([1], [1]), 0);"))).toBe(true)
+    expect(con(repite("const y = [1]; assert.equal(turno(y, y), 0);"))).toBe(false)
+  })
+})
