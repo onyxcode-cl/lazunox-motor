@@ -19,6 +19,9 @@ export const SOLO_LECTURA: ReadonlySet<string> = new Set([
   "skill",
   "task_list",
   "tool_search",
+  // Solo hace GET y no toca archivos. Pide su permiso por página, y rechazar una no cancela las otras.
+  // `websearch` sigue de a una: el servicio gratuito puede limitar las consultas simultáneas y no está medido.
+  "webfetch",
   // Herramientas de recursos MCP que arma `session/tools.ts`: solo listan o leen.
   // Desviación del plan: `task` comparte el candado (no escribe él mismo: lo hace el ayudante, en SU sesión y con SU candado).
   // Si fuera exclusivo, las unidades en paralelo de `lote` y los ayudantes simultáneos pasarían a correr uno tras otro.

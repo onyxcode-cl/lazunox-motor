@@ -240,8 +240,8 @@ describe("7.3 núcleo: Candado", () => {
   })
 
   test("marcas: lista cerrada y readOnlyHint estricto", () => {
-    for (const id of ["read", "glob", "grep", "skill", "task_list", "tool_search"]) expect(esSoloLectura(id)).toBe(true)
-    for (const id of ["bash", "edit", "write", "apply_patch", "todowrite", "webfetch", "mcp_call", "lsp"])
+    for (const id of ["read", "glob", "grep", "skill", "task_list", "tool_search", "webfetch"]) expect(esSoloLectura(id)).toBe(true)
+    for (const id of ["bash", "edit", "write", "apply_patch", "todowrite", "websearch", "mcp_call", "lsp"])
       expect(esSoloLectura(id)).toBe(false)
     expect(mcpSoloLectura({ annotations: { readOnlyHint: true } })).toBe(true)
     expect(mcpSoloLectura({ annotations: { readOnlyHint: "true" } })).toBe(false)
@@ -404,6 +404,31 @@ describe("7.3 con el motor", () => {
         expect(r.max).toBe(3)
         const hs = yield* partesTool(chat.id)
         expect(hs.map((h) => h.tool)).toEqual(["read", "grep", "glob"])
+        expect(hs.every((h) => h.state.status === "completed")).toBe(true)
+      }),
+    60_000,
+  )
+
+  it.instance(
+    "tres páginas web a la vez; una escritura anterior termina antes y otra posterior espera a todas",
+    () =>
+      Effect.gen(function* () {
+        const { llm, chat, prompt } = yield* arrancarPS({
+          webfetch: `entrar(); await cita(3); await pausa(); salir(); return "ok"`,
+          edit: `entrar(); await pausa(); salir(); return "ok"`,
+        })
+        yield* llm.push(
+          variasLlamadas(["edit", "webfetch", "webfetch", "webfetch", "edit"].map((name, n) => ({ name, input: { n } }))),
+        )
+        yield* llm.text("listo")
+        yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "mira" }] })
+        const r = reg()
+        expect(r.citaFallida).toBe(false)
+        expect(r.max).toBe(3)
+        const orden = r.ev.map((e) => `${e.id}:${e.ev}`)
+        expect(orden.slice(0, 2)).toEqual(["edit:ini", "edit:fin"])
+        expect(orden.slice(-2)).toEqual(["edit:ini", "edit:fin"])
+        const hs = yield* partesTool(chat.id)
         expect(hs.every((h) => h.state.status === "completed")).toBe(true)
       }),
     60_000,
