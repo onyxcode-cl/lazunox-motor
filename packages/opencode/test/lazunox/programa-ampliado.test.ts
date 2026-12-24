@@ -281,6 +281,39 @@ describe("pasa por las entradas que probaba otro programa", () => {
     ],
   ])("no: %s", (_, nuevo) => expect(incluye(nuevo, viejo)).toBe(false))
 
+  // Cada una se corta sola si el análisis no acaba: antes estas formas lo dejaban dando vueltas o llenando la memoria.
+  const sesenta = `[${Array.from({ length: 60 }, (_, k) => k).join(", ")}]`
+  const cuatro =
+    ["a", "b", "c", "d"].map((x) => `for (const ${x} of ${sesenta})`).join(" ") + " assert.equal(doble(a, b, c, d), 1)"
+  test.each<[string, string, string]>([
+    ["sumar no avanza", "for (let i = 1e16; i < 1e17; i++) assert.equal(doble(i), i)", ""],
+    ["un paso diminuto", "for (let i = 0; i < 5; i += 0.0000001) assert.equal(doble(i), i)", ""],
+    ["millones de combinaciones y ninguna comparación igual", cuatro, "assert.equal(doble(1), 2)"],
+    ["un recorrido sin vueltas", "for (let i = 5; i < 5; i++) assert.equal(doble(i), i)", "assert.equal(doble(5), 5)"],
+  ])(
+    "acaba enseguida y no acredita: %s",
+    (_, viejo, nuevo) => {
+      const inicio = performance.now()
+      expect(incluye(nuevo || viejo, viejo)).toBe(false)
+      expect(performance.now() - inicio).toBeLessThan(1000)
+    },
+    5000,
+  )
+
+  test("range de Python en el límite de los enteros exactos", () => {
+    const p = (desde: string, hasta: string) => ({
+      programa: {
+        codigo: `from doble import doble\nfor x in range(${desde}, ${hasta}):\n    assert doble(x) == x + x`,
+        python: true,
+      },
+      funciones,
+    })
+    const fuera = p("9007199254740992", "9007199254740994")
+    expect(ProgramaAmpliado.incluye([fuera], fuera)).toBe(false)
+    const dentro = p("9007199254740988", "9007199254740991")
+    expect(ProgramaAmpliado.incluye([dentro], dentro)).toBe(true)
+  }, 5000)
+
   test("si no se sabe qué probaba la que falló, no se da por incluida", () => {
     const todo = "for (let i = 0; i < 99; i++) assert.equal(doble(i), i + i)"
     expect(incluye(todo, "for (const x of leer()) assert.equal(doble(x), x + x)")).toBe(false)

@@ -556,12 +556,17 @@ function pruebas(programa: Texto, funciones: readonly Funcion[], exige: boolean)
     const v = numeros(n, entorno)
     return v?.valores.size === 1 && !v.de ? [...v.valores][0]! : undefined
   }
+  /** Lo que recorre un bucle numérico. Fuera de los enteros exactos la suma puede no avanzar: mejor no saberlo que no acabar nunca. */
   const giros = (desde: number, tope: number, incluido: boolean, paso: number) => {
+    const seguro = [desde, tope, paso].every((x) => Math.abs(x) <= Number.MAX_SAFE_INTEGER)
+    const vueltas = Math.floor((tope - desde) / paso) + 1
+    if (!seguro || !(paso > 0) || !(vueltas <= MAX_VALORES)) return
     const valores = new Set<number>()
-    if (!(paso > 0)) return
-    for (let x = desde; incluido ? x <= tope : x < tope; x += paso) {
-      if (valores.size >= MAX_VALORES) return
+    let x = desde
+    for (let k = 0; k <= vueltas && (incluido ? x <= tope : x < tope); k++) {
       valores.add(x)
+      if (!(x + paso > x)) return
+      x += paso
     }
     return valores
   }
@@ -737,15 +742,21 @@ export function incluye(
     })
   return antes.every((a) => {
     const mismas = ahora.filter((n) => n.funcion === a.funcion && n.argumentos.length === a.argumentos.length)
+    if (!mismas.length || a.argumentos.some((x) => !x.valores.size)) return false
     if (mismas.some((n) => a.argumentos.every((x, k) => x.valores.isSubsetOf(n.argumentos[k]!.valores)))) return true
-    // O se reparten entre varias comparaciones.
-    const total = a.argumentos.reduce((t, x) => t * x.valores.size, 1)
-    if (total * mismas.length > MAX_VALORES) return false
-    const entradas = a.argumentos.reduce<number[][]>(
-      (filas, x) => filas.flatMap((f) => [...x.valores].map((v) => [...f, v])),
-      [[]],
-    )
-    return entradas.every((e) => mismas.some((n) => e.every((v, k) => n.argumentos[k]!.valores.has(v))))
+    // O se reparten entre varias comparaciones. Se mira una combinación cada vez, nunca todas en memoria.
+    const total = a.argumentos.reduce((t, x) => (t > MAX_VALORES ? t : t * x.valores.size), mismas.length)
+    if (total > MAX_VALORES) return false
+    const cubre = (k: number, quedan: typeof mismas): boolean =>
+      quedan.length > 0 &&
+      (k === a.argumentos.length ||
+        [...a.argumentos[k]!.valores].every((v) =>
+          cubre(
+            k + 1,
+            quedan.filter((n) => n.argumentos[k]!.valores.has(v)),
+          ),
+        ))
+    return cubre(0, mismas)
   })
 }
 
