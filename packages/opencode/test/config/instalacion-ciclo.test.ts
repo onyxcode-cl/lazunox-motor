@@ -10,6 +10,7 @@ import { Deferred, Effect, Exit, Fiber } from "effect"
 import fs from "fs/promises"
 import path from "path"
 import { Config } from "@/config/config"
+import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceStore } from "@/project/instance-store"
 import { Account } from "../../src/account/account"
 import { Auth } from "../../src/auth"
@@ -19,12 +20,12 @@ import { AuthTest } from "../fake/auth"
 import { provideInstanceEffect, testInstanceStoreLayer, tmpdir, tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
-const it = testEffect(
+const capa = () =>
   LayerNode.compile(LayerNode.group([Config.node, FSUtil.node, Env.node, CrossSpawnSpawner.node, Npm.node]), [
     [Auth.node, AuthTest.empty],
     [Account.node, AccountTest.empty],
-  ]),
-)
+  ])
+const it = testEffect(capa())
 
 const existe = (ruta: string) =>
   fs.stat(ruta).then(
@@ -166,6 +167,30 @@ describe("instalación de dependencias y cierre de la instancia", () => {
       npm.soltar()
       yield* margen
       expect(yield* Effect.promise(async () => existe(await Effect.runPromise(Deferred.await(carpeta))))).toBe(false)
+    }),
+  )
+
+  // Un turno que aún termina puede volver a pedir la configuración con la instancia ya cerrada: esa entrada la cierra la capa.
+  it.live("carga posterior al cierre y carpeta borrada a mitad: al cerrar el motor no reaparece", () =>
+    Effect.gen(function* () {
+      const visto = { dir: "" }
+      yield* Effect.gen(function* () {
+        const dir = yield* proyecto
+        visto.dir = dir
+        yield* Effect.gen(function* () {
+          const store = yield* InstanceStore.Service
+          const contexto = yield* store.load({ directory: dir })
+          yield* store.disposeAll()
+          npm.pausar()
+          yield* Config.use.get().pipe(Effect.provideService(InstanceRef, contexto))
+          yield* pedidas
+          yield* Effect.promise(() => fs.rm(dir, { recursive: true }))
+        }).pipe(Effect.provide(testInstanceStoreLayer))
+        expect(yield* Effect.promise(() => existe(dir))).toBe(false)
+      }).pipe(Effect.provide(capa(), { local: true }), Effect.scoped)
+      npm.soltar()
+      yield* margen
+      expect(yield* Effect.promise(() => existe(visto.dir))).toBe(false)
     }),
   )
 
