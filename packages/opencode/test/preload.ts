@@ -5,10 +5,13 @@ import path from "path"
 import fs from "fs/promises"
 import { setTimeout as sleep } from "node:timers/promises"
 import { afterAll } from "bun:test"
+import { borrarAlInterrumpir, temporales } from "./fixture/temporales"
 
 // Set XDG env vars FIRST, before any src/ imports
 const dir = path.join(os.tmpdir(), "opencode-test-data-" + process.pid)
 await fs.mkdir(dir, { recursive: true })
+temporales.add(dir)
+borrarAlInterrumpir()
 afterAll(async () => {
   const { AppRuntime } = await import("../src/effect/app-runtime")
   await AppRuntime.dispose()
@@ -25,6 +28,11 @@ afterAll(async () => {
       return rm(left - 1)
     })
   }
+
+  // Una carpeta cuya preparación falló a medias no llegó a tener quien la cerrara. Solo las que creó este proceso.
+  for (const pendiente of temporales)
+    if (pendiente !== dir)
+      await fs.rm(pendiente, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined)
 
   // Windows can keep SQLite WAL handles alive until GC finalizers run, so we
   // force GC and retry teardown to avoid flaky EBUSY in test cleanup.
@@ -82,6 +90,13 @@ delete process.env["OPENCODE_ENABLE_EXPERIMENTAL_MODELS"]
 delete process.env["OTEL_EXPORTER_OTLP_ENDPOINT"]
 delete process.env["OTEL_EXPORTER_OTLP_HEADERS"]
 delete process.env["OTEL_RESOURCE_ATTRIBUTES"]
+
+// Las pruebas no descargan paquetes. Una instancia que carga `.opencode/tool` del repositorio o un complemento externo instala
+// `@opencode-ai/plugin` en la carpeta global de este proceso, y desde ahí cada proyecto temporal con `.opencode` instalaba otra copia.
+// El primer turno espera esa instalación, así que cualquier prueba con plazo dependía de la red y del archivo que corriera antes.
+// Con un puerto local cerrado y sin reintentos falla al instante. Quien prueba instalaciones apunta a su propio registro.
+process.env["npm_config_registry"] = "http://127.0.0.1:9/"
+process.env["npm_config_fetch_retries"] = "0"
 
 // Use in-memory sqlite
 process.env["OPENCODE_DB"] = ":memory:"

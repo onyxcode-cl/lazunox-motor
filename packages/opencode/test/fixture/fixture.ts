@@ -17,6 +17,7 @@ import type { InstanceContext } from "../../src/project/instance-context"
 import { InstanceRuntime } from "../../src/project/instance-runtime"
 import { InstanceStore } from "../../src/project/instance-store"
 import { TestLLMServer } from "../lib/llm-server"
+import { temporales } from "./temporales"
 
 const noopBootstrap = Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))
 export const testInstanceStoreLayer = LayerNode.compile(InstanceStore.node, [
@@ -61,13 +62,14 @@ function exists(dir: string) {
     .catch(() => false)
 }
 
-function clean(dir: string) {
-  return fs.rm(dir, {
+async function clean(dir: string) {
+  await fs.rm(dir, {
     recursive: true,
     force: true,
     maxRetries: 5,
     retryDelay: 100,
   })
+  temporales.delete(dir)
 }
 
 async function stop(dir: string) {
@@ -84,6 +86,8 @@ type TmpDirOptions<T> = {
 export async function tmpdir<T>(options?: TmpDirOptions<T>) {
   const dirpath = sanitizePath(path.join(os.tmpdir(), "opencode-test-" + Math.random().toString(36).slice(2)))
   await fs.mkdir(dirpath, { recursive: true })
+  const realpath = sanitizePath(await fs.realpath(dirpath))
+  temporales.add(realpath)
   if (options?.git) {
     await $`git init`.cwd(dirpath).quiet()
     await $`git config core.fsmonitor false`.cwd(dirpath).quiet()
@@ -101,7 +105,6 @@ export async function tmpdir<T>(options?: TmpDirOptions<T>) {
       }),
     )
   }
-  const realpath = sanitizePath(await fs.realpath(dirpath))
   const extra = await options?.init?.(realpath)
   const result = {
     [Symbol.asyncDispose]: async () => {
@@ -129,6 +132,7 @@ export function tmpdirScoped<E = never, R = never>(options?: {
     const dirpath = sanitizePath(path.join(os.tmpdir(), "opencode-test-" + Math.random().toString(36).slice(2)))
     yield* Effect.promise(() => fs.mkdir(dirpath, { recursive: true }))
     const dir = sanitizePath(yield* Effect.promise(() => fs.realpath(dirpath)))
+    temporales.add(dir)
 
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
