@@ -319,8 +319,9 @@ describe("un fallo queda pendiente", () => {
     expect(estado([editar()], [suite(1)], [editar()], [suite(0)], [orden(contraste())]).estado).toBe("suficiente")
     expect(estado([suite(1)], [editar()], [suite(1)], [orden(contraste())]).estado).toBe("suficiente")
     const [a, b] = ["node --test a.test.js", "node --test b.test.js"]
+    // Hubo comprobaciones posteriores, pero ninguna repite la que falló.
     expect(estado([editar()], [suite(1, a)], [editar()], [suite(0, b)], [orden(contraste())])).toMatchObject({
-      estado: "anterior",
+      estado: "por_confirmar",
       fallo: true,
     })
   })
@@ -452,5 +453,116 @@ describe("un fallo superado y lo que aún falta son cosas distintas", () => {
     for (const x of ["si puede llevar decimales", "en ese mismo recorrido", "si solo puede ser entera"])
       expect(texto).toContain(x)
     expect(ComprobacionCambio.nota({ ...r, nivel: "decision" }, new Set())!.texto).not.toContain("decimales")
+  })
+})
+
+describe("no haber comprobado y no poder confirmarlo son cosas distintas", () => {
+  const { limite, nota, siguiente, resumir, clave } = ComprobacionCambio
+  const DESPUES = "después de la última edición"
+  const mal = editar()
+  const bien = editar("tarifa.mjs", "tarifa", "a * b")
+  const falla = orden(contraste(), { exit: 1 }, "AssertionError [ERR_ASSERTION]: distinto")
+  // Los mismos casos menos uno: pasa, pero no dice nada del que falta.
+  const otra = contraste().replace("let i = 0", "let i = 1")
+
+  /** Una orden que escribe el código y sigue. El cambio solo consta en las instantáneas del paso. */
+  const escribe = (despues: string, exit = 0, cuenta = "a * b") => ({
+    hecho: orden(`cat > tarifa.mjs <<'FIN'\nexport const x = 1\nFIN\n${despues}`, { exit }, exit ? "1 failed" : "bien"),
+    parche: `@@ -1,3 +1,3 @@\n export function tarifa(a, b) {\n-  return a\n+  return ${cuenta}\n }\n`,
+  })
+  type Paso = Hecho | ReturnType<typeof escribe>
+  const enOrden = (...pasos: Paso[]) => {
+    const mensajes = historia(...pasos.map((p) => ["hecho" in p ? p.hecho : p]))
+    const parches = new Map<string, string>()
+    pasos.forEach((p, i) => {
+      if (!("hecho" in p)) return
+      const m = mensajes[i + 1]!
+      const messageID = m.info.id
+      m.parts.push({ type: "patch", id: PartID.ascending(), sessionID, messageID, hash: "h", files: ["/p/tarifa.mjs"] })
+      parches.set(clave(messageID, "/p/tarifa.mjs"), p.parche)
+    })
+    return resumir(mensajes, parches)
+  }
+
+  test.each<[string, Paso[]]>([
+    ["en órdenes separadas", [mal, falla, bien, orden(otra)]],
+    ["en la misma orden", [mal, falla, escribe(otra)]],
+  ])("pasa otra comprobación, %s: ni aprobado ni «sin comprobar»", (_, pasos) => {
+    const r = enOrden(...pasos)
+    expect(r).toMatchObject({ estado: "por_confirmar", fallo: true, otra: "distinta" })
+    expect(limite(r)).toContain(DESPUES)
+    expect(limite(r)).toContain("no se pudo confirmar que repita los casos")
+    expect(limite(r)).not.toContain("sin comprobar")
+    // Se sigue exigiendo repetir la que falló.
+    expect(siguiente(r, new Set())).toBe("contraejemplo")
+    expect(nota(r, new Set(["antes"]))?.texto).toContain("la comprobación que falló, con sus mismos casos")
+  })
+
+  test.each<[string, Paso[]]>([
+    ["en órdenes separadas", [mal, falla, bien, orden(contraste())]],
+    ["en la misma orden", [mal, falla, escribe(contraste())]],
+  ])("repetir la que falló sí lo resuelve, %s", (_, pasos) => {
+    expect(enOrden(...pasos)).toMatchObject({ estado: "suficiente", fallo: false })
+  })
+
+  test("sin nada posterior se dice así, y que antes falló", () => {
+    const r = enOrden(mal, falla, bien)
+    expect(r).toMatchObject({ estado: "anterior", fallo: true })
+    expect(limite(r)).toContain("hubo cambios en `tarifa.mjs` después de la última comprobación")
+    expect(limite(r)).toContain("Antes había fallado")
+  })
+
+  test.each<[string, Hecho, string]>([
+    ["las pruebas que ya existían", orden("npm test"), "solo pasaron las pruebas que ya existían"],
+    [
+      "mirar valores",
+      orden("node -e \"import('./tarifa.mjs').then(m => console.log(m.tarifa(1, 2)))\"", {}, "2"),
+      "solo se mostraron resultados",
+    ],
+    ["un éxito tapado", orden(otra + " || true"), "no permite ver si falló"],
+    ["un intento que no arranca", orden(otra, { exit: 127 }, "zsh: command not found: node"), "no llegó a arrancar"],
+  ])("salir con 0, o intentarlo, no demuestra que se repitió: %s", (_, hecho, dicho) => {
+    const r = enOrden(mal, falla, bien, hecho)
+    expect(r.fallo).toBe(true)
+    expect(limite(r)).toContain(dicho)
+    expect(limite(r)).toContain(DESPUES)
+  })
+
+  test("si la orden que edita falla, ese fallo es de la versión final", () => {
+    expect(enOrden(escribe(contraste(), 1))).toMatchObject({ estado: "fallida", fallo: true })
+    // Tampoco es un fallo que ya estuviera antes del cambio.
+    expect(enOrden(escribe("npm test", 1), orden(contraste()))).toMatchObject({ estado: "fallida", fallo: true })
+    // Y la propia edición no cuenta como la corrección de ese fallo.
+    const amplia = orden(contraste().replace("99", "500"))
+    expect(enOrden(escribe(contraste(), 1), amplia).fallo).toBe(true)
+    expect(enOrden(escribe(contraste(), 1), bien, amplia).fallo).toBe(false)
+  })
+
+  test("una flecha o un «mayor que» detrás no es otra escritura; una redirección sí", () => {
+    const detras = (x: string) => enOrden(escribe(`${contraste()} && ${x}`))
+    expect(detras(`node -e "const f = (x) => x > 1; console.log(f(2))"`).estado).toBe("suficiente")
+    expect(detras("ls > /dev/null 2>&1").estado).toBe("suficiente")
+    for (const x of ["cat otra.mjs > tarifa.mjs", "sh -c 'cat otra.mjs > tarifa.mjs'", "mv otra.mjs tarifa.mjs"]) {
+      const r = detras(x)
+      expect(r).toMatchObject({ estado: "anterior", posterior: "junto" })
+      expect(limite(r)).toContain("en la misma orden")
+    }
+  })
+
+  test("solo se nombra lo que cambió después", () => {
+    const r = estado([editar()], [orden(contraste())], [editar("cuota.mjs", "cuota")])
+    expect(limite(r)).toContain("cuota.mjs")
+    expect(limite(r)).not.toContain("tarifa.mjs")
+  })
+
+  test("se recuerda una vez más solo si hay una comprobación nueva", () => {
+    const r = enOrden(mal, falla, bien, orden(otra))
+    const dadas = (contraste?: string) =>
+      new Map([
+        ["antes", { texto: "" }],
+        ["precisar", { texto: "", contraste }],
+      ] as const)
+    expect(nota(r, dadas(r.contraste))).toBeUndefined()
+    expect(nota(r, dadas("anterior"))?.tipo).toBe("repetir")
   })
 })

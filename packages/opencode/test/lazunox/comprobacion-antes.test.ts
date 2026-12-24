@@ -260,8 +260,12 @@ describe("bucle: el fallo superado y lo que falta se dicen por separado", () => 
         yield* s.bash(SUELTA)
         yield* s.llm.text("Listo.")
         yield* s.llm.text("Listo de verdad.")
-        yield* s.prompt.loop({ sessionID: s.session.id })
+        const fin = yield* s.prompt.loop({ sessionID: s.session.id })
         expect((yield* s.notas).avisos).toEqual(["contraejemplo", "limite"])
+        // Hubo una comprobación posterior: no se dice que la versión final quedara sin comprobar.
+        const dicho = JSON.stringify(fin.parts)
+        expect(dicho).toContain("no se pudo confirmar que repita los casos que antes fallaron")
+        expect(dicho).not.toContain("quedó sin comprobar")
         expect(yield* s.llm.calls).toBe(6)
       }),
     { git: true },
