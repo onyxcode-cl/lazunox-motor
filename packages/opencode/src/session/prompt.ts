@@ -79,6 +79,7 @@ import { ObjetivoLocal } from "./objetivo-local"
 import { Storage } from "@/storage/storage"
 import * as Presupuesto from "./presupuesto"
 import * as SalidaCortada from "./salida-cortada"
+import { RespuestaVacia } from "./respuesta-vacia"
 import { SessionProgreso } from "./progreso"
 import { marcaModoPlan } from "./plan-modo"
 import { ContextoMinimo } from "./contexto-minimo"
@@ -1586,6 +1587,14 @@ const layer = Layer.effect(
       })
     })
 
+    /** Si entretanto llegó otro pedido, se atiende ese y no se le pone delante un aviso del anterior. */
+    const esUltimoPedido = Effect.fnUntraced(function* (user: SessionV1.User) {
+      const recientes = yield* MessageV2.stream(user.sessionID, (m) => m.info.role === "user").pipe(
+        Effect.provideService(Database.Service, database),
+      )
+      return recientes.at(-1)?.info.id === user.id
+    })
+
     /**
      * Se llama cuando el bucle de un turno terminó. Devuelve `true` si dejó un mensaje sintético nuevo y hay que dar otro turno
      * (continuación del objetivo o razón de un gancho `Stop`). Sin objetivo y sin ganchos no hace nada.
@@ -1616,6 +1625,26 @@ const layer = Layer.effect(
         return { seguir: true, ganchos }
       }
       const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      // Un cierre sin nada que mostrar no es una respuesta. Tras un rechazo o sin presupuesto no se insiste.
+      if (
+        RespuestaVacia.isEmpty({ info: asistente, parts: cierre.parts }) &&
+        !rechazo &&
+        !Presupuesto.estaAgotado(id, session.metadata)
+      ) {
+        const agent = yield* agents.get(lastUser.agent)
+        const sinPasos = ComprobacionCambio.pasosDados(historial) >= (agent?.steps ?? Infinity)
+        if (!sinPasos && !RespuestaVacia.exhausted(intentos)) {
+          if (yield* esUltimoPedido(lastUser))
+            yield* mensajeSintetico(sessionID, lastUser, RespuestaVacia.AVISO, { [RespuestaVacia.MARCA]: "aviso" })
+          return { seguir: true, ganchos }
+        }
+        asistente.error = new NamedError.Unknown({
+          message: sinPasos ? RespuestaVacia.ERROR_SIN_PASOS : RespuestaVacia.ERROR,
+        }).toObject()
+        yield* sessions.updateMessage(asistente)
+        yield* events.publish(Session.Event.Error, { sessionID, error: asistente.error })
+        return { seguir: false, detener: true }
+      }
       let sinGancho = false
 
       const obj = Objetivo.activo(id)
@@ -1736,11 +1765,8 @@ const layer = Layer.effect(
       // Lazunox: un solo turno para hacer o corregir lo que falta por comprobar.
       const aviso = propio && cierre.assistant.finish === "stop" ? yield* comprobar : undefined
       if (aviso) {
-        // Mirar las instantáneas tarda. Si entretanto llegó otro pedido, se atiende ese y no se le pone delante un aviso del anterior.
-        const recientes = yield* MessageV2.stream(sessionID, (m) => m.info.role === "user").pipe(
-          Effect.provideService(Database.Service, database),
-        )
-        if (recientes.at(-1)?.info.id === lastUser.id) yield* mensajeSintetico(sessionID, lastUser, aviso.texto, aviso.metadata)
+        // Mirar las instantáneas tarda.
+        if (yield* esUltimoPedido(lastUser)) yield* mensajeSintetico(sessionID, lastUser, aviso.texto, aviso.metadata)
         return { seguir: true, ganchos }
       }
       if (ganchos >= MAX_CONTINUACIONES_GANCHO) return { seguir: false }
