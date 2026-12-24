@@ -469,7 +469,9 @@ const layer = Layer.effect(
 
           case "tool-input-delta":
             if (ctx.crudo[value.id]) ctx.crudo[value.id].raw += value.text
-            yield* ensureToolCall(value)
+            // Lazunox: un fragmento solo trae texto. La llamada ya se guardó al empezar y se vuelve a leer al terminar los argumentos y
+            // al ejecutarla; buscarla también aquí costaba una consulta a SQLite por fragmento.
+            if (!ctx.toolcalls[value.id]) yield* ensureToolCall(value)
             return
 
           case "tool-input-end": {
