@@ -164,6 +164,9 @@ describe("Q28 el modelo no recibe claves (por defecto)", () => {
         const otra = yield* correr("bash", () => ({ command: "cat .entorno", description: "x" }), (d) =>
           fs.writeFileSync(path.join(d, ".entorno"), ENTORNO),
         )
+        // Primero la herramienta: si no se completó, el fallo enseña su estado y su error en vez de comparar dos salidas vacías.
+        for (const { herr, enviados } of [una, otra])
+          expect({ estado: herr?.state, enviados }).toMatchObject({ estado: { status: "completed" } })
         const salida = (h: typeof una.herr) => (h?.state.status === "completed" ? h.state.output : "")
         expect(salida(una.herr)).toBe(salida(otra.herr))
         expect(salida(una.herr)).toContain("[REDACTED_SECRET]")
