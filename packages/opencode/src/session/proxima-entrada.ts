@@ -1,6 +1,7 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { Provider } from "@/provider/provider"
 import { Token } from "@/util/token"
+import { ComprobacionCambio } from "./comprobacion-cambio"
 
 type Uso = SessionV1.Assistant["tokens"]
 
@@ -16,7 +17,7 @@ function peso(msg: SessionV1.WithParts, medido: boolean) {
     if (!medido) n += Token.estimate(JSON.stringify(state.input)) + Token.estimate(part.tool)
     if (medido && part.metadata?.providerExecuted) continue
     if (state.status === "completed")
-      n += Token.estimate(state.time.compacted ? "[Old tool result content cleared]" : state.output)
+      n += Token.estimate(state.time.compacted ? "[Old tool result content cleared]" : state.output + ComprobacionCambio.textoNota(part))
     if (state.status === "error") {
       const partial = state.metadata?.interrupted === true ? state.metadata.output : undefined
       n += Token.estimate(typeof partial === "string" ? partial : state.error)

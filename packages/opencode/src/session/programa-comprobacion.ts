@@ -1,6 +1,7 @@
 import os from "node:os"
 import path from "node:path"
 import { CambioLogica } from "./cambio-logica"
+import { VariedadCasos } from "./variedad-casos"
 
 /** Archivo cuya lógica cambió, con los nombres propios que toca el cambio. */
 export interface Cambiado {
@@ -167,6 +168,21 @@ export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: bo
     const sueltos = proyecto ? c.nombres.filter((n) => !ajenos.has(n) && !define(n)) : []
     return inmediata || [...directos, ...sueltos].some(llama) ? [c.ruta] : []
   })
+}
+
+/** Si el programa combina las entradas de las funciones que cambiaron. Sin definir cuando no se puede saber. */
+export function combina(p: Programa, cambiados: readonly Cambiado[], proyecto: boolean) {
+  const importados = enlaces(p).flatMap((e) => {
+    const cambiado = destino(e, p, cambiados)
+    return cambiado && cambiado !== "copia" ? e.nombres : []
+  })
+  const tocados = cambiados.flatMap((c) => c.nombres)
+  const llamados = [...new Set([...importados, ...(proyecto ? tocados : [])])].filter((n) =>
+    new RegExp(`(?<![\\p{L}\\p{N}_$])${escapar(n)}\\s*\\(`, "u").test(p.codigo),
+  )
+  // Si se sabe qué función cambió, las demás del mismo archivo no cuentan.
+  const propios = llamados.filter((n) => tocados.includes(n))
+  return VariedadCasos.variedad(p.codigo, propios.length ? propios : llamados, (codigo) => limpio({ ...p, codigo }))
 }
 
 export * as ProgramaComprobacion from "./programa-comprobacion"

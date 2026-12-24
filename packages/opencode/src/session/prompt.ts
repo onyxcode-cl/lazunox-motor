@@ -1395,6 +1395,96 @@ const layer = Layer.effect(
       return Objetivo.leerVeredicto(texto)
     })
 
+    const puedeEjecutar = (agent: Agent.Info, session: Session.Info, lastUser: SessionV1.User, directory: string) =>
+      lastUser.tools?.[ShellID.ToolID] !== false &&
+      !Permission.disabled([ShellID.ToolID], Permission.efectivo({ agent, session, directory })).has(ShellID.ToolID)
+
+    /** Lee un parche entre dos instantáneas, una sola vez por ejecución del bucle. */
+    const lectorParches = Effect.fnUntraced(function* (memoria: ComprobacionCambio.Leidos, pedido: string | undefined) {
+      const ctx = yield* InstanceState.context
+      const leidos = memoria.de(pedido)
+      const raiz = ctx.worktree === "/" ? ctx.directory : ctx.worktree
+      return (desde: string, hasta: string, archivo: string) =>
+        Effect.gen(function* () {
+          const clave = [desde, hasta, archivo].join("\n")
+          const previo = leidos.get(clave)
+          if (previo) return previo
+          const relativo = path.relative(raiz, archivo).replaceAll("\\", "/")
+          const diff = yield* snapshot.fileDiff(desde, hasta, relativo, MAX_PARCHE_BYTES)
+          leidos.set(clave, diff)
+          return diff
+        })
+    })
+    type LectorParches = Effect.Success<ReturnType<typeof lectorParches>>
+
+    const leerParches = Effect.fnUntraced(function* (
+      porLeer: ReturnType<typeof ComprobacionCambio.porResolver>,
+      leer: LectorParches,
+    ) {
+      const pares = yield* Effect.forEach(
+        porLeer,
+        (c) =>
+          leer(c.desde, c.hasta, c.archivo).pipe(
+            Effect.map(({ patch }) => [ComprobacionCambio.clave(c.messageID, c.archivo), patch] as const),
+          ),
+        { concurrency: 4 },
+      )
+      return new Map(pares.filter(([, patch]) => patch))
+    })
+
+    /**
+     * Pide comprobar un cambio de lógica junto al resultado que lo dejó ver, antes de que el modelo redacte la respuesta final. No añade turnos
+     * ni mensajes. Si después sigue faltando, decide `comprobarCierre`.
+     */
+    const anotarComprobacion = Effect.fn("SessionPrompt.anotarComprobacion")(function* (input: {
+      session: Session.Info
+      agent: Agent.Info
+      lastUser: SessionV1.User
+      msgs: SessionV1.WithParts[]
+      restantes: number
+      leidos: ComprobacionCambio.Leidos
+    }) {
+      const { session, msgs } = input
+      if (!ComprobacionCambio.activo() || session.parentID !== undefined || Objetivo.activo(String(session.id))) return
+      const destino = ComprobacionCambio.anotable(msgs)
+      if (!destino) return
+      const dadas = ComprobacionCambio.notas(msgs)
+      // Con un aviso de cierre ya dado, ahí está dicho todo.
+      if (ComprobacionCambio.avisados(msgs).size) return
+      const real = msgs.findLast(Continuidad.pedidoReal)
+      const pedido = (real && Continuidad.referencia(real)?.texto) ?? ""
+      const ctx = yield* InstanceState.context
+      if (
+        ComprobacionCambio.prohibe(pedido) ||
+        Afirmaciones.SIN_HERRAMIENTAS.test(pedido) ||
+        !puedeEjecutar(input.agent, session, input.lastUser, ctx.directory) ||
+        // Comprobar y responder: dos pasos como mínimo.
+        input.restantes < 2
+      )
+        return
+      const porLeer = ComprobacionCambio.porResolver(msgs).slice(-MAX_PARCHES)
+      const rapido = ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs), dadas)
+      const nota =
+        // Lo escrito entero ya se conoce: el disco solo hace falta para descartar que el cambio fuera de formato.
+        rapido || porLeer.some((c) => !c.conocido)
+          ? ComprobacionCambio.nota(
+              ComprobacionCambio.resumir(
+                msgs,
+                yield* leerParches(porLeer, yield* lectorParches(input.leidos, real?.info.id)),
+              ),
+              dadas,
+            )
+          : undefined
+      if (!nota) return
+      const { part, state } = destino
+      const anotada = yield* sessions.updatePart({
+        ...part,
+        state: { ...state, metadata: { ...state.metadata, [ComprobacionCambio.NOTA]: nota } },
+      } satisfies SessionV1.ToolPart)
+      const mensaje = msgs.find((m) => m.info.id === part.messageID)
+      if (mensaje) mensaje.parts = mensaje.parts.map((p) => (p.id === part.id ? anotada : p))
+    })
+
     /**
      * Última mirada antes de cerrar: comprobaciones afirmadas que no se hicieron y cambios de lógica sin contraste posterior. Devuelve un solo
      * aviso para un turno más, o deja dicho el límite en la respuesta cuando no queda oportunidad (ya se usó, se negó un permiso, la persona
@@ -1422,31 +1512,11 @@ const layer = Layer.effect(
       const cambio = yield* Effect.gen(function* () {
         if (!ComprobacionCambio.activo() || dados.has("limite") || noProbar || Afirmaciones.SIN_HERRAMIENTAS.test(pedido))
           return
-        const relativo = (archivo: string) =>
-          path.relative(ctx.worktree === "/" ? ctx.directory : ctx.worktree, archivo).replaceAll("\\", "/")
         // Lo que ya guardó cada herramienta basta casi siempre: sin código cambiado o con todo comprobado no se toca el disco.
         const porLeer = ComprobacionCambio.porResolver(historial).slice(-MAX_PARCHES)
         if (porLeer.every((c) => c.conocido) && !ComprobacionCambio.falta(ComprobacionCambio.resumir(historial))) return
-        const leidos = input.leidos.de(real?.info.id)
-        const leer = (desde: string, hasta: string, archivo: string) =>
-          Effect.gen(function* () {
-            const clave = [desde, hasta, archivo].join("\n")
-            const previo = leidos.get(clave)
-            if (previo) return previo
-            const diff = yield* snapshot.fileDiff(desde, hasta, relativo(archivo), MAX_PARCHE_BYTES)
-            leidos.set(clave, diff)
-            return diff
-          })
-        const parches = new Map(
-          (yield* Effect.forEach(
-            porLeer,
-            (c) =>
-              leer(c.desde, c.hasta, c.archivo).pipe(
-                Effect.map(({ patch }) => [ComprobacionCambio.clave(c.messageID, c.archivo), patch] as const),
-              ),
-            { concurrency: 4 },
-          )).filter(([, patch]) => patch),
-        )
+        const leer = yield* lectorParches(input.leidos, real?.info.id)
+        const parches = yield* leerParches(porLeer, leer)
         const visto = ComprobacionCambio.resumir(historial, parches)
         if (!ComprobacionCambio.falta(visto)) return
         // Antes de gastar una petición: lo que quedó igual que al empezar el pedido no hay que comprobarlo.
@@ -1471,11 +1541,7 @@ const layer = Layer.effect(
         noProbar ||
         asistente.finish !== "stop" ||
         !agent ||
-        lastUser.tools?.[ShellID.ToolID] === false ||
-        Permission.disabled(
-          [ShellID.ToolID],
-          Permission.efectivo({ agent, session, directory: ctx.directory }),
-        ).has(ShellID.ToolID) ||
+        !puedeEjecutar(agent, session, lastUser, ctx.directory) ||
         // El turno extra vuelve a contar desde cero: no se da si el pedido ya gastó los pasos del agente.
         ComprobacionCambio.pasosDados(historial) >= (agent.steps ?? Infinity)
       const aviso = sinTurno || !cambio ? undefined : ComprobacionCambio.siguiente(cambio, dados)
@@ -2021,6 +2087,8 @@ const layer = Layer.effect(
                 InstruccionesDiff.anunciadoEn(sessionID, user.info.id)
               }
             }
+            if (!closeTodo && lastUser.format?.type !== "json_schema")
+              yield* anotarComprobacion({ session, agent, lastUser, msgs, restantes: maxSteps - step + 1, leidos })
             const recordar = trackTodo && !closeTodo && !isLastStep && lastUser.format?.type !== "json_schema"
             const history = recordar ? SessionReminders.recordarComprobacion(msgs, lastUser.id) : msgs
             const modelMsgs = yield* MessageV2.toModelMessagesEffect(history, model)

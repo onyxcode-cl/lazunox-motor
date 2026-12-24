@@ -31,7 +31,9 @@ export interface Resultado {
   /** La última comprobación que se ejecutó encontró una diferencia, aunque después se editara. */
   fallo: boolean
   /** Por qué no basta la comprobación hecha. */
-  motivo?: "copia" | "casos" | "contraste" | "salida" | "arranque"
+  motivo?: "copia" | "casos" | "contraste" | "salida" | "arranque" | "sueltas"
+  /** La comprobación vale, pero no se puede asegurar que combine bien las entradas. No retiene el cierre. */
+  corta?: boolean
 }
 
 /**
@@ -376,7 +378,13 @@ export function resumir(
       return debil("copia")
     if (!RECORRE.test(codigo) && (codigo.match(/\bassert\w*(?:\.\w+)?!?\s*\(?|\bexpect\s*\(/g)?.length ?? 0) < CASOS)
       return debil("casos")
-    return segmento.acredita ? { ...datos, resultado: "bien" as const } : debil("salida")
+    if (!segmento.acredita) return debil("salida")
+    // Recorrer cada entrada por su lado no ejercita la operación que las combina.
+    const vistas = programas.flatMap((p) => ProgramaComprobacion.combina(p, objetivos, proyecto) ?? [])
+    if (vistas.includes("cruzada")) return { ...datos, resultado: "bien" as const }
+    return vistas.includes("sueltas")
+      ? debil("sueltas")
+      : { ...datos, resultado: "bien" as const, corta: vistas.includes("corta") }
   }
 
   /** Fallos sin resolver. Que pase otra comprobación no los borra. */
@@ -389,6 +397,7 @@ export function resumir(
   /** Cálculos comprobados sobre su última versión. */
   const cubiertos = new Set<string>()
   let bien = false
+  let corta = false
   let anterior = false
   let motivo: Resultado["motivo"]
   for (const c of corridas(pasos)) {
@@ -437,8 +446,10 @@ export function resumir(
       }
       if (r.resultado === "existente") continue
       for (const t of r.temas) if (propia || c.inicio >= logica.get(t)!.fin) cubiertos.add(t)
-      if (vigente) bien = true
-      else anterior = true
+      if (vigente) {
+        bien = true
+        corta = "corta" in r && r.corta === true
+      } else anterior = true
     }
   }
   const base = { nivel, archivos, rutas, fallo: pendientes.size > 0 }
@@ -446,7 +457,7 @@ export function resumir(
     return { ...base, estado: [...pendientes.values()].some((p) => p.inicio >= ultima) ? "fallida" : "anterior" }
   // Comprobar una cuenta no dice nada de otra que también cambió.
   const faltan = cambiados.flatMap(([ruta, l]) => (l.nivel === "calculo" && !cubiertos.has(ruta) ? [ruta] : []))
-  if (bien && !faltan.length) return { ...base, estado: "suficiente" }
+  if (bien && !faltan.length) return { ...base, estado: "suficiente", ...(corta ? { corta } : {}) }
   if (bien)
     return {
       ...base,
@@ -562,32 +573,113 @@ const lista = (archivos: readonly string[]) => {
   return nombres.length ? nombres.map((n) => `\`${n}\``).join(", ") : "el código"
 }
 
+/**
+ * Indicación guardada junto al resultado de una herramienta. El modelo la lee antes de redactar la respuesta final, así que no cuesta otro
+ * turno. `antes`: hay un cambio de lógica por comprobar. `repetir`: se editó después de comprobarlo. `ampliar`: la comprobación hecha se queda
+ * corta. Una vez cada una por pedido.
+ */
+export const NOTA = "lazunox_comprobacion_nota"
+export type Nota = (typeof NOTAS)[number]
+const NOTAS = ["antes", "repetir", "ampliar"] as const
+
+const notaDe = (part: SessionV1.Part) => {
+  if (part.type !== "tool" || part.state.status !== "completed") return
+  const nota = part.state.metadata?.[NOTA] as { tipo?: unknown; texto?: unknown } | undefined
+  const tipo = NOTAS.find((n) => n === nota?.tipo)
+  if (tipo && typeof nota?.texto === "string") return { tipo, texto: nota.texto }
+}
+
+/** Lo que se añade al resultado al enviarlo. Aparte del propio resultado: quien lo analiza no debe leer esto como salida del programa. */
+export const textoNota = (part: SessionV1.Part) => {
+  const nota = notaDe(part)
+  return nota ? `\n\n<system-reminder>\n${nota.texto}\n</system-reminder>` : ""
+}
+
+export function notas(messages: readonly SessionV1.WithParts[]) {
+  return new Set(turno(messages).flatMap((m) => m.parts.flatMap((p) => notaDe(p)?.tipo ?? [])))
+}
+
+/** Resultado recién obtenido donde cabe una indicación. */
+export function anotable(messages: readonly SessionV1.WithParts[]) {
+  const ultimo = turno(messages).at(-1)
+  if (!ultimo || ultimo.info.error) return
+  const part = ultimo.parts.findLast(
+    (p) => p.type === "tool" && p.state.status === "completed" && !p.metadata?.providerExecuted,
+  )
+  return part?.type === "tool" && part.state.status === "completed" && !part.state.time.compacted
+    ? { part, state: part.state }
+    : undefined
+}
+
+/** Qué indicación toca tras este paso, si toca alguna. */
+export function nota(r: Resultado, dadas: ReadonlySet<Nota>): { tipo: Nota; texto: string } | undefined {
+  if (falta(r) && !dadas.has("antes"))
+    return {
+      tipo: "antes",
+      texto: [
+        `Cambiaste la lógica de ${lista(r.archivos)}. Cuando termines de editar y antes de escribir la respuesta final, haz una comprobación independiente. ${
+          r.motivo ? POR_QUE[r.motivo] : "Repetir las pruebas que ya existían no la sustituye."
+        }`,
+        como(r),
+        UNA_ORDEN,
+        REPETIR,
+        PRUDENCIA,
+        "Escribe la respuesta final una sola vez, cuando ya esté comprobado: qué cambiaste, qué comprobaste y qué quedó sin comprobar.",
+      ].join(" "),
+    }
+  if (r.estado === "anterior" && !dadas.has("repetir"))
+    return {
+      tipo: "repetir",
+      texto: `Volviste a editar ${lista(r.archivos)} después de comprobarlo. Antes de responder, repite sobre esta versión la comprobación completa y las pruebas del proyecto relacionadas.`,
+    }
+  if (dadas.has("ampliar")) return
+  if (r.estado === "insuficiente" && r.motivo)
+    return {
+      tipo: "ampliar",
+      texto: [POR_QUE[r.motivo], "Complétala antes de escribir la respuesta final.", como(r), UNA_ORDEN].join(" "),
+    }
+  if (r.corta)
+    return {
+      tipo: "ampliar",
+      texto:
+        "La comprobación pasó, pero una de las entradas quedó fija o solo tomó unos pocos valores. Si admite más, repítela antes de responder cruzando muchos valores de esa entrada con magnitudes pequeñas, medianas y grandes de las demás. Si no admite más, no hace falta: sigue y responde.",
+    }
+}
+
 const POR_QUE: Record<NonNullable<Resultado["motivo"]>, string> = {
   copia: "La comprobación que hiciste repite la misma fórmula del código, así que comparte sus errores.",
   casos: "La comprobación que hiciste cubre muy pocos valores para un cálculo que puede fallar solo con algunos.",
+  sueltas:
+    "La comprobación que hiciste varía cada entrada por separado, con las demás fijas, y así no se ven los fallos que solo aparecen al combinarlas.",
   contraste: "Imprimiste resultados, pero nada los comparó con un valor esperado.",
   salida: "La comprobación que hiciste no permite ver si falló: su salida o su código quedaron tapados o recortados.",
   arranque:
     "La comprobación que intentaste no llegó a arrancar, así que no dice nada del código. Lánzala de otra forma.",
 }
 
+const como = (r: Resultado) =>
+  r.nivel === "calculo"
+    ? "Llama al código modificado y recorre un rango barato, de cientos de casos, con los extremos y también los valores intermedios. Si el resultado depende de varias entradas, crúzalas en el mismo recorrido: magnitudes pequeñas, medianas y grandes de cada una con muchos valores de las demás. Variar una con las otras fijas no basta. Calcula cada valor esperado por otra vía: enteros, fracciones o decimales exactos, la operación inversa o contar paso a paso. No copies la fórmula del código ni la llames en los dos lados."
+    : "Llama al código modificado con casos que pasen por lo que cambió y con otros que no, y compara cada uno con el resultado que se deduce del pedido."
+const UNA_ORDEN =
+  "Ejecútala como una sola orden que termine con error (assert) en la primera diferencia y muestre ese caso, sin tuberías ni nada detrás que tape su resultado."
+const REPETIR =
+  "Si aparece una diferencia, corrige la causa y repite la comprobación completa, junto con las pruebas del proyecto, sobre la última versión."
+const PRUDENCIA =
+  "Donde el pedido no fije una regla, acepta cualquier resultado razonable y no cambies lo que ya está bien. No amplíes el pedido ni dejes archivos nuevos. Si no puedes comprobarlo o no tienes permiso, dilo con claridad."
+
 export function texto(aviso: Aviso, r: Resultado) {
-  const como =
-    r.nivel === "calculo"
-      ? "Llama al código modificado y recorre un rango barato, de cientos de casos, con los extremos y también los valores intermedios. Calcula cada valor esperado por otra vía: enteros, fracciones o decimales exactos, la operación inversa o contar paso a paso. No copies la fórmula del código ni la llames en los dos lados."
-      : "Llama al código modificado con casos que pasen por lo que cambió y con otros que no, y compara cada uno con el resultado que se deduce del pedido."
   return [
     aviso === "contraejemplo"
-      ? `Una comprobación de ${lista(r.archivos)} encontró una diferencia y la versión final no la ha superado. Usa ese caso como contraejemplo: averigua qué lado se equivoca y, si es el código, corrige la causa. Después repite la comprobación completa sobre la última versión.`
+      ? `Una comprobación de ${lista(r.archivos)} encontró una diferencia y la versión final no la ha superado. Usa ese caso como contraejemplo: averigua qué lado se equivoca y, si es el código, corrige la causa. Después repite la comprobación completa, junto con las pruebas del proyecto, sobre la última versión.`
       : `Cambiaste la lógica de ${lista(r.archivos)} y falta una comprobación independiente posterior al último cambio. ${
           r.motivo ? POR_QUE[r.motivo] : "Repetir las pruebas que ya existían no la sustituye."
         } Hazla ahora, antes de cerrar.`,
-    como,
-    "Ejecútala como una sola orden que termine con error (assert) en la primera diferencia y muestre ese caso, sin tuberías ni nada detrás que tape su resultado.",
-    aviso === "pedir"
-      ? "Si aparece una diferencia, corrige la causa y repite la comprobación completa, junto con las pruebas del proyecto, sobre la última versión."
-      : "",
-    "Donde el pedido no fije una regla, acepta cualquier resultado razonable y no cambies lo que ya está bien. No amplíes el pedido ni dejes archivos nuevos. Si no puedes comprobarlo o no tienes permiso, dilo con claridad. Al terminar responde de nuevo completo: qué cambiaste, qué comprobaste y qué quedó sin comprobar.",
+    como(r),
+    UNA_ORDEN,
+    aviso === "pedir" ? REPETIR : "",
+    PRUDENCIA,
+    "Al terminar responde de nuevo completo: qué cambiaste, qué comprobaste y qué quedó sin comprobar.",
   ]
     .filter(Boolean)
     .join(" ")

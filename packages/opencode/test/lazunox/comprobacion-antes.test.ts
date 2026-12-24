@@ -1,0 +1,256 @@
+import { describe, expect } from "bun:test"
+import { Effect } from "effect"
+import path from "path"
+import { ComprobacionCambio } from "../../src/session/comprobacion-cambio"
+import { conEntorno, it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
+
+const EJECUTA = JSON.stringify(process.execPath)
+const codigo = (cuenta: string) => `export function reparto(total, cupo) {\n  return ${cuenta}\n}\n`
+const MAL = "Math.round(total / cupo)"
+const BIEN = "Math.ceil(total / cupo)"
+const correr = (bucles: string, detras = "") => ({
+  command: `${EJECUTA} -e ${JSON.stringify(
+    `import { reparto } from './reparto.mjs'; import assert from 'node:assert'; const cuenta = (t, c) => { let e = 0; for (let i = 0; i < t; i += c) e++; return e }; ${bucles}`,
+  )}${detras}`,
+  description: "Comprueba",
+})
+const CRUZADO = correr(
+  "for (let t = 0; t <= 60; t++) for (let c = 1; c <= 20; c++) assert.equal(reparto(t, c), cuenta(t, c))",
+)
+const SUELTO = correr(
+  "for (let t = 0; t <= 60; t++) assert.equal(reparto(t, 1), t); for (let c = 1; c <= 20; c++) assert.equal(reparto(0, c), 0)",
+)
+const CORTO = correr(
+  "for (let t = 0; t <= 60; t++) for (const c of [1, 2, 5]) assert.equal(reparto(t, c), cuenta(t, c))",
+)
+
+const preparar = (pedido = "Un grupo incompleto ocupa un cupo más. Corrige el cálculo.", ajustes = {}) =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig()
+    const archivo = path.join(dir, "reparto.mjs")
+    yield* Effect.promise(async () => {
+      const config = path.join(dir, "opencode.json")
+      await Bun.write(config, JSON.stringify({ ...(await Bun.file(config).json()), ...ajustes }))
+      await Bun.write(archivo, codigo("Math.floor(total / cupo)"))
+    })
+    const s = yield* sesionConPeticion(pedido)
+    return {
+      ...s,
+      dir,
+      llm,
+      archivo,
+      editar: (de: string, a: string) => llm.tool("edit", { filePath: archivo, oldString: de, newString: a }),
+      bash: (input: Record<string, unknown>) => llm.tool("bash", input),
+      notas: Effect.gen(function* () {
+        const { partes } = yield* todasLasPartes(s.session.id)
+        return {
+          notas: partes.flatMap((p) =>
+            p.type === "tool" && p.state.status === "completed" && p.state.metadata?.[ComprobacionCambio.NOTA]
+              ? [[p.tool, p.state.metadata[ComprobacionCambio.NOTA].tipo]]
+              : [],
+          ),
+          avisos: partes.flatMap((p) =>
+            p.type === "text" && p.metadata?.[ComprobacionCambio.MARCA] ? [p.metadata[ComprobacionCambio.MARCA]] : [],
+          ),
+          salidas: partes.flatMap((p) => (p.type === "tool" && p.state.status === "completed" ? [p.state.output] : [])),
+        }
+      }),
+    }
+  })
+const FLOOR = "Math.floor(total / cupo)"
+const mensajes = (peticion: Record<string, unknown>) => peticion.messages as { role: string; content: unknown }[]
+const veces = (peticion: Record<string, unknown>) =>
+  JSON.stringify(mensajes(peticion)).split("antes de escribir la respuesta final, haz una comprobación").length - 1
+
+describe("bucle: pedir la comprobación antes de la primera respuesta final", () => {
+  it.instance(
+    "llega con la edición, una sola vez, sin turnos de más ni cambiar lo ya enviado",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.bash(CRUZADO)
+        yield* s.llm.text("Listo.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.notas).toEqual([["edit", "antes"]])
+        expect(r.avisos).toEqual([])
+        // Aparte del resultado: quien analiza la salida no lo toma por texto del programa.
+        expect(r.salidas.some((x) => x.includes("comprobación"))).toBe(false)
+        const peticiones = yield* s.llm.inputs
+        expect(peticiones.map(veces)).toEqual([0, 1, 1])
+        expect(JSON.stringify(peticiones[1])).toContain("crúzalas en el mismo recorrido")
+        for (const [i, p] of peticiones.slice(0, -1).entries())
+          expect(mensajes(peticiones[i + 1]!).slice(0, mensajes(p).length)).toEqual(mensajes(p))
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "quien no hace caso recibe el mismo control de cierre de antes",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, MAL)
+        yield* s.llm.text("Listo.")
+        yield* s.llm.text("Todo correcto.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.notas).toEqual([["edit", "antes"]])
+        expect(r.avisos).toEqual(["pedir", "limite"])
+        expect(yield* s.llm.calls).toBe(3)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "tras corregir se pide repetir en el momento, con las pruebas del proyecto",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, MAL)
+        yield* s.bash(CRUZADO)
+        yield* s.editar(MAL, BIEN)
+        yield* s.bash(CRUZADO)
+        yield* s.llm.text("Corregido y comprobado.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.notas).toEqual([
+          ["edit", "antes"],
+          ["edit", "repetir"],
+        ])
+        expect(r.avisos).toEqual([])
+        expect(yield* s.llm.calls).toBe(5)
+        expect(JSON.stringify((yield* s.llm.inputs)[3])).toContain("las pruebas del proyecto relacionadas")
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "recorridos sueltos no acreditan: se dice al verlos y, si siguen así, al cerrar",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, MAL)
+        yield* s.bash(SUELTO)
+        yield* s.llm.text("Listo.")
+        yield* s.bash(CRUZADO)
+        yield* s.editar(MAL, BIEN)
+        yield* s.bash(CRUZADO)
+        yield* s.llm.text("Corregido.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.notas).toEqual([
+          ["edit", "antes"],
+          ["bash", "ampliar"],
+        ])
+        expect(r.avisos).toEqual(["pedir"])
+        expect(yield* Effect.promise(() => Bun.file(s.archivo).text())).toBe(codigo(BIEN))
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "con una lista breve no se sabe si basta: se indica una vez y no se retiene el cierre",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.bash(CORTO)
+        yield* s.bash(CORTO)
+        yield* s.llm.text("Listo.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.notas).toEqual([
+          ["edit", "antes"],
+          ["bash", "ampliar"],
+        ])
+        expect(r.avisos).toEqual([])
+        expect(yield* s.llm.calls).toBe(4)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "también ve lo que escribió una orden de shell",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.bash({ command: `cat > reparto.mjs <<'FIN'\n${codigo(BIEN)}FIN`, description: "Corrige" })
+        yield* s.bash(CRUZADO)
+        yield* s.llm.text("Listo.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        expect((yield* s.notas).notas).toEqual([["bash", "antes"]])
+      }),
+    { git: true },
+  )
+})
+
+describe("bucle: cuándo no se pide", () => {
+  it.instance(
+    "documento, formato, reescritura sin cambios de lógica y lectura",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.llm.tool("read", { filePath: s.archivo })
+        yield* s.llm.tool("write", { filePath: path.join(s.dir, "GUIA.md"), content: "Divide total / cupo.\n" })
+        yield* s.editar("  return", "    return")
+        yield* s.llm.tool("write", {
+          filePath: s.archivo,
+          content: "// Reparto por grupos\n" + codigo(FLOOR),
+        })
+        yield* s.llm.text("Listo.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r).toMatchObject({ notas: [], avisos: [] })
+        expect(yield* s.llm.calls).toBe(5)
+      }),
+    { git: true },
+  )
+
+  const callado = (nombre: string, pedido: string | undefined, ajustes: Record<string, unknown>) =>
+    it.instance(
+      nombre,
+      () =>
+        Effect.gen(function* () {
+          const s = yield* preparar(pedido, ajustes)
+          yield* s.editar(FLOOR, BIEN)
+          yield* s.llm.text("Listo.")
+          yield* s.prompt.loop({ sessionID: s.session.id })
+          expect((yield* s.notas).notas).toEqual([])
+          expect((yield* s.llm.inputs).map(veces)).toEqual([0, 0])
+        }),
+      { git: true },
+    )
+  callado("la persona no quiere pruebas", "Corrige el redondeo, no ejecutes pruebas.", {})
+  callado("no quedan pasos para comprobar y responder", undefined, { agent: { build: { steps: 2 } } })
+
+  it.instance(
+    "sin permiso de shell o con el control apagado",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* preparar()
+        yield* s.sessions.setPermission({
+          sessionID: s.session.id,
+          permission: [
+            { permission: "*", pattern: "*", action: "allow" },
+            { permission: "bash", pattern: "*", action: "deny" },
+          ],
+        })
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.llm.text("Listo.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        expect((yield* s.notas).notas).toEqual([])
+        const otra = yield* sesionConPeticion("Cámbialo otra vez.")
+        yield* conEntorno("LAZUNOX_COMPROBACION", "0", () =>
+          Effect.gen(function* () {
+            yield* s.editar(BIEN, MAL)
+            yield* s.llm.text("Listo.")
+            yield* otra.prompt.loop({ sessionID: otra.session.id })
+          }),
+        )
+        expect((yield* s.llm.inputs).map(veces)).toEqual([0, 0, 0, 0])
+      }),
+    { git: true },
+  )
+})

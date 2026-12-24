@@ -37,6 +37,7 @@ import { isMedia } from "@/util/media"
 import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
+import { ComprobacionCambio } from "./comprobacion-cambio"
 import { inventaActividad } from "./resumen-robusto"
 import { imagenesOmitidas, limiteImagenes, type ImagenesOmitidas } from "./presupuesto-imagenes"
 
@@ -339,6 +340,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             const recorte = omitidas?.get(part)
             const outputText =
               text +
+              (part.state.time.compacted ? "" : ComprobacionCambio.textoNota(part)) +
               (sinCuadros ? "\n\n" + REVISION_SIN_VISION : "") +
               (recorte?.size ? `\n\n[El límite de imágenes de esta petición dejó fuera ${recorte.size} del resultado.]` : "")
             const attachments =
