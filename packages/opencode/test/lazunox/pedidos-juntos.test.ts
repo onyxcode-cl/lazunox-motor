@@ -156,6 +156,43 @@ describe("Detener, fallos y límites", () => {
     30_000,
   )
 
+  // Sin retener el rechazo, los siguientes llegan antes o después de que se cierre: valen una respuesta conjunta o una para cada uno.
+  for (const espera of [0, 5, 50, 300])
+    it.instance(
+      `un rechazo inmediato no deja a nadie sin respuesta ni lo contesta dos veces (${espera} ms)`,
+      () =>
+        Effect.gen(function* () {
+          const { llm, sesiones } = yield* abrir(1)
+          const { session, prompt } = sesiones[0]!
+          const turnos = yield* SessionRunState.Service
+          yield* llm.push(
+            httpError(400, { error: { message: "petición no válida" } }),
+            reply().text("dos").stop(),
+            reply().text("tres").stop(),
+          )
+          const primero = yield* prompt.loop({ sessionID: session.id }).pipe(Effect.forkChild)
+          yield* llm.wait(1)
+          const segundo = yield* enviar(session.id, "SEGUNDO")
+          yield* Effect.sleep(espera)
+          const tercero = yield* enviar(session.id, "TERCERO")
+          expect(yield* cliente(primero)).toContain("!")
+          const recibido = [yield* cliente(segundo), yield* cliente(tercero)]
+          yield* asentar(session.id)
+          const llamadas = yield* llm.calls
+          expect(recibido).toEqual(llamadas === 2 ? ["dos", "dos"] : ["dos", "tres"])
+          expect(llamadas === 2 || llamadas === 3).toBe(true)
+          // La última petición ya llevaba los dos pedidos y cada uno consta una sola vez en el historial.
+          const ultima = JSON.stringify((yield* llm.inputs).at(-1))
+          for (const texto of ["SEGUNDO", "TERCERO"]) expect(ultima.split(`"${texto}`)).toHaveLength(2)
+          const guardados = yield* mensajes(session.id)
+          expect(guardados.filter((m) => m.info.role === "user")).toHaveLength(3)
+          expect(guardados.filter((m) => m.info.role === "assistant" && !m.info.error)).toHaveLength(llamadas - 1)
+          expect(yield* turnos.pending(session.id)).toEqual([])
+        }),
+      { git: true },
+      30_000,
+    )
+
   it.instance(
     "cada sesión contesta los suyos",
     () =>
