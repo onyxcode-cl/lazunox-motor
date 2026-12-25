@@ -1257,8 +1257,8 @@ const layer = Layer.effect(
 
     const enOrden = PedidoGuardado.cola()
     /**
-     * Detenciones que había al llegar cada pedido que aún no se contestó. Un reenvío hereda las del original: si la persona lo detuvo
-     * entretanto, sigue detenido.
+     * Detenciones que había al llegar cada pedido con id del cliente que aún no se contestó. Un reenvío hereda las del original: si la
+     * persona lo detuvo entretanto, sigue detenido.
      */
     const llegadas = new Map<MessageID, number>()
     const DETENIDO = -1
@@ -1275,6 +1275,7 @@ const layer = Layer.effect(
         .pipe(
           Effect.ensuring(
             Effect.gen(function* () {
+              if (!llegadas.has(messageID)) return
               if ((yield* state.stops(sessionID, lastAssistant(sessionID))) > stops) {
                 llegadas.set(messageID, DETENIDO)
                 return
@@ -1300,8 +1301,12 @@ const layer = Layer.effect(
       const historial = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
       const mensaje = historial.find((m) => m.info.id === messageID)
       if (!mensaje) return
-      if (PedidoGuardado.pendientes(historial).some((m) => m.info.id === messageID))
-        return { mensaje, turno: responder(sessionID, messageID, true, llegadas.get(messageID) ?? stops) }
+      if (PedidoGuardado.pendientes(historial).some((m) => m.info.id === messageID)) {
+        const llegada = llegadas.get(messageID) ?? stops
+        llegadas.set(messageID, llegada)
+        return { mensaje, turno: responder(sessionID, messageID, true, llegada) }
+      }
+      llegadas.delete(messageID)
       const respuesta = historial.findLast((m) => m.info.role === "assistant" && m.info.parentID === messageID)
       return { mensaje, turno: Effect.succeed(respuesta ?? mensaje) }
     })
@@ -1326,7 +1331,8 @@ const layer = Layer.effect(
           return otro || (yield* Effect.die(PedidoGuardado.idOcupado()))
         }
         if (input.noReply === true) return { mensaje, turno: Effect.succeed(mensaje) }
-        llegadas.set(mensaje.info.id, stops)
+        // Sin id del cliente no hay reenvío posible que recordar.
+        if (input.messageID) llegadas.set(input.messageID, stops)
         return {
           mensaje,
           turno: Effect.andThen(

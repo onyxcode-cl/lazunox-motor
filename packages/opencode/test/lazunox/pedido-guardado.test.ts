@@ -259,6 +259,7 @@ it.instance(
       yield* prompt.cancel(id)
       yield* admitido.turno
       yield* prompt.prompt(envio)
+      yield* prompt.prompt(envio)
       expect(yield* llm.calls).toBe(0)
       expect(PedidoGuardado.pendientes(yield* mensajes())).toHaveLength(1)
 
