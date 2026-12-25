@@ -2325,6 +2325,30 @@ it.instance("shell rejects with BusyError when loop running", () =>
 )
 
 unixNoLLMServer(
+  "shell run by the person keeps the end of a huge output within the tool limits",
+  () =>
+    Effect.gen(function* () {
+      const { prompt, chat } = yield* boot()
+      const result = yield* prompt.shell({
+        sessionID: chat.id,
+        agent: "build",
+        command: "i=0; while [ $i -lt 9000 ]; do echo \"línea 界 $i\"; i=$((i+1)); done; printf fin",
+      })
+      const tool = completedTool(result.parts)
+      if (!tool) throw new Error("expected completed tool")
+      expect(tool.state.output).toEndWith("línea 界 8999\nfin")
+      expect(tool.state.output).toContain("truncated")
+      expect(Buffer.byteLength(tool.state.output)).toBeLessThan(31_000)
+      expect(Buffer.byteLength(String(tool.state.metadata.output))).toBeLessThan(31_000)
+      expect(tool.state.output + tool.state.metadata.output).not.toContain("\uFFFD")
+      const file = tool.state.output.match(/\S+\/tool_\w+/)?.[0]
+      const full = yield* Effect.promise(() => Bun.file(file!).text())
+      expect(full.split("\n")).toHaveLength(9001)
+    }),
+  30_000,
+)
+
+unixNoLLMServer(
   "shell captures stdout and stderr in completed tool output",
   () =>
     Effect.gen(function* () {

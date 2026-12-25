@@ -246,7 +246,7 @@ function pathArgs(list: Part[], ps: boolean, cmd = false) {
   return out
 }
 
-function preview(text: string) {
+export function preview(text: string) {
   const final = finalUtf8(text, MAX_METADATA_BYTES)
   return final.length < text.length ? MARCA_RECORTE + final : text
 }
@@ -255,7 +255,7 @@ function preview(text: string) {
  * Lo mismo que `handle.all`, pero cada canal con su decodificador: con uno compartido, un trozo de stderr que llega entre
  * los bytes de un carácter de stdout lo estropeaba.
  */
-function decodeOutput(handle: ChildProcessHandle) {
+export function decodeOutput(handle: ChildProcessHandle) {
   return Stream.merge(Stream.decodeText(handle.stdout), Stream.decodeText(handle.stderr))
 }
 

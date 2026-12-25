@@ -43,6 +43,7 @@ import { SessionStatus } from "./status"
 import { LLM } from "./llm"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellID } from "@/tool/shell/id"
+import { decodeOutput, preview } from "@/tool/shell"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
@@ -618,13 +619,16 @@ const layer = Layer.effect(
           const sh = Shell.preferred(cfg.shell)
           const args = Shell.args(sh, input.command, cwd)
           let output = ""
+          let vista = ""
           let aborted = false
 
           const finish = Effect.uninterruptible(
             Effect.gen(function* () {
-              if (aborted) {
-                output += "\n\n" + ["<metadata>", "User aborted the command", "</metadata>"].join("\n")
-              }
+              // Los topes de la herramienta: lo que lanza la persona también va al modelo. El texto entero queda en un archivo.
+              const recorte = yield* truncate.output(output, { tool: ShellID.ToolID, direction: "tail" })
+              const nota = aborted
+                ? "\n\n" + ["<metadata>", "User aborted the command", "</metadata>"].join("\n")
+                : ""
               const completed = Date.now()
               if (!msg.time.completed) {
                 msg.time.completed = completed
@@ -636,8 +640,8 @@ const layer = Layer.effect(
                   time: { ...part.state.time, end: completed },
                   input: part.state.input,
                   title: "",
-                  metadata: { output },
-                  output,
+                  metadata: { output: vista + nota },
+                  output: recorte.content + nota,
                 }
                 yield* sessions.updatePart(part)
               }
@@ -659,11 +663,12 @@ const layer = Layer.effect(
                 forceKillAfter: "3 seconds",
               })
               const handle = yield* spawner.spawn(cmd)
-              yield* Stream.runForEach(Stream.decodeText(handle.all), (chunk) =>
+              yield* Stream.runForEach(decodeOutput(handle), (chunk) =>
                 Effect.gen(function* () {
                   output += chunk
+                  vista = preview(output)
                   if (part.state.status === "running") {
-                    part.state.metadata = { output }
+                    part.state.metadata = { output: vista }
                     yield* sessions.updatePart(part)
                   }
                 }),
