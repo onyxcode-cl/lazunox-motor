@@ -100,6 +100,27 @@ describe("retomar lo detenido", () => {
     }),
   )
 
+  it.instance("también en una copia de la conversación, entera o cortada antes de retomarlo", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.detenido(id, A)
+      yield* x.hecho(id, "continúa")
+      const sigue = (yield* mensaje(x, id, "continúa")).info.id
+      const entera = (yield* x.sessions.fork({ sessionID: id })).id
+      yield* x.hecho(entera, "Otra cosa.")
+      expect(yield* ultimo(x)).toContain("ORDEN-ALFA")
+      yield* x.revert.revert({ sessionID: entera, messageID: (yield* mensaje(x, entera, "continúa")).info.id })
+      yield* x.hecho(entera, B)
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      const cortada = (yield* x.sessions.fork({ sessionID: id, messageID: sigue })).id
+      yield* x.hecho(cortada, B)
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      yield* x.hecho(id, "Otra cosa.")
+      expect(yield* ultimo(x)).toContain("ORDEN-ALFA")
+    }),
+  )
+
   it.instance("una nota de un trabajo de fondo en medio no lo impide", () =>
     Effect.gen(function* () {
       const x = yield* montar()

@@ -1,3 +1,4 @@
+import { Detenido } from "./detenido"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Slug } from "@opencode-ai/core/util/slug"
@@ -750,9 +751,13 @@ const layer: Layer.Layer<
       const copiar = hija ? hija.seleccionar(cortados) : cortados
       let ultimoUsuario: MessageID | undefined
 
+      // Todos antes de copiar: un pedido detenido apunta al mensaje posterior que lo retomó.
+      for (const msg of copiar) idMap.set(msg.info.id, MessageID.ascending())
+      const originales = new Set<string>(msgs.map((m) => m.info.id))
+      const trasladar = (id: string) => (originales.has(id) ? idMap.get(id) : id)
+
       for (const msg of copiar) {
-        const newID = MessageID.ascending()
-        idMap.set(msg.info.id, newID)
+        const newID = idMap.get(msg.info.id)!
         if (msg.info.role === "user") ultimoUsuario = newID
 
         const parentID =
@@ -768,7 +773,7 @@ const layer: Layer.Layer<
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
-            ...part,
+            ...Detenido.trasladada(part, trasladar),
             id: PartID.ascending(),
             messageID: cloned.id,
             sessionID: session.id,

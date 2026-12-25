@@ -164,6 +164,13 @@ function sinCitas(p: SessionV1.TextPart, pedidos: readonly string[], redactar: R
 const sinPendientes = (texto: string) =>
   texto.replace(/^## (?:Pedido en curso|Lista de tareas)\n[\s\S]*?(?=^## |^<\/contexto-vigente>)/gm, "")
 
+/** La marca, en una copia de la conversación. Si el mensaje que lo retomó no se copió, allí sigue detenido. */
+export function trasladada(p: Parte, id: (id: string) => string | undefined): Parte {
+  const d = datos({ parts: [p] })
+  if (p.type !== "text" || !d?.retomado) return p
+  return { ...p, metadata: { ...p.metadata, [MARCA]: { ...d, retomado: id(d.retomado) } } }
+}
+
 /** El mensaje tal como lo lee el modelo. Lo que no está detenido vuelve intacto, el mismo objeto. */
 export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.WithParts {
   const d = vigente(m)
