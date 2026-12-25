@@ -1,3 +1,4 @@
+import { Detenido } from "../session/detenido"
 import { Effect } from "effect"
 import { neutralizar } from "./neutralizar"
 import { activoParaElModelo, sanitizar } from "@opencode-ai/core/sanitizar"
@@ -135,8 +136,8 @@ export const stoppedAfter = (sessionID: string, since: number) => {
   return at !== undefined && at >= since
 }
 
-/** Manda el aviso con el agente actual de la sesión. Nunca falla ni bloquea al llamador. `since`: cuándo se lanzó el trabajo. */
-export const send = (ops: WakeOps, input: { sessionID: any; agent: string; text: string; what: string; since?: number }) =>
+/** Manda el aviso con el agente actual de la sesión. Nunca falla ni bloquea al llamador. `since`: cuándo se lanzó el trabajo. `orden`: pide trabajar, no trae un resultado. */
+export const send = (ops: WakeOps, input: { sessionID: any; agent: string; text: string; what: string; since?: number; orden?: boolean }) =>
   Effect.gen(function* () {
     if (input.since !== undefined && stoppedAfter(String(input.sessionID), input.since)) {
       yield* Effect.logInfo(`lazunox-wake: aviso omitido, la sesión se detuvo después de lanzar el trabajo (${input.what})`)
@@ -150,7 +151,14 @@ export const send = (ops: WakeOps, input: { sessionID: any; agent: string; text:
       ops.prompt({
         sessionID: input.sessionID,
         agent: input.agent,
-        parts: [{ type: "text", synthetic: true, text: input.text }],
+        parts: [
+          {
+            type: "text",
+            synthetic: true,
+            text: input.text,
+            ...(input.orden ? { metadata: { [Detenido.SIGUE]: true } } : {}),
+          },
+        ],
       }),
     ).pipe(Effect.ignore, Effect.forkDetach)
   })

@@ -262,6 +262,11 @@ const layer = Layer.effect(
       return corte === undefined ? [] : yield* detenidos.marcar(marca, corte)
     })
 
+    const copiarDetenidos = (pedidos: readonly SessionV1.Info[]) =>
+      detenidos.copiar(pedidos).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("no se pudo copiar el pedido detenido", { cause })),
+      )
+
     /** Guarda la parada por su cuenta y con insistencia: no puede fallar para quien detiene. Mientras falte, los avisos esperan. */
     const guardarParada = (marca: Parada.Marca) =>
       db
@@ -275,11 +280,7 @@ const layer = Layer.effect(
           Effect.retry(Schedule.exponential("500 millis", 3).pipe(Schedule.either(Schedule.spaced("30 seconds")))),
           // Solo si se logró: si el motor se cierra antes, la copia en disco la anota al volver a abrir.
           Effect.tap(() => Effect.sync(() => enCurso.anotada(marca))),
-          Effect.tap((pedidos) =>
-            detenidos.copiar(pedidos).pipe(
-              Effect.catchCause((cause) => Effect.logWarning("no se pudo copiar el pedido detenido", { sessionID: marca.sessionID, cause })),
-            ),
-          ),
+          Effect.tap(copiarDetenidos),
           Effect.forkIn(scope, { startImmediately: true }),
         )
 
@@ -651,7 +652,7 @@ const layer = Layer.effect(
         type: "text",
         text: "Summarize the task tool output above and continue with your task.",
         synthetic: true,
-        ...(freeOnly ? { metadata: SoloGratis.marca } : {}),
+        metadata: { [Detenido.SIGUE]: true, ...(freeOnly ? SoloGratis.marca : {}) },
       } satisfies SessionV1.TextPart)
     })
 
@@ -1329,7 +1330,16 @@ const layer = Layer.effect(
       // Lazunox: tras «restaurar solo el código» el modelo recibe UNA vez la lista de archivos que cambiaron de estado.
       const nota = yield* revert.consumirNota(input.sessionID)
       if (nota)
-        parts.push(assign({ messageID: info.id, sessionID: input.sessionID, type: "text", text: nota, synthetic: true }))
+        parts.push(
+          assign({
+            messageID: info.id,
+            sessionID: input.sessionID,
+            type: "text",
+            text: nota,
+            synthetic: true,
+            metadata: { [Detenido.ESTADO]: true },
+          }),
+        )
       const permission = Object.entries(input.tools ?? {}).map(
         ([tool, enabled]): PermissionV1.Rule => ({ permission: tool, action: enabled ? "allow" : "deny", pattern: "*" }),
       )
@@ -1344,6 +1354,7 @@ const layer = Layer.effect(
             Effect.gen(function* () {
               // Un reenvío simultáneo pudo guardarlo mientras se preparaba este.
               if (input.messageID && (yield* mensajeGuardado(input.messageID))) return
+              yield* detenidos.deshacerRetomados(input.sessionID)
               // Lo que se detuvo antes de escribir este deja de ser una orden antes de que el modelo lea los dos juntos.
               for (const marca of enCurso.sinAnotar(input.sessionID)) {
                 const corte = yield* Parada.corteDe(db, marca)
@@ -1390,7 +1401,7 @@ const layer = Layer.effect(
               if (pedido.detenido) {
                 yield* Parada.cortar(db, input.sessionID, guardado.time.created)
                 if (!guardado.noReply)
-                  yield* sessions.updatePart(assign({ messageID: info.id, sessionID: input.sessionID, ...Detenido.marca({ tipo: "pedido", hora: Date.now() }) }))
+                  yield* sessions.updatePart(assign({ messageID: info.id, sessionID: input.sessionID, ...Detenido.marca({ tipo: "pedido", hora: pedido.hora ?? Date.now() }) }))
                 return guardado
               }
               const escrito = parts.filter((p) => !("synthetic" in p && p.synthetic))
@@ -1419,6 +1430,7 @@ const layer = Layer.effect(
             nota && !(Exit.isSuccess(exit) && exit.value) ? revert.guardarNota(input.sessionID, nota) : Effect.void,
           ),
         )
+      if (guardado && pedido.detenido && !guardado.noReply) yield* copiarDetenidos([guardado]).pipe(Effect.forkIn(scope))
 
       return guardado && { info: guardado, parts }
     }, Effect.scoped)

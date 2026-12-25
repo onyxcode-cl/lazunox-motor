@@ -3,6 +3,7 @@ import { sanitizar } from "@opencode-ai/core/sanitizar"
 import type { ModelMessage } from "ai"
 import { Condiciones } from "./condiciones"
 import { Consigna } from "./consigna"
+import { Continuidad } from "./continuidad"
 import { Detenido } from "./detenido"
 import { Vinculos } from "./vinculos"
 
@@ -222,7 +223,7 @@ export function seleccionar(
     })),
     ...nuevos.flatMap((m) => {
       const texto = humano(m)
-      return texto ? [{ texto: sanitizar(texto), faltan: 0, dudosa: false, de: String(m.info.id) }] : []
+      return texto ? [{ texto: sanitizar(texto), faltan: 0, dudosa: false, de: Continuidad.identidad(m) }] : []
     }),
   ]
   // Un pedido repetido («continúa», la misma pregunta) vale por el último: sus copias ocupaban el espacio de las correcciones.

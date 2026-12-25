@@ -233,7 +233,7 @@ describe("lo que lee el modelo", () => {
     const partes = [texto(A), { type: "file", mime: "image/png", filename: "a.png", url: "data:," }]
     const m = mensaje("user", [...partes, Detenido.marca({ tipo: "pedido" })])
     expect(JSON.stringify(ver(m))).not.toMatch(/ORDEN-ALFA|image\/png/)
-    const vuelto = mensaje("user", [...partes, Detenido.marca({ tipo: "pedido", retomado: true })])
+    const vuelto = mensaje("user", [...partes, Detenido.marca({ tipo: "pedido", retomado: "m2" })])
     expect(Detenido.vista(vuelto, () => "")).toBe(vuelto)
   })
 

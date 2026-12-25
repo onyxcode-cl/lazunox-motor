@@ -2,6 +2,8 @@
 // Apagado por defecto: `LAZUNOX_AYUDANTE_HEREDADO=1`. Lo copiado es DATO: no cambia permisos (los fija `permisoDeHija`, intersección con el
 // padre de 2A + tope del modo plan), no trae permisos pendientes, trabajos vivos ni el estado de `revert`, y se acota por tamaño.
 // Este módulo no tiene dependencias del motor: solo decide QUÉ mensajes y partes viajan a la sesión hija.
+import { Detenido } from "./detenido"
+import { RecorteResumen } from "./recorte-resumen"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 
 export const ENV = "LAZUNOX_AYUDANTE_HEREDADO"
@@ -52,7 +54,9 @@ export const tamanoMensaje = (msg: SessionV1.WithParts) => msg.parts.reduce((n, 
  */
 export function seleccionar(msgs: ReadonlyArray<SessionV1.WithParts>, maxBytes: number) {
   const limpios: SessionV1.WithParts[] = []
-  for (const m of msgs) {
+  for (const guardado of msgs) {
+    // El ayudante lee lo mismo que leería el modelo: un pedido detenido no le llega como orden.
+    const m = Detenido.vista(guardado, RecorteResumen.redactar)
     const parts = m.parts.filter((p) => !esInterna(p as { metadata?: Record<string, unknown> }))
     if (parts.length > 0) limpios.push({ ...m, parts })
   }

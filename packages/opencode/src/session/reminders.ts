@@ -1,3 +1,4 @@
+import { Detenido } from "./detenido"
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect, Schema } from "effect"
@@ -211,6 +212,7 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
         ? `${BUILD_SWITCH}\n\nA plan file exists at ${plan}. You should execute on the plan defined within it`
         : BUILD_SWITCH,
       synthetic: true,
+      metadata: { [Detenido.ESTADO]: true },
     })
     userMessage.parts.push(part)
     return input.messages
@@ -233,6 +235,7 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
         : `No plan file exists yet. You should create your plan at ${plan} using the write tool.`,
     ),
     synthetic: true,
+    metadata: { [Detenido.ESTADO]: true },
   })
   userMessage.parts.push(part)
   return input.messages

@@ -1,5 +1,6 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect, Option } from "effect"
+import { Detenido } from "./detenido"
 import type { Session } from "./session"
 
 export const marca = { lazunox_free_only: true } as const
@@ -16,6 +17,8 @@ export function marcado(parts: readonly { type: string; metadata?: Record<string
 function limite(msg: SessionV1.WithParts) {
   if (msg.info.role !== "user") return
   if (marcado(msg.parts)) return true
+  // Lo escribió la persona aunque el modelo ya no lea su texto: la elección que hizo entonces era suya.
+  if (Detenido.es(msg)) return false
   if (msg.parts.some((part) => part.type !== "compaction" && (part.type !== "text" || !part.synthetic))) return false
 }
 

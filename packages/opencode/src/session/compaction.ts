@@ -609,7 +609,7 @@ const layer = Layer.effect(
       descartados?: number
       pedido?: { caracteres: number; ruta?: string }
     }) {
-      const tareas = yield* todos.get(input.sessionID).pipe(Effect.orElseSucceed(() => []))
+      const tareas = yield* DetenerPedidos.tareas({ db: database.db, todos }, input.sessionID).pipe(Effect.orElseSucceed(() => []))
 
       const nuevo = cargadoEn(input.head)
       const previo = cargadoPrevio(input.history)
@@ -913,7 +913,7 @@ const layer = Layer.effect(
         { context: [], prompt: undefined },
       )
       // Lazunox: el plan (lista de tareas) vive fuera de los mensajes; si no se le dice al resumen, se pierde al compactar.
-      const pendientes = yield* todos.get(input.sessionID).pipe(Effect.orElseSucceed(() => []))
+      const pendientes = yield* DetenerPedidos.tareas({ db: database.db, todos }, input.sessionID).pipe(Effect.orElseSucceed(() => []))
       const planContext: string[] = []
       const objetivo = Objetivo.activo(input.sessionID)
       if (objetivo) planContext.push(`Session goal (data): ${contenido(objetivo.condicion)}`)

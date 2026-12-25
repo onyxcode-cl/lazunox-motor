@@ -1,3 +1,4 @@
+import { Detenido } from "../session/detenido"
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect, Schema } from "effect"
@@ -49,7 +50,7 @@ export const cambiarDeAgente = Effect.fn("Plan.cambiarDeAgente")(function* (
     type: "text",
     text,
     synthetic: true,
-    ...(gratis ? { metadata: { ...SoloGratis.marca } } : {}),
+    metadata: { [Detenido.SIGUE]: true, ...(gratis ? SoloGratis.marca : {}) },
   } satisfies SessionV1.TextPart)
 })
 

@@ -45,7 +45,7 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
   return { accion: "continuar", user, assistant, finished, tasks } as const
 }
 
-function interrumpida(part: SessionV1.ToolPart) {
+export function interrumpida(part: SessionV1.ToolPart) {
   // cleanup() marca así las llamadas abandonadas tras reintentos o cancelaciones. No requieren otra petición.
   return part.state.status === "error" && part.state.metadata?.interrupted === true
 }

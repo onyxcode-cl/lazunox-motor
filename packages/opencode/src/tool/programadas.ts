@@ -83,6 +83,7 @@ export const paso = Effect.fn("Programadas.paso")(function* (directorio: string,
       agent: agente && "agent" in agente && typeof agente.agent === "string" ? agente.agent : info.agent,
       text: Programadas.textoDisparo(v.tarea, ahora),
       what: `tarea programada ${v.tarea.id}`,
+      orden: true,
     })
   }
 })

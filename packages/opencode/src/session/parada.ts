@@ -15,6 +15,8 @@ type DB = Database.Interface["db"]
 /** Un pedido que llegó y cuyo turno no terminó. `detenido`: la persona pulsó Detener después de que llegara. */
 export interface EnCurso {
   detenido: boolean
+  /** Cuándo pulsó Detener. */
+  hora?: number
   guardado?: MessageID
 }
 
@@ -63,8 +65,12 @@ export function registro() {
       for (const marca of marcas) if (marca.sessionID === sessionID) marca.posteriores.add(messageID)
     },
     detener: (sessionID: SessionID) => {
-      for (const pedido of de(sessionID)) pedido.detenido = true
-      return marcar(sessionID)
+      const marca = marcar(sessionID)
+      for (const pedido of de(sessionID)) {
+        pedido.detenido = true
+        pedido.hora = marca.hora
+      }
+      return marca
     },
     marcar,
     /** Las que dejó sin anotar un motor que se cerró. */

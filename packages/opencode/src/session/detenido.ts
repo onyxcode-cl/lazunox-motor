@@ -1,4 +1,5 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { VistazoCarpeta } from "./vistazo-carpeta"
 
 /**
  * Un pedido que la persona detuvo sigue en el historial que ella ve, pero deja de ser una orden. Al anotar la parada, cada mensaje de ese turno
@@ -9,10 +10,13 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 export const MARCA = "lazunox_detenido"
 
 export interface Datos {
-  /** `pedido`: lo escribió la persona. `aviso`: lo puso el motor para seguir con él. `resumen`: se hizo a mitad de ese turno. */
-  readonly tipo: "pedido" | "aviso" | "resumen"
-  /** La persona pidió continuarlo: vuelve a valer tal como lo escribió. */
-  readonly retomado?: boolean
+  /**
+   * `pedido`: lo escribió la persona. `aviso`: lo puso el motor para seguir trabajando. `resumen`: se hizo a mitad de ese turno.
+   * `respuesta`: el modelo dejó en ella la lista de tareas o el encargo a un ayudante, que repiten la orden.
+   */
+  readonly tipo: "pedido" | "aviso" | "resumen" | "respuesta"
+  /** Mensaje con el que la persona pidió continuarlo: vuelve a valer tal como lo escribió, mientras ese mensaje exista. */
+  readonly retomado?: string
   /** Copia de lo escrito, por si un mensaje posterior se apoya en ello. Solo si el agente puede leerla. */
   readonly ruta?: string
   /** Tareas que quedaron a medias, para devolverlas a su estado si se retoma. */
@@ -71,6 +75,42 @@ function nota(d: Datos, adjuntos: boolean) {
   )
 }
 
+const NOTA_AVISO =
+  "[Nota del motor: aquí el trabajo siguió sin un mensaje nuevo de la persona, y la persona lo detuvo. No sigas con él.]"
+
+/**
+ * Avisos del motor que informan del estado (archivos, instrucciones, modo) y se guardan dentro del mensaje que estuviera en curso. No son parte
+ * del pedido y no se repiten: sin ellos el modelo trabajaría con reglas viejas.
+ */
+export const ESTADO = "lazunoxEstado"
+const ESTADOS = [ESTADO, "lazunox_instrucciones_diff", "lazunox_avisos_cambios", VistazoCarpeta.MARCA]
+const deEstado = (p: Parte) =>
+  p.type === "text" && !!p.synthetic && ESTADOS.some((clave) => p.metadata?.[clave] !== undefined)
+
+/** Metadato de los mensajes con los que el motor ordena trabajar por su cuenta: una tarea programada, un plan aprobado, un cambio de agente. */
+export const SIGUE = "lazunoxSigue"
+
+const ENCARGO = "[Encargo de un pedido que la persona detuvo]"
+const LISTA = "[Lista de tareas de un pedido que la persona detuvo. Está anulada.]"
+
+/** Párrafo que `SessionReminders` y `completeWrittenTask` pegan al resultado de otra herramienta, con el texto de las tareas. */
+const PLAN_PEGADO = /\n\nPlan: (?:si|marqué) «[^\n]*$/
+
+/** Las llamadas que solo repiten la orden: su lista de tareas y lo que se le encargó a un ayudante. Lo demás son hechos y se queda. */
+function sinOrden(p: Parte): Parte {
+  if (p.type !== "tool") return p
+  if (p.tool === "todowrite") {
+    const state = { ...p.state, input: { todos: [] } }
+    return { ...p, state: state.status === "completed" ? { ...state, output: LISTA } : state }
+  }
+  const estado =
+    p.state.status === "completed" ? { ...p.state, output: p.state.output.replace(PLAN_PEGADO, "") } : p.state
+  return { ...p, state: p.tool === "task" ? { ...estado, input: { ...estado.input, prompt: ENCARGO } } : estado }
+}
+export const repiteOrden = (p: Parte) =>
+  p.type === "tool" &&
+  (p.tool === "todowrite" || p.tool === "task" || (p.state.status === "completed" && PLAN_PEGADO.test(p.state.output)))
+
 const NOTA_RESUMEN =
   "[Nota del motor: el resumen de esta parte se hizo a mitad de un pedido que la persona detuvo después. Ese pedido está anulado. Lo que sigue se armó con lo guardado: lo anterior a ese pedido y lo que se alcanzó a ejecutar.]"
 
@@ -123,19 +163,22 @@ export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.Wit
   if (!d) return m
   const propia = parte(m)!
   // El límite «solo gratis» y las demás marcas invisibles del mensaje siguen valiendo.
-  const invisibles = m.parts.filter((p) => p.type === "text" && p.ignored)
-  if (d.tipo === "aviso") return { ...m, parts: invisibles }
-  if (d.tipo === "pedido")
+  const invisibles = m.parts.filter((p) => (p.type === "text" && p.ignored) || deEstado(p))
+  if (d.tipo === "respuesta") return { ...m, parts: m.parts.map(sinOrden) }
+  if (d.tipo === "aviso" || d.tipo === "pedido")
     return {
       ...m,
       parts: [
         {
           ...propia,
           ignored: false,
-          text: nota(
-            d,
-            m.parts.some((p) => p.type === "file"),
-          ),
+          text:
+            d.tipo === "aviso"
+              ? NOTA_AVISO
+              : nota(
+                  d,
+                  m.parts.some((p) => p.type === "file"),
+                ),
         },
         ...invisibles.filter((p) => p !== propia),
       ],

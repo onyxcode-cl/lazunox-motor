@@ -32,7 +32,7 @@ type Parte = {
   ignored?: boolean
   tool?: string
   metadata?: Record<string, unknown>
-  state?: { status?: string; input?: unknown }
+  state?: { status?: string; input?: unknown; output?: unknown }
 }
 type Mensaje = { info: { role: string }; parts: ReadonlyArray<Parte> }
 type Tarea = { content: string; status: string }
@@ -233,6 +233,7 @@ function sinAvance(texto: string) {
 
 const MAX_HECHAS = 60
 const MAX_TEXTO_HECHO = 8_000
+const MAX_RESULTADO = 300
 
 /**
  * Lo que ocupa el lugar de un resumen hecho a mitad de un pedido que la persona detuvo. Sale de lo guardado y no de lo que escribió el modelo:
@@ -246,10 +247,16 @@ export function sinPedido(input: { messages: ReadonlyArray<Mensaje>; detenidos: 
     const texto = m.info.role === "user" ? textoPersona(m) : textoAsistente(m)
     return texto ? [`- ${m.info.role === "user" ? "Persona" : "Asistente"}: ${plano(enLinea(texto, MAX_PEDIDO))}`] : []
   })
-  const hechas = accionesRecientes(
-    input.messages.map((m) => ({ ...m, parts: m.parts.filter((p) => p.type === "tool" && p.state?.status === "completed") })),
-    MAX_HECHAS,
-  )
+  // Con su resultado: el resumen del modelo, que lo contaba, ya no se usa.
+  const hechas = input.messages
+    .flatMap((m) => m.parts.map((p) => ({ info: m.info, parts: [p] })))
+    .filter(({ parts: [p] }) => p?.type === "tool" && p.state?.status === "completed" && p.tool !== "todowrite")
+    .slice(-MAX_HECHAS)
+    .flatMap((m) => {
+      const salida = m.parts[0]!.state?.output
+      const resultado = typeof salida === "string" && salida.trim() ? ` → ${enLinea(salida.trim(), MAX_RESULTADO)}` : ""
+      return accionesRecientes([m]).map((accion) => accion + resultado)
+    })
   const archivos = archivosTocados(input.messages).slice(-MAX_ARCHIVOS)
   const seccion = (titulo: string, lineas: readonly string[], max: number) => {
     let libre = max
