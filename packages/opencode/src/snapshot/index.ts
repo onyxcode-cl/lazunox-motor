@@ -53,6 +53,13 @@ const limit = 2 * 1024 * 1024
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
 const quote = [...cfg, "-c", "core.quotepath=false"]
+/** Lazunox: sin acabar en este tiempo se anota. Detener y cada paso del turno esperan a la instantánea y nada decía a qué esperaban. */
+const AVISO_LENTO_MS = 2_000
+/** Solo el nombre de la orden: los argumentos llevan rutas de la persona. */
+const operacion = (cmd: string[]) =>
+  cmd.find((x) =>
+    /^(add|cat-file|check-ignore|config|diff|diff-files|gc|init|log|ls-files|ls-tree|rev-parse|rm|write-tree)$/.test(x),
+  ) ?? "otra"
 interface GitResult {
   readonly code: ChildProcessSpawner.ExitCode
   readonly text: string
@@ -122,6 +129,17 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
     const appProcess = yield* AppProcess.Service
     const config = yield* Config.Service
     const locks = new Map<string, Semaphore.Semaphore>()
+    const anotar = Effect.runForkWith(yield* Effect.context())
+
+    // Un temporizador y no una carrera de fibras: esto también corre al detener, donde nada se puede interrumpir.
+    const avisarSiTarda = <A, E, R>(cmd: string[], fx: Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        const reloj = setTimeout(
+          () => anotar(Effect.logWarning("snapshot git still running", { operation: operacion(cmd), ms: AVISO_LENTO_MS })),
+          AVISO_LENTO_MS,
+        )
+        return fx.pipe(Effect.ensuring(Effect.sync(() => clearTimeout(reloj))))
+      })
 
     const lock = (key: string) => {
       const hit = locks.get(key)
@@ -162,9 +180,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         const git = Effect.fnUntraced(
           function* (cmd: string[], opts?: { cwd?: string; env?: Record<string, string>; stdin?: string }) {
             const c = comando(cmd, opts?.env)
-            const result = yield* appProcess.run(
-              ChildProcess.make("git", c.args, { cwd: opts?.cwd, env: c.env, extendEnv: false }),
-              { stdin: opts?.stdin },
+            const result = yield* avisarSiTarda(
+              cmd,
+              appProcess.run(ChildProcess.make("git", c.args, { cwd: opts?.cwd, env: c.env, extendEnv: false }), {
+                stdin: opts?.stdin,
+              }),
             )
             return {
               code: ChildProcessSpawner.ExitCode(result.exitCode),

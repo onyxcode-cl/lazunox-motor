@@ -208,9 +208,12 @@ it.instance(
       yield* recogida.llegada
       gancho.cierre = Effect.void
       const posterior = yield* enviar(s.id, "TERCERO")
-      // No empieza hasta que el turno detenido termina de recoger.
-      expect(yield* s.peticiones).toBe(1)
+      // No empieza hasta que el turno detenido termina de recoger. Se le da tiempo de sobra y se suelta antes de comprobarlo: si fallara
+      // con la recogida retenida, la prueba no podría desmontarse y se vería como una espera agotada.
+      yield* Effect.sleep(500)
+      const antes = yield* s.peticiones
       yield* recogida.abrir
+      expect(antes).toBe(1)
       yield* Fiber.join(detener)
       yield* Fiber.join(turno)
       yield* Fiber.join(anterior)

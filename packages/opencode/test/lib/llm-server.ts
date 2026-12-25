@@ -47,6 +47,7 @@ type HttpError = {
   status: number
   body: unknown
   headers?: Record<string, string>
+  wait?: PromiseLike<unknown>
 }
 
 export type Item = Sse | HttpError
@@ -443,13 +444,15 @@ const reset = Effect.fn("TestLLMServer.reset")(function* (item: Sse) {
   return yield* Effect.never
 })
 
-function fail(item: HttpError) {
+const fail = Effect.fnUntraced(function* (item: HttpError) {
+  const wait = item.wait
+  if (wait) yield* Effect.promise(() => Promise.resolve(wait))
   return HttpServerResponse.text(JSON.stringify(item.body), {
     status: item.status,
     contentType: "application/json",
     headers: item.headers,
   })
-}
+})
 
 export class Reply {
   #head: unknown[] = [role()]
@@ -574,12 +577,18 @@ export function reply() {
   return new Reply()
 }
 
-export function httpError(status: number, body: unknown, headers?: Record<string, string>): Item {
+export function httpError(
+  status: number,
+  body: unknown,
+  headers?: Record<string, string>,
+  wait?: PromiseLike<unknown>,
+): Item {
   return {
     type: "http-error",
     status,
     body,
     headers,
+    wait,
   }
 }
 
@@ -694,7 +703,7 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
             list = [...list.slice(0, index), ...list.slice(index + 1)]
             hits = [...hits, current]
             yield* notify()
-            if (first.item.type !== "sse") return fail(first.item)
+            if (first.item.type !== "sse") return yield* fail(first.item)
             return send(mode === "responses" ? responses(first.item, modelFrom(body)) : first.item)
           }
           hits = [...hits, current]
@@ -713,7 +722,7 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         }
         hits = [...hits, current]
         yield* notify()
-        if (next.type !== "sse") return fail(next)
+        if (next.type !== "sse") return yield* fail(next)
         if (mode === "responses") return send(responses(next, modelFrom(body)))
         if (next.reset) {
           yield* reset(next)

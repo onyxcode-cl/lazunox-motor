@@ -89,8 +89,8 @@ type ToolCall = {
 interface ProcessorContext extends Input {
   toolcalls: Record<string, ToolCall>
   shouldBreak: boolean
-  // Lazunox: esperando para reintentar. Con una herramienta enviada no se reintenta, así que el paso no ha tocado archivos.
-  enEspera: boolean
+  // Lazunox: alguna herramienta llegó a ejecutarse. Se marca en la propia ejecución: su evento puede quedarse en la cola al detener.
+  ejecuto: boolean
   // Lazunox: el texto visible más largo de los intentos cortados. Solo se guarda si el paso acaba en error; si un reintento responde, lo sustituye.
   textoCortado: SessionV1.TextPart | undefined
   snapshot: string | undefined
@@ -143,7 +143,7 @@ const layer = Layer.effect(
         model: input.model,
         toolcalls: {},
         shouldBreak: false,
-        enEspera: false,
+        ejecuto: false,
         textoCortado: undefined,
         snapshot: initialSnapshot,
         blocked: false,
@@ -839,23 +839,6 @@ const layer = Layer.effect(
       })
 
       const cleanup = Effect.fn("SessionProcessor.cleanup")(function* () {
-        // Comparar la carpeta lanza varios procesos de git: cancelar una espera tardaba lo que tardaran, sin nada que encontrar.
-        if (ctx.enEspera && !(yield* enSegundoPlano())) ctx.snapshot = undefined
-        if (ctx.snapshot) {
-          const patch = yield* snapshot.patch(ctx.snapshot)
-          if (patch.files.length) {
-            yield* session.updatePart({
-              id: PartID.ascending(),
-              messageID: ctx.assistantMessage.id,
-              sessionID: ctx.sessionID,
-              type: "patch",
-              hash: patch.hash,
-              files: patch.files,
-            })
-          }
-          ctx.snapshot = undefined
-        }
-
         if (ctx.assistantMessage.error && largo(ctx.textoCortado) > largo(ctx.currentText))
           ctx.currentText = ctx.textoCortado
         ctx.textoCortado = undefined
@@ -906,6 +889,22 @@ const layer = Layer.effect(
         ctx.toolcalls = {}
         ctx.assistantMessage.time.completed = Date.now()
         yield* guardar()
+
+        // Lazunox: lo último, con todo lo recibido ya guardado. Comparar la carpeta lanza varios procesos de git y Detener los espera; con el
+        // equipo sin memoria tardaron minutos. Si no se ejecutó ninguna herramienta no hay cambios del asistente que buscar.
+        if (!ctx.ejecuto && !(yield* enSegundoPlano())) ctx.snapshot = undefined
+        if (!ctx.snapshot) return
+        const patch = yield* snapshot.patch(ctx.snapshot)
+        ctx.snapshot = undefined
+        if (!patch.files.length) return
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: ctx.assistantMessage.id,
+          sessionID: ctx.sessionID,
+          type: "patch",
+          hash: patch.hash,
+          files: patch.files,
+        })
       })
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
@@ -946,6 +945,14 @@ const layer = Layer.effect(
         })
         ctx.needsCompaction = false
         herramientas = streamInput.tools
+        for (const herramienta of Object.values(herramientas)) {
+          const ejecutar = herramienta.execute
+          if (!ejecutar) continue
+          herramienta.execute = (args, opciones) => {
+            ctx.ejecuto = true
+            return ejecutar(args, opciones)
+          }
+        }
         ctx.avisoPedido = yield* leerAvisoPedido()
         // Lazunox (7.18): huella de herramientas y sistema de esta petición, para explicar fallos de caché (solo en memoria).
         Uso.registrarHuella(
@@ -1048,7 +1055,6 @@ const layer = Layer.effect(
               : flujo
           const intento = (parar: (e: SessionRetry.Err) => boolean, vigilar: boolean) =>
             Effect.gen(function* () {
-              ctx.enEspera = false
               if (largo(ctx.currentText) > largo(ctx.textoCortado)) ctx.textoCortado = ctx.currentText
               ctx.currentText = undefined
               ctx.reasoningMap = {}
@@ -1130,16 +1136,14 @@ const layer = Layer.effect(
                   parse,
                   budget,
                   stop: (error) => herramientaEnviada || parar(error),
-                  set: (info) => {
-                    ctx.enEspera = true
-                    return status.set(ctx.sessionID, {
+                  set: (info) =>
+                    status.set(ctx.sessionID, {
                       type: "retry",
                       attempt: info.attempt,
                       message: info.message,
                       action: info.action,
                       next: info.next,
-                    })
-                  },
+                    }),
                 }),
               ),
               Effect.catch(recuperarCorte),

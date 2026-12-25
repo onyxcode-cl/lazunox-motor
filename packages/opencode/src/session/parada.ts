@@ -3,7 +3,7 @@
 //
 // Regla tomada de OpenCode v2.6.7 (MIT): `packages/core/src/session/doorbell.ts` y `inbox.ts` `admit`. Allí Detener silencia un timbre guardado en
 // la fila de la sesión y repetir una entrega ya admitida no vuelve a tocarlo. Aquí no hay bandeja: se guarda un punto de corte por sesión.
-import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, lt, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, SessionAvisoTable, SessionParadaTable, SessionTable } from "@opencode-ai/core/session/sql"
@@ -17,9 +17,19 @@ export interface EnCurso {
   guardado?: MessageID
 }
 
+/** Una detención que todavía no está en la base. */
+export interface Marca {
+  readonly sessionID: SessionID
+  readonly hora: number
+  /** Lo que se guardó después de pulsar Detener: es otro pedido y sigue en pie, aunque termine antes de que se anote la parada. */
+  readonly posteriores: Set<MessageID>
+}
+
 /** Lo que el motor recuerda en memoria mientras contesta. Tras un reinicio no hay ninguno en curso y manda lo guardado. */
 export function registro() {
   const sesiones = new Map<SessionID, Set<EnCurso>>()
+  const marcas = new Set<Marca>()
+  const de = (sessionID: SessionID) => [...(sesiones.get(sessionID) ?? [])]
   return {
     abrir: (sessionID: SessionID) => {
       const pedido: EnCurso = { detenido: false }
@@ -31,15 +41,30 @@ export function registro() {
       abiertos?.delete(pedido)
       if (abiertos?.size === 0) sesiones.delete(sessionID)
     },
-    de: (sessionID: SessionID) => [...(sesiones.get(sessionID) ?? [])],
+    de,
+    /** Se llama en la misma transacción que lo escribe. */
+    guardar: (sessionID: SessionID, pedido: EnCurso, messageID: MessageID) => {
+      pedido.guardado = messageID
+      if (pedido.detenido) return
+      for (const marca of marcas) if (marca.sessionID === sessionID) marca.posteriores.add(messageID)
+    },
+    detener: (sessionID: SessionID) => {
+      for (const pedido of de(sessionID)) pedido.detenido = true
+      const marca: Marca = { sessionID, hora: Date.now(), posteriores: new Set() }
+      marcas.add(marca)
+      return marca
+    },
+    anotada: (marca: Marca) => void marcas.delete(marca),
+    /** Sin sesión, cualquiera: detener una conversación detiene también a sus ayudantes. */
+    porAnotar: (sessionID?: SessionID) => [...marcas].some((marca) => !sessionID || marca.sessionID === sessionID),
   }
 }
 
 /** Detiene hasta `corte` incluido. Nunca retrocede: una parada anterior sigue valiendo. */
-export const cortar = (db: DB, sessionID: SessionID, corte: number) =>
+export const cortar = (db: DB, sessionID: SessionID, corte: number, hora = Date.now()) =>
   db
     .insert(SessionParadaTable)
-    .values({ session_id: sessionID, corte, hora: Date.now() })
+    .values({ session_id: sessionID, corte, hora })
     .onConflictDoUpdate({
       target: SessionParadaTable.session_id,
       set: { corte: sql`max(${SessionParadaTable.corte}, excluded.corte)`, hora: sql`max(${SessionParadaTable.hora}, excluded.hora)` },
@@ -50,23 +75,49 @@ export const cortar = (db: DB, sessionID: SessionID, corte: number) =>
 const leer = (db: DB, sessionID: SessionID) =>
   db.select().from(SessionParadaTable).where(eq(SessionParadaTable.session_id, sessionID)).get().pipe(Effect.orDie)
 
-/** Lo que la persona escriba después de detener tiene que quedar detrás del corte, aunque el reloj del equipo retroceda. */
-export const siguiente = (db: DB, sessionID: SessionID) =>
-  leer(db, sessionID).pipe(Effect.map((parada) => (parada ? parada.corte + 1 : 0)))
-
 const deUsuario = sql`json_extract(${MessageTable.data}, '$.role') = 'user'`
 
-/** Detiene todo lo que hay en la conversación menos `posteriores`, que llegó después de pulsar Detener. */
-export const detenerHastaAhora = Effect.fnUntraced(function* (db: DB, sessionID: SessionID, posteriores: MessageID[]) {
-  const ultimo = yield* db
+const ultimoPedido = (db: DB, sessionID: SessionID, antesDe?: number) =>
+  db
     .select({ created: MessageTable.time_created })
     .from(MessageTable)
-    .where(and(eq(MessageTable.session_id, sessionID), deUsuario, notInArray(MessageTable.id, posteriores)))
+    .where(
+      and(
+        eq(MessageTable.session_id, sessionID),
+        deUsuario,
+        antesDe === undefined ? undefined : lt(MessageTable.time_created, antesDe),
+      ),
+    )
     .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
     .limit(1)
     .get()
     .pipe(Effect.orDie)
-  if (ultimo) yield* cortar(db, sessionID, ultimo.created)
+
+/**
+ * Lo que la persona escriba después de detener tiene que quedar detrás del corte, aunque el reloj del equipo retroceda. `porAnotar`: el corte
+ * todavía no está en la base y será, como mucho, el último pedido que haya.
+ */
+export const siguiente = Effect.fnUntraced(function* (db: DB, sessionID: SessionID, porAnotar: boolean) {
+  const parada = yield* leer(db, sessionID)
+  const ultimo = porAnotar ? yield* ultimoPedido(db, sessionID) : undefined
+  return Math.max(parada?.corte ?? -1, ultimo?.created ?? -1) + 1
+})
+
+/** Detiene todo lo que había en la conversación al pulsar Detener. */
+export const detenerHastaAhora = Effect.fnUntraced(function* (db: DB, marca: Marca) {
+  const posterior =
+    marca.posteriores.size === 0
+      ? undefined
+      : yield* db
+          .select({ created: MessageTable.time_created })
+          .from(MessageTable)
+          .where(inArray(MessageTable.id, [...marca.posteriores]))
+          .orderBy(MessageTable.time_created)
+          .limit(1)
+          .get()
+          .pipe(Effect.orDie)
+  const ultimo = yield* ultimoPedido(db, marca.sessionID, posterior?.created)
+  if (ultimo) yield* cortar(db, marca.sessionID, ultimo.created, marca.hora)
 })
 
 /**

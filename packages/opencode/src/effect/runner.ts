@@ -5,7 +5,7 @@ export interface Runner<A, E = never> {
   readonly busy: boolean
   readonly ensureRunning: (work: Effect.Effect<A, E>, request?: Request) => Effect.Effect<A, E>
   readonly startShell: (work: Effect.Effect<A, E>, ready?: Latch.Latch) => Effect.Effect<A, E | Busy>
-  /** Interrupts the current work. Requests still waiting for their turn, unless `stop` came later, get a new run. */
+  /** Interrupts the current work. Requests without a finished run, unless `stop` came later, get a new one together. */
   readonly cancel: Effect.Effect<void>
   /** Number of stops so far. A request remembers the one in force when it was made. */
   readonly stops: number
@@ -13,19 +13,30 @@ export interface Runner<A, E = never> {
   readonly stop: () => void
   /** Like `cancel`, but leaves alone the work that started after the last `stop`. */
   readonly cancelStopped: Effect.Effect<void>
-  /**
-   * Like `cancel`, but only if `check` still holds. It runs under the lock, so the work it looks at cannot end or give way to another in
-   * between. Returns whether anything was interrupted.
-   */
-  readonly cancelIf: (check: Effect.Effect<boolean>) => Effect.Effect<boolean>
+  /** Like `cancel`, but only while `target.work` is the current work, and its requests do not get another run. */
+  readonly cancelIf: (target: Target) => Effect.Effect<boolean>
+  /** Identifies the current work for `cancelIf`. */
+  readonly current: { readonly work: number; readonly shell: boolean } | undefined
   /** The current run has read these requests, so it does not owe them another run. */
   readonly seen: (ids: Iterable<string>) => void
+  /** Counts a saved request as pending before it asks for its run, which can take a moment. */
+  readonly register: (request: Request) => void
+  /** Requests made after the last stop whose run has not finished. */
+  readonly pending: string[]
 }
 
 /** Something that must be served exactly once. Without `id` it only joins the current run, as an automatic resume does. */
 export interface Request {
   readonly id?: string
   readonly stops: number
+}
+
+export interface Target {
+  readonly work: number
+  /** Stopped along with the work. The rest of the pending requests keep their run. */
+  readonly requests: readonly string[]
+  /** Runs under the lock, once it is certain that the work stops and before interrupting it. */
+  readonly onStop: Effect.Effect<void>
 }
 
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
@@ -35,6 +46,7 @@ interface RunHandle<A, E> {
   id: number
   done: Deferred.Deferred<A, E | Cancelled>
   fiber: Fiber.Fiber<A, E>
+  work: Effect.Effect<A, E>
   stops: number
   seen: Set<string>
   /** The run for the requests that arrived too late for this one. */
@@ -76,6 +88,15 @@ export const make = <A, E = never>(
   const onInterrupt = opts?.onInterrupt
   let ids = 0
   let stops = 0
+  /** Requests without a finished run, with the number of stops there were when they asked for it. */
+  const owed = new Map<string, number>()
+  /** Interrupted runs whose callers wait for the run that replaces them. */
+  const replaced = new Set<number>()
+  /** Interrupted work that is still cleaning up. Nothing new starts until it ends, even if the runner already looks idle. */
+  const cleaning = new Set<Fiber.Fiber<unknown, unknown>>()
+
+  const identify = (st: State<A, E>) =>
+    st._tag === "Idle" ? undefined : st._tag === "Running" ? st.run.id : st.shell.id
 
   const state = () => SynchronizedRef.getUnsafe(ref)
   const next = () => {
@@ -105,6 +126,12 @@ export const make = <A, E = never>(
       return { id: next(), done, work, requests: new Map<string, number>() } satisfies PendingHandle<A, E>
     })
 
+  const register = (request: Request) => {
+    if (request.id !== undefined && request.stops === stops) owed.set(request.id, stops)
+  }
+
+  const owing = () => [...owed].flatMap(([id, at]) => (at === stops ? [id] : []))
+
   /** Requests made after the last stop. */
   const alive = (handle?: PendingHandle<A, E>) =>
     [...(handle?.requests ?? [])].flatMap(([id, at]) => (at === stops ? [id] : []))
@@ -115,10 +142,13 @@ export const make = <A, E = never>(
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
-        if (st._tag !== "Running" || st.run.id !== id) return [complete(done, exit), st] as const
-        const late = st.run.next
         const teardown = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
-        if (late && !teardown && alive(late).some((request) => !st.run.seen.has(request))) {
+        if (st._tag !== "Running" || st.run.id !== id)
+          return [replaced.delete(id) && teardown ? Effect.void : complete(done, exit), st] as const
+        const late = st.run.next
+        const unread = teardown ? [] : alive(late).filter((request) => !st.run.seen.has(request))
+        for (const request of owed.keys()) if (!unread.includes(request)) owed.delete(request)
+        if (late && unread.length > 0) {
           const run = yield* startRun(late.work, late.done)
           return [complete(done, exit), { _tag: "Running", run }] as const
         }
@@ -133,17 +163,27 @@ export const make = <A, E = never>(
       }),
     ).pipe(Effect.flatten)
 
+  /** Called while holding the lock, in the same step that stops serving the work. */
+  const release = (fiber: Fiber.Fiber<unknown, unknown>) => {
+    cleaning.add(fiber)
+    fiber.addObserver(() => cleaning.delete(fiber))
+  }
+
+  // Interruptible: cancelling who waits does not free the others, because the work they wait for stays in `cleaning`.
+  const cleaned = Effect.suspend(() => Effect.forEach([...cleaning], (fiber) => Fiber.await(fiber), { discard: true }))
+
   const startRun = (
     work: Effect.Effect<A, E>,
     done: Deferred.Deferred<A, E | Cancelled>,
   ): Effect.Effect<RunHandle<A, E>> =>
     Effect.gen(function* () {
       const id = next()
-      const fiber = yield* work.pipe(
+      const fiber = yield* cleaned.pipe(
+        Effect.andThen(work),
         Effect.onExit((exit) => finishRun(id, done, exit)),
         Effect.forkIn(scope),
       )
-      return { id, done, fiber, stops, seen: new Set<string>() } satisfies RunHandle<A, E>
+      return { id, done, fiber, work, stops, seen: new Set<string>() } satisfies RunHandle<A, E>
     })
 
   const finishShell = (id: number) =>
@@ -185,6 +225,7 @@ export const make = <A, E = never>(
       Effect.fnUntraced(function* (st) {
         // Stopped before it could start.
         if (request && request.stops < stops) return [interrupted, st] as const
+        if (request) register(request)
         switch (st._tag) {
           case "Running": {
             if (request?.id === undefined) return [awaitDone(st.run.done), st] as const
@@ -221,7 +262,7 @@ export const make = <A, E = never>(
         yield* onBusy
         const id = next()
         const cancelled = yield* Deferred.make<void>()
-        const fiber = yield* work.pipe(Effect.ensuring(finishShell(id)), Effect.forkChild)
+        const fiber = yield* cleaned.pipe(Effect.andThen(work), Effect.ensuring(finishShell(id)), Effect.forkChild)
         const shell = { id, stops, cancelled, ready, fiber } satisfies ShellHandle<A, E>
         return [
           Effect.gen(function* () {
@@ -243,9 +284,9 @@ export const make = <A, E = never>(
 
   /** The requests that survive a cancellation run once the interrupted work has finished cleaning up. */
   const relay = Effect.fnUntraced(function* (late: PendingHandle<A, E> | undefined, previous: Fiber.Fiber<A, E>) {
-    if (!late || alive(late).length === 0) return { _tag: "Idle" } as const
-    const run = yield* startRun(Fiber.await(previous).pipe(Effect.andThen(late.work)), late.done)
-    return { _tag: "Running", run } as const
+    release(previous)
+    if (!late || owing().length === 0) return { _tag: "Idle" } as const
+    return { _tag: "Running", run: yield* startRun(late.work, late.done) } as const
   })
 
   const interrupt = (allowed: (st: Exclude<State<A, E>, { readonly _tag: "Idle" }>) => Effect.Effect<boolean>) =>
@@ -254,12 +295,24 @@ export const make = <A, E = never>(
       Effect.fnUntraced(function* (st) {
         if (st._tag === "Idle" || !(yield* allowed(st))) return [Effect.succeed(false), st] as const
         if (st._tag === "Running") {
-          const late = st.run.next
+          // Whoever sent a request that this run was serving, and that nobody stopped, waits for the next one.
+          const served =
+            st.run.stops === stops && owing().some((id) => !st.run.next?.requests.has(id) || st.run.seen.has(id))
+          const late = st.run.next ?? (served ? yield* pending(st.run.work) : undefined)
           const following = yield* relay(late, st.run.fiber)
+          if (late && served) {
+            replaced.add(st.run.id)
+            yield* Deferred.await(late.done).pipe(
+              Effect.exit,
+              Effect.flatMap((exit) => Deferred.done(st.run.done, exit)),
+              Effect.forkIn(scope),
+            )
+          }
           return [
             Effect.gen(function* () {
               yield* Fiber.interrupt(st.run.fiber)
-              yield* Deferred.fail(st.run.done, new Cancelled())
+              yield* cleaned
+              if (!served) yield* Deferred.fail(st.run.done, new Cancelled())
               if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
               yield* idleIfCurrent()
               return true
@@ -272,6 +325,7 @@ export const make = <A, E = never>(
         return [
           Effect.gen(function* () {
             yield* stopShell(st.shell)
+            yield* cleaned
             if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
             yield* idleIfCurrent()
             return true
@@ -291,6 +345,10 @@ export const make = <A, E = never>(
     get stops() {
       return stops
     },
+    register,
+    get pending() {
+      return owing()
+    },
     stop: () => {
       stops += 1
     },
@@ -305,7 +363,29 @@ export const make = <A, E = never>(
     cancelStopped: interrupt((st) =>
       Effect.sync(() => (st._tag === "Running" ? st.run : st.shell).stops !== stops),
     ).pipe(Effect.asVoid),
-    cancelIf: (check) => interrupt(() => check),
+    cancelIf: (target) =>
+      interrupt(
+        Effect.fnUntraced(function* (st) {
+          if (identify(st) !== target.work) return false
+          // Still waiting behind the current run, which serves someone else.
+          if (
+            st._tag === "Running" &&
+            target.requests.some((id) => st.run.next?.requests.has(id) && !st.run.seen.has(id))
+          )
+            return false
+          for (const id of target.requests) {
+            owed.delete(id)
+            if (st._tag === "Running") st.run.next?.requests.delete(id)
+          }
+          yield* target.onStop
+          return true
+        }),
+      ),
+    get current() {
+      const st = state()
+      const work = identify(st)
+      return work === undefined ? undefined : { work, shell: st._tag !== "Running" }
+    },
   }
 }
 

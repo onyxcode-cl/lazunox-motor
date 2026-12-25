@@ -265,6 +265,7 @@ export type UserMessage = {
   tools?: {
     [key: string]: boolean
   }
+  noReply?: boolean
 }
 
 export type ProviderAuthError = {

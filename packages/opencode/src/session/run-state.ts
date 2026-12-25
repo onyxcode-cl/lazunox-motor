@@ -3,17 +3,19 @@ import { InstanceState } from "@/effect/instance-state"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
-import { Effect, Latch, Layer, Scope, Context } from "effect"
+import { Effect, Fiber, Latch, Layer, Scope, Context } from "effect"
 import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionStatus } from "./status"
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
-  /** `alDetener` corre en cuanto la parada cuenta y antes de interrumpir nada. */
-  readonly cancel: (sessionID: SessionID, alDetener?: Effect.Effect<void>) => Effect.Effect<void>
-  /** Interrumpe lo que esté en marcha solo si `vigente` lo confirma en ese mismo instante. No detiene los pedidos que esperan. */
-  readonly cancelIf: (sessionID: SessionID, vigente: Effect.Effect<boolean>) => Effect.Effect<boolean>
+  /** `alDetener` se llama en el mismo instante en que la parada empieza a contar. Lo que devuelve corre a la vez que la interrupción. */
+  readonly cancel: (sessionID: SessionID, alDetener?: () => Effect.Effect<void>) => Effect.Effect<void>
+  /** Lo que está en marcha, para detener eso y no lo que venga después. */
+  readonly current: (sessionID: SessionID) => Effect.Effect<Runner.Runner<SessionV1.WithParts>["current"]>
+  /** Interrumpe solo si sigue en marcha ese mismo trabajo. Los pedidos que no se nombran conservan su vuelta. */
+  readonly cancelIf: (sessionID: SessionID, target: Runner.Target) => Effect.Effect<boolean>
   readonly interruptRetry: (sessionID: SessionID) => Effect.Effect<void>
   readonly ensureRunning: (
     sessionID: SessionID,
@@ -28,6 +30,10 @@ export interface Interface {
   ) => Effect.Effect<Runner.Request["stops"]>
   /** El turno en curso ya leyó estos pedidos. */
   readonly seen: (sessionID: SessionID, ids: Iterable<string>) => Effect.Effect<void>
+  /** Un pedido recién guardado cuenta como pendiente aunque aún no haya pedido su vuelta. */
+  readonly register: (sessionID: SessionID, request: Runner.Request) => Effect.Effect<void>
+  /** Pedidos posteriores al último Detener cuya vuelta aún no terminó. */
+  readonly pending: (sessionID: SessionID) => Effect.Effect<string[]>
   readonly startShell: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -87,27 +93,37 @@ const layer = Layer.effect(
 
     const cancel = Effect.fn("SessionRunState.cancel")(function* (
       sessionID: SessionID,
-      alDetener?: Effect.Effect<void>,
+      alDetener?: () => Effect.Effect<void>,
     ) {
       const data = yield* InstanceState.get(state)
       // Primero la marca: lo pedido hasta aquí queda detenido aunque cancelar los trabajos de fondo tarde.
-      data.runners.get(sessionID)?.stop()
-      if (alDetener) yield* alDetener
-      yield* cancelBackgroundJobs(background, sessionID)
-      const existing = data.runners.get(sessionID)
-      if (!existing?.busy) {
-        yield* status.set(sessionID, { type: "idle" })
-        return
-      }
-      yield* existing.cancelStopped
+      const previo = data.runners.get(sessionID)
+      previo?.stop()
+      const anotar = alDetener?.()
+      // La orden de parar sale ya: ni la base ocupada ni un ayudante que tarda en cerrar la retrasan.
+      const corte = previo?.busy
+        ? yield* previo.cancelStopped.pipe(Effect.forkIn(data.scope, { startImmediately: true }))
+        : undefined
+      const cierre = Effect.gen(function* () {
+        yield* cancelBackgroundJobs(background, sessionID)
+        if (corte) return yield* Fiber.join(corte)
+        const existing = data.runners.get(sessionID)
+        if (!existing?.busy) return yield* status.set(sessionID, { type: "idle" })
+        yield* existing.cancelStopped
+      })
+      yield* Effect.all([anotar ?? Effect.void, cierre], { concurrency: "unbounded", discard: true })
     })
 
     const cancelIf = Effect.fn("SessionRunState.cancelIf")(function* (
       sessionID: SessionID,
-      vigente: Effect.Effect<boolean>,
+      target: Runner.Target,
     ) {
       const data = yield* InstanceState.get(state)
-      return (yield* data.runners.get(sessionID)?.cancelIf(vigente) ?? Effect.succeed(false))
+      return yield* data.runners.get(sessionID)?.cancelIf(target) ?? Effect.succeed(false)
+    })
+
+    const current = Effect.fnUntraced(function* (sessionID: SessionID) {
+      return (yield* InstanceState.get(state)).runners.get(sessionID)?.current
     })
 
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
@@ -131,6 +147,15 @@ const layer = Layer.effect(
       data.runners.get(sessionID)?.seen(ids)
     })
 
+    const register = Effect.fnUntraced(function* (sessionID: SessionID, request: Runner.Request) {
+      const data = yield* InstanceState.get(state)
+      data.runners.get(sessionID)?.register(request)
+    })
+
+    const pending = Effect.fnUntraced(function* (sessionID: SessionID) {
+      return (yield* InstanceState.get(state)).runners.get(sessionID)?.pending ?? []
+    })
+
     const interruptRetry = Effect.fn("SessionRunState.interruptRetry")(function* (sessionID: SessionID) {
       const data = yield* InstanceState.get(state)
       const existing = data.runners.get(sessionID)
@@ -150,7 +175,19 @@ const layer = Layer.effect(
         .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
     })
 
-    return Service.of({ assertNotBusy, cancel, cancelIf, interruptRetry, ensureRunning, stops, seen, startShell })
+    return Service.of({
+      assertNotBusy,
+      cancel,
+      current,
+      cancelIf,
+      interruptRetry,
+      ensureRunning,
+      stops,
+      seen,
+      register,
+      pending,
+      startShell,
+    })
   }),
 )
 
