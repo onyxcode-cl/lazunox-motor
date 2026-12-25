@@ -43,7 +43,12 @@ process.env["XDG_DATA_HOME"] = path.join(dir, "share")
 process.env["XDG_CACHE_HOME"] = path.join(dir, "cache")
 process.env["XDG_CONFIG_HOME"] = path.join(dir, "config")
 process.env["XDG_STATE_HOME"] = path.join(dir, "state")
-process.env["OPENCODE_MODELS_PATH"] = path.join(import.meta.dir, "tool", "fixtures", "models-api.json")
+// Una copia: la fecha del archivo es la de la descarga, y la del repositorio puede tener meses.
+process.env["OPENCODE_MODELS_PATH"] = path.join(dir, "models-api.json")
+await fs.writeFile(
+  process.env["OPENCODE_MODELS_PATH"],
+  await fs.readFile(path.join(import.meta.dir, "tool", "fixtures", "models-api.json")),
+)
 process.env["OPENCODE_EXPERIMENTAL_EVENT_SYSTEM"] = "true"
 process.env["OPENCODE_EXPERIMENTAL_WORKSPACES"] = "true"
 

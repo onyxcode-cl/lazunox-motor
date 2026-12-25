@@ -32,6 +32,7 @@ describe("ModelsDevPlugin", () => {
       const integrations = yield* Integration.Service
       const catalog = yield* Catalog.Service
       const models = ModelsDev.Service.of({
+        verified: () => Effect.succeed(undefined),
         get: () =>
           Effect.succeed({
             acme: {

@@ -125,7 +125,7 @@ const live: Layer.Layer<
         isWorkflow,
       })
       if (input.freeOnly && !rutaGratis(input.model, prepared.params.options))
-        return yield* new Provider.CostNotFreeError()
+        return yield* new Provider.CostNotFreeError({})
 
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system
@@ -397,6 +397,18 @@ const live: Layer.Layer<
               }),
               // Lazunox: nombres que un SDK reserva (p. ej. "tool_search" en OpenAI Responses) viajan con otro nombre.
               NombresReservados.middleware,
+              // Lazunox: el SDK y la capa del historial repiten la petición por su cuenta. La tarifa se comprueba en cada una.
+              ...(input.freeOnly
+                ? [
+                    {
+                      specificationVersion: "v3" as const,
+                      async wrapStream({ doStream }: { doStream: () => ReturnType<typeof language.doStream> }) {
+                        await bridge.promise(provider.getLanguage(input.model, true))
+                        return doStream()
+                      },
+                    },
+                  ]
+                : []),
             ],
           }),
           experimental_telemetry: {

@@ -1382,14 +1382,18 @@ it.instance(
       },
     }) as unknown as Record<string, ModelsDev.Provider>
   const cero = { input: 0, output: 0 }
-  const publicado = { actual: tarifa(cero) }
+  const publicado = { actual: tarifa(cero), vigente: true }
   const cambiante = testEffect(
     LayerNode.compile(LayerNode.group([Provider.node, Env.node, Plugin.node]), [
       [
         ModelsDev.node,
         Layer.succeed(
           ModelsDev.Service,
-          ModelsDev.Service.of({ get: () => Effect.sync(() => publicado.actual), refresh: () => Effect.void }),
+          ModelsDev.Service.of({
+            get: () => Effect.sync(() => publicado.actual),
+            refresh: () => Effect.void,
+            verified: () => Effect.sync(() => (publicado.vigente ? publicado.actual : undefined)),
+          }),
         ),
       ],
     ]),
@@ -1419,6 +1423,44 @@ it.instance(
         expect(yield* provider.getLanguage(models["cambia"]!)).toBe(gratis)
       }),
     )
+
+  cambiante.instance(
+    "solo gratis no envía con una tarifa vencida, lo explica y vuelve a enviar cuando se renueva",
+    () =>
+      Effect.gen(function* () {
+        publicado.actual = tarifa(cero)
+        publicado.vigente = false
+        yield* Effect.addFinalizer(() => Effect.sync(() => void (publicado.vigente = true)))
+        yield* set("SIMULADO_CLAVE", "ficticia")
+        const provider = yield* Provider.Service
+        const models = (yield* provider.getProvider(ProviderV2.ID.make("simulado"))).models
+        const error = yield* provider.getLanguage(models["cambia"]!, true).pipe(Effect.flip)
+        expect(error._tag).toBe("ProviderCostNotFreeError")
+        expect(error.message).toContain("no pudo actualizar las tarifas")
+        expect(error.message).toContain("Reintenta")
+        const manual = yield* provider.getLanguage(models["cambia"]!)
+        // La tarifa de este proveedor la declaró la persona: no hay nada que descargar.
+        const propio = (yield* provider.getProvider(ProviderV2.ID.make("propio"))).models["mio"]!
+        expect(yield* provider.getLanguage(propio, true)).toBeDefined()
+
+        publicado.vigente = true
+        expect(yield* provider.getLanguage(models["cambia"]!, true)).toBe(manual)
+        publicado.actual = tarifa({ input: 1, output: 2 })
+        const cobra = yield* provider.getLanguage(models["cambia"]!, true).pipe(Effect.flip)
+        expect(cobra.message).toContain("siga siendo gratuito")
+      }),
+    {
+      config: {
+        provider: {
+          propio: {
+            npm: "@ai-sdk/openai-compatible",
+            options: { apiKey: "ficticia", baseURL: "http://127.0.0.1:9/v1" },
+            models: { mio: { cost: { input: 0, output: 0 } } },
+          },
+        },
+      },
+    },
+  )
 }
 
 it.instance(

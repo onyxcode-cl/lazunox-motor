@@ -1255,8 +1255,13 @@ export class NoModelsError extends Schema.TaggedErrorClass<NoModelsError>()("Pro
   }
 }
 
-export class CostNotFreeError extends Schema.TaggedErrorClass<CostNotFreeError>()("ProviderCostNotFreeError", {}) {
+export class CostNotFreeError extends Schema.TaggedErrorClass<CostNotFreeError>()("ProviderCostNotFreeError", {
+  /** El precio conocido era cero, pero caducó y no se pudo volver a descargar. */
+  vencida: Schema.optional(Schema.Boolean),
+}) {
   override get message() {
+    if (this.vencida)
+      return "Lazunox no envió la solicitud: no pudo actualizar las tarifas y no sabe si este modelo sigue siendo gratuito. Reintenta en un momento o selecciona otro modelo manualmente."
     return "Lazunox detuvo la solicitud antes de enviarla porque no pudo verificar que el modelo siga siendo gratuito. Elige otro modelo gratuito o selecciona uno de pago manualmente."
   }
 }
@@ -1281,8 +1286,6 @@ interface State {
   models: Map<string, LanguageModelV3>
   providers: Record<ProviderV2.ID, Info>
   catalog: Record<ProviderV2.ID, Info>
-  /** Catálogo publicado con el que se armó este estado. */
-  publicado: Record<string, ModelsDev.Provider>
   sdk: Map<string, BundledSDK>
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
@@ -1844,7 +1847,6 @@ const layer = Layer.effect(
           models: languages,
           providers,
           catalog,
-          publicado: modelsDev,
           sdk,
           modelLoaders,
           varsLoaders,
@@ -1853,17 +1855,19 @@ const layer = Layer.effect(
     )
 
     // El catálogo se vuelve a descargar con el motor en marcha, pero el estado de la carpeta conserva el del arranque.
-    // «Solo gratis» se decide con las dos tarifas: la guardada y la última publicada.
+    // «Solo gratis» se decide con las dos tarifas: la guardada y la última publicada, que además debe estar vigente.
     const recientes = new WeakMap<ModelsDev.Provider, Info>()
-    const sigueGratis = Effect.fnUntraced(function* (s: State, model: Model, current: Model | undefined) {
-      if (!destinoGratis(model, current, s.catalog[model.providerID]?.models)) return false
-      const publicado = yield* modelsDevSvc.get()
-      if (publicado === s.publicado) return true
+    const exigirGratis = Effect.fnUntraced(function* (s: State, model: Model, current: Model | undefined) {
+      if (!destinoGratis(model, current, s.catalog[model.providerID]?.models)) return yield* new CostNotFreeError({})
+      // Un proveedor que solo existe en la configuración de la persona no tiene tarifa publicada que caduque.
+      if (!s.catalog[model.providerID] && !(yield* modelsDevSvc.get())[model.providerID]) return
+      const publicado = yield* modelsDevSvc.verified()
+      if (!publicado) return yield* new CostNotFreeError({ vencida: true })
       const reciente = publicado[model.providerID]
-      if (!reciente) return !s.catalog[model.providerID]
+      if (!reciente) return yield* new CostNotFreeError({})
       const info = recientes.get(reciente) ?? fromModelsDevProvider(reciente)
       recientes.set(reciente, info)
-      return destinoGratis(model, current, info.models)
+      if (!destinoGratis(model, current, info.models)) return yield* new CostNotFreeError({})
     })
 
     const list = Effect.fn("Provider.list")(() => InstanceState.use(state, (s) => s.providers))
@@ -2006,12 +2010,8 @@ const layer = Layer.effect(
       // También si el SDK ya está en caché por una selección manual de pago anterior.
       if (freeOnly) {
         const current = s.providers[model.providerID]
-        if (
-          !current ||
-          !validarRutaGratis(model, current) ||
-          !(yield* sigueGratis(s, model, current.models[model.id]))
-        )
-          return yield* new CostNotFreeError()
+        if (!current || !validarRutaGratis(model, current)) return yield* new CostNotFreeError({})
+        yield* exigirGratis(s, model, current.models[model.id])
       }
       const envs = yield* env.all()
       const key = `${model.providerID}/${model.id}`

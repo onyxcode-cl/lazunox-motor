@@ -1,5 +1,6 @@
 import { describe, expect, beforeAll, beforeEach, afterAll } from "bun:test"
-import { Effect, Layer, Ref } from "effect"
+import { Duration, Effect, Fiber, Layer, Ref } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode-ai/core/effect/app-node-platform"
@@ -308,6 +309,193 @@ describe("ModelsDev Service", () => {
       // retryTransient retries 5xx, so calls may be > 1.
       const final = yield* Ref.get(state)
       expect(final.calls.length).toBeGreaterThanOrEqual(1)
+    }),
+  )
+})
+
+// «Solo gratis» depends on these: a price is evidence for an hour, whatever happens to the download.
+describe("ModelsDev verified prices", () => {
+  const minute = 60_000
+  const price = (input: number) =>
+    ({
+      acme: {
+        ...fixture.acme,
+        models: { "acme-1": { ...fixture.acme!.models["acme-1"], cost: { input, output: 0 } } },
+      },
+    }) as Record<string, ModelsDev.Provider>
+  const free = price(0)
+  const paid = price(3)
+
+  const online = Effect.acquireRelease(
+    Effect.sync(() => void (Flag.OPENCODE_DISABLE_MODELS_FETCH = false)),
+    () => Effect.sync(() => void (Flag.OPENCODE_DISABLE_MODELS_FETCH = true)),
+  )
+  /** Simulated time starts at the real one, because file dates are real. */
+  const start = Effect.gen(function* () {
+    const now = Date.now()
+    yield* TestClock.setTime(now)
+    return now
+  })
+  const settle = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 3)))
+  /** Moves simulated time in small steps so real file work can happen in between. */
+  const waiting = <A, E>(effect: Effect.Effect<A, E>) =>
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(effect)
+      while (!fiber.pollUnsafe()) {
+        yield* settle
+        yield* TestClock.adjust("250 millis")
+      }
+      return yield* Fiber.join(fiber)
+    })
+  type Answer = { status: number; body: string } | "hang" | "refused"
+  const server = (first: Answer) => {
+    const state = { answer: first, calls: 0 }
+    const client = HttpClient.make((request) =>
+      Effect.suspend(() => {
+        state.calls++
+        if (state.answer === "hang") return Effect.never
+        if (state.answer === "refused") return Effect.die(new Error("ECONNREFUSED"))
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(request, new Response(state.answer.body, { status: state.answer.status })),
+        )
+      }),
+    )
+    const layer = Layer.fresh(
+      AppNodeBuilder.build(ModelsDev.node, [
+        [LayerNodePlatform.httpClient, Layer.succeed(HttpClient.HttpClient, client)],
+      ]),
+    )
+    return {
+      state,
+      service: Layer.build(layer).pipe(Effect.map((context) => ModelsDev.Service.pipe(Effect.provide(context)))),
+    }
+  }
+  const ok = (body: object) => ({ status: 200, body: JSON.stringify(body) })
+
+  for (const [name, answer] of [
+    ["500", { status: 500, body: "boom" }],
+    ["404", { status: 404, body: "gone" }],
+    ["a page instead of the catalog", { status: 200, body: "<html>Sign in to the network</html>" }],
+    ["an error in JSON", { status: 200, body: '{"error":{"message":"down"}}' }],
+    ["an empty catalog", { status: 200, body: "{}" }],
+    ["a refused connection", "refused"],
+    ["no answer", "hang"],
+  ] as const)
+    it.effect(`an expired price is not confirmed with ${name}, and the next attempt recovers`, () =>
+      Effect.gen(function* () {
+        const now = yield* start
+        yield* writeCache(free, now - 59 * minute)
+        const { state, service } = server(answer)
+        const models = yield* yield* service
+        // Fetching is off here, so this only checks the age: no background download interferes.
+        expect(yield* models.verified()).toEqual(free)
+        yield* online
+        yield* TestClock.adjust("1 minute")
+        expect(yield* waiting(models.verified())).toBeUndefined()
+        expect(state.calls).toBeGreaterThan(0)
+        // Everything else keeps working with what it had, and the good file is still there.
+        expect(yield* models.get()).toEqual(free)
+        expect(yield* Effect.promise(() => readFile(cacheFile, "utf8"))).toBe(JSON.stringify(free))
+
+        state.answer = ok(paid)
+        yield* TestClock.adjust("15 seconds")
+        expect(yield* waiting(models.verified())).toEqual(paid)
+        const calls = state.calls
+        expect(yield* models.verified()).toEqual(paid)
+        expect(state.calls).toBe(calls)
+      }),
+    )
+
+  it.effect("a file dated in the future proves nothing", () =>
+    Effect.gen(function* () {
+      const now = yield* start
+      yield* writeCache(free, now + 24 * 60 * minute)
+      const { state, service } = server(ok(paid))
+      const models = yield* yield* service
+      expect(yield* models.verified()).toBeUndefined()
+      yield* online
+      expect(yield* waiting(models.verified())).toEqual(paid)
+      expect(state.calls).toBe(1)
+    }),
+  )
+
+  it.effect("requests waiting for a price share one download, and stopping one does not cut the others", () =>
+    Effect.gen(function* () {
+      const now = yield* start
+      yield* writeCache(free, now - 90 * minute)
+      const { state, service } = server("hang")
+      const models = yield* yield* service
+      yield* online
+      const first = yield* Effect.forkChild(models.verified())
+      while (!state.calls) yield* settle
+      const others = yield* Effect.forEach([1, 2, 3], () => Effect.forkChild(models.verified()))
+      yield* settle
+      yield* Fiber.interrupt(first)
+      expect(others.every((fiber) => !fiber.pollUnsafe())).toBe(true)
+      expect(state.calls).toBe(1)
+      for (const fiber of others) expect(yield* waiting(Fiber.join(fiber))).toBeUndefined()
+      expect(state.calls).toBe(1)
+    }),
+  )
+
+  it.effect("renews before expiring and insists after a failure", () =>
+    Effect.gen(function* () {
+      const now = yield* start
+      yield* writeCache(free, now - 1000)
+      yield* online
+      const { state, service } = server(ok(free))
+      const models = yield* yield* service
+      const minutes = (count: number) =>
+        Effect.gen(function* () {
+          for (let i = 0; i < count; i++) {
+            yield* TestClock.adjust("1 minute")
+            yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 15)))
+          }
+        })
+      yield* models.get()
+      yield* minutes(29)
+      expect(state.calls).toBe(0)
+      state.answer = { status: 404, body: "" }
+      yield* minutes(3)
+      expect(state.calls).toBe(1)
+      yield* minutes(5)
+      expect(state.calls).toBe(2)
+      state.answer = ok(paid)
+      yield* minutes(6)
+      expect(state.calls).toBe(3)
+      expect(yield* models.get()).toEqual(paid)
+    }),
+  )
+
+  it.effect("inside the sandbox it follows the file the host keeps, without downloading", () =>
+    Effect.gen(function* () {
+      const file = path.join(Global.Path.cache, "from-host.json")
+      const write = (data: object, mtime: number) =>
+        Effect.promise(async () => {
+          await mkdir(Global.Path.cache, { recursive: true })
+          await writeFile(file, JSON.stringify(data))
+          await utimes(file, mtime / 1000, mtime / 1000)
+        })
+      yield* Effect.acquireRelease(
+        Effect.sync(() => void (Flag.OPENCODE_MODELS_PATH = file)),
+        () =>
+          Effect.promise(async () => {
+            Flag.OPENCODE_MODELS_PATH = undefined
+            await rm(file, { force: true })
+          }),
+      )
+      const now = yield* start
+      const { state, service } = server(ok(free))
+      const models = yield* yield* service
+      expect(yield* models.verified()).toBeUndefined()
+      yield* write(free, now - Duration.toMillis(ModelsDev.PRICE_VALIDITY))
+      expect(yield* models.verified()).toBeUndefined()
+      expect(yield* models.get()).toEqual(free)
+      yield* write(free, now - minute)
+      expect(yield* models.verified()).toEqual(free)
+      yield* write(paid, now)
+      expect(yield* models.verified()).toEqual(paid)
+      expect(state.calls).toBe(0)
     }),
   )
 })

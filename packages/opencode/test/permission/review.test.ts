@@ -72,7 +72,7 @@ for (const target of ["raíz", "ayudante"]) {
             getSmallModel: () => Effect.succeed(undefined),
             getLanguage: (_, freeOnly) => {
               flags.push(freeOnly === true)
-              return Effect.fail(new Provider.CostNotFreeError())
+              return Effect.fail(new Provider.CostNotFreeError({}))
             },
           },
         )

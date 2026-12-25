@@ -1,5 +1,5 @@
 import path from "path"
-import { Context, Duration, Effect, Layer, Option, Schedule, Schema } from "effect"
+import { Clock, Context, Duration, Effect, Fiber, Layer, Option, Schedule, Schema } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { ModelsDev } from "@opencode-ai/schema/models-dev"
 import { Global } from "./global"
@@ -133,11 +133,32 @@ export type Provider = Schema.Schema.Type<typeof Provider>
 
 export const Event = ModelsDev.Event
 
+/** A published price is only evidence for this long after the last good download. */
+export const PRICE_VALIDITY = Duration.minutes(60)
+const REFRESH_AFTER = Duration.minutes(30)
+const RETRY_AFTER = Duration.minutes(5)
+/** Clock skew tolerated between the file system and this process. A date further ahead proves nothing. */
+const SKEW = Duration.minutes(1)
+
+/** An outage page or an error body can arrive with a 200. Only something shaped like the catalog counts as a download. */
+function isCatalog(value: unknown): value is Record<string, Provider> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const providers = Object.values(value)
+  return (
+    providers.length > 0 &&
+    providers.every(
+      (item) => typeof item === "object" && item !== null && typeof item.models === "object" && item.models !== null,
+    )
+  )
+}
+
 declare const OPENCODE_MODELS_DEV: Record<string, Provider> | undefined
 
 export interface Interface {
   readonly get: () => Effect.Effect<Record<string, Provider>>
   readonly refresh: (force?: boolean) => Effect.Effect<void>
+  /** The catalog only if its prices were downloaded within PRICE_VALIDITY, renewing it on demand. */
+  readonly verified: () => Effect.Effect<Record<string, Provider> | undefined>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ModelsDev") {}
@@ -162,21 +183,28 @@ const layer = Layer.effect(
       Global.Path.cache,
       source === "https://models.dev" ? "models.json" : `models-${Hash.fast(source)}.json`,
     )
+    // The file prices are read from. With OPENCODE_MODELS_PATH someone else keeps it current (the sandbox host does).
+    const shared = Flag.OPENCODE_MODELS_PATH ?? filepath
     const ttl = Duration.minutes(5)
     const lockKey = `models-dev:${filepath}`
 
     const modified = Effect.fnUntraced(function* () {
-      const stat = yield* fs.stat(filepath).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      const stat = yield* fs.stat(shared).pipe(Effect.catch(() => Effect.succeed(undefined)))
       return stat && Option.getOrElse(stat.mtime, () => new Date(0)).getTime()
     })
 
-    const fresh = Effect.fnUntraced(function* () {
-      const mtime = yield* modified()
-      return mtime !== undefined && Date.now() - mtime < Duration.toMillis(ttl)
+    const within = Effect.fnUntraced(function* (mtime: number | undefined, limit: Duration.Duration) {
+      if (mtime === undefined) return false
+      const age = (yield* Clock.currentTimeMillis) - mtime
+      return age >= -Duration.toMillis(SKEW) && age < Duration.toMillis(limit)
     })
 
-    // Version of the shared file behind the in-memory catalog.
-    let loaded: { mtime: number | undefined } | undefined
+    const fresh = Effect.fnUntraced(function* () {
+      return yield* within(yield* modified(), ttl)
+    })
+
+    // Version of the shared file behind the in-memory catalog. `disk` is false when it is the bundled snapshot.
+    let loaded: { mtime: number | undefined; disk: boolean } | undefined
 
     const fetchApi = Effect.fn("ModelsDev.fetchApi")(function* () {
       return yield* HttpClientRequest.get(`${source}/api.json`).pipe(
@@ -187,7 +215,7 @@ const layer = Layer.effect(
       )
     })
 
-    const loadFromDisk = fs.readJson(Flag.OPENCODE_MODELS_PATH ?? filepath).pipe(
+    const loadFromDisk = fs.readJson(shared).pipe(
       Effect.catch((error) => {
         if (
           Flag.OPENCODE_MODELS_PATH === undefined &&
@@ -198,7 +226,7 @@ const layer = Layer.effect(
         }
         return Effect.succeed(undefined)
       }),
-      Effect.map((v) => v as Record<string, Provider> | undefined),
+      Effect.map((v) => (isCatalog(v) ? v : undefined)),
     )
 
     const loadSnapshot = Effect.sync(() =>
@@ -207,6 +235,11 @@ const layer = Layer.effect(
 
     const fetchAndWrite = Effect.fn("ModelsDev.fetchAndWrite")(function* () {
       const text = yield* fetchApi()
+      const catalog = yield* Effect.try({
+        try: () => JSON.parse(text) as unknown,
+        catch: () => new Error("The downloaded catalog is not JSON"),
+      })
+      if (!isCatalog(catalog)) return yield* Effect.fail(new Error("The downloaded file is not a model catalog"))
       const tempfile = `${filepath}.${process.pid}.${Date.now()}.tmp`
       yield* fs.writeWithDirs(tempfile, text).pipe(
         Effect.andThen(fs.rename(tempfile, filepath)),
@@ -217,25 +250,26 @@ const layer = Layer.effect(
           }),
         ),
       )
-      return text
+      return catalog
     })
 
     const populate = Effect.gen(function* () {
-      loaded = { mtime: yield* modified() }
+      const mtime = yield* modified()
       const fromDisk = yield* loadFromDisk
+      loaded = { mtime, disk: fromDisk !== undefined }
       if (fromDisk) return fromDisk
       const snapshot = yield* loadSnapshot
       if (snapshot) return snapshot
       if (Flag.OPENCODE_DISABLE_MODELS_FETCH) return {}
       // Flock is cross-process: concurrent opencode CLIs can race on this cache file.
-      const text = yield* Effect.scoped(
+      const catalog = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Flock.effect(lockKey)
           return yield* fetchAndWrite()
         }),
       )
-      loaded = { mtime: yield* modified() }
-      return JSON.parse(text) as Record<string, Provider>
+      loaded = { mtime: yield* modified(), disk: true }
+      return catalog
     }).pipe(Effect.withSpan("ModelsDev.populate"), Effect.orDie)
 
     const [cachedGet, invalidate] = yield* Effect.cachedInvalidateWithTTL(populate, Duration.infinity)
@@ -251,7 +285,7 @@ const layer = Layer.effect(
     })
 
     const refresh = Effect.fn("ModelsDev.refresh")(function* (force = false) {
-      if (!force && (yield* fresh())) return yield* adopt()
+      if (!force && (Flag.OPENCODE_MODELS_PATH !== undefined || (yield* fresh()))) return yield* adopt()
       yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Flock.effect(lockKey)
@@ -268,12 +302,50 @@ const layer = Layer.effect(
       )
     })
 
+    // Requests that need a price at the same time wait for one download. It belongs to the service, so stopping the turn
+    // that started it does not cut it for the others.
+    const scope = yield* Effect.scope
+    let running: Fiber.Fiber<void> | undefined
+    let attempted = Number.NEGATIVE_INFINITY
+    const renew = Effect.fnUntraced(function* () {
+      if (!running || running.pollUnsafe()) {
+        attempted = yield* Clock.currentTimeMillis
+        running = yield* refresh().pipe(Effect.forkIn(scope))
+      }
+      yield* Fiber.await(running)
+    })
+
+    const verified = Effect.fn("ModelsDev.verified")(function* () {
+      const current = Effect.fnUntraced(function* () {
+        yield* adopt()
+        const catalog = yield* get()
+        return loaded?.disk && (yield* within(loaded.mtime, PRICE_VALIDITY)) ? catalog : undefined
+      })
+      const catalog = yield* current()
+      if (catalog || Flag.OPENCODE_DISABLE_MODELS_FETCH || Flag.OPENCODE_MODELS_PATH !== undefined) return catalog
+      yield* renew().pipe(Effect.timeoutOption("15 seconds"))
+      return yield* current()
+    })
+
+    // Renews halfway through the validity, so one failed download does not leave the prices unconfirmed.
+    const keep = Effect.gen(function* () {
+      yield* adopt()
+      if (yield* within(yield* modified(), REFRESH_AFTER)) return
+      const wait = Math.abs((yield* Clock.currentTimeMillis) - attempted)
+      if (wait >= Duration.toMillis(RETRY_AFTER)) yield* renew()
+    })
+
     if (!Flag.OPENCODE_DISABLE_MODELS_FETCH && !process.argv.includes("--get-yargs-completions")) {
       // Schedule.spaced runs the effect once, then waits between completions.
-      yield* Effect.forkScoped(refresh().pipe(Effect.repeat(Schedule.spaced("60 minutes")), Effect.ignore))
+      yield* Effect.forkScoped(
+        renew().pipe(
+          Effect.andThen(keep.pipe(Effect.delay("1 minute"), Effect.repeat(Schedule.forever))),
+          Effect.ignore,
+        ),
+      )
     }
 
-    return Service.of({ get, refresh })
+    return Service.of({ get, refresh, verified })
   }),
 )
 
