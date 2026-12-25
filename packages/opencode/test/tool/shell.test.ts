@@ -1448,6 +1448,25 @@ describe("tool.shell vista previa en UTF-8", () => {
     }),
   )
 
+  it.live("caracteres que llegan partidos en varios trozos, también con stderr en medio", () =>
+    conBash(
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const solo = yield* ejecutar(
+            "printf '\\xe7'; sleep 0.2; printf '\\x95'; sleep 0.2; printf '\\x8c|\\xf0\\x9f'; sleep 0.2; printf '\\x99\\x82'",
+          )
+          expect(solo.result.output).toBe("界|🙂")
+          const mezclado = yield* ejecutar(
+            "printf '\\xe7\\x95'; sleep 0.3; printf 'E界' >&2; sleep 0.3; printf '\\x8c.'",
+          )
+          sana(mezclado.vistas)
+          expect(mezclado.result.output).toBe("E界界.")
+        }),
+      ),
+    ),
+  )
+
   it.live(
     "cancelar a medias deja una vista acotada y sin caracteres rotos",
     () =>

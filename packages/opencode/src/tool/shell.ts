@@ -20,7 +20,7 @@ import { ShellID } from "./shell/id"
 import * as Truncate from "./truncate"
 import { Plugin } from "@/plugin"
 import { ChildProcess } from "effect/unstable/process"
-import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
+import { ChildProcessSpawner, type ChildProcessHandle } from "effect/unstable/process/ChildProcessSpawner"
 import { ShellPrompt, type Parameters } from "./shell/prompt"
 import { ShellBackground, type Job } from "./shell/background"
 import { recorteActivo } from "./ahorro-tokens"
@@ -249,6 +249,14 @@ function pathArgs(list: Part[], ps: boolean, cmd = false) {
 function preview(text: string) {
   const final = finalUtf8(text, MAX_METADATA_BYTES)
   return final.length < text.length ? MARCA_RECORTE + final : text
+}
+
+/**
+ * Lo mismo que `handle.all`, pero cada canal con su decodificador: con uno compartido, un trozo de stderr que llega entre
+ * los bytes de un carácter de stdout lo estropeaba.
+ */
+function decodeOutput(handle: ChildProcessHandle) {
+  return Stream.merge(Stream.decodeText(handle.stdout), Stream.decodeText(handle.stderr))
 }
 
 function tail(text: string, maxLines: number, maxBytes: number) {
@@ -753,7 +761,7 @@ export const ShellTool = Tool.define(
           const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
 
           const reader = yield* Effect.forkScoped(
-            Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {
+            Stream.runForEach(decodeOutput(handle), (chunk) => {
               const size = Buffer.byteLength(chunk, "utf-8")
               list.push({ text: chunk, size })
               used += size
@@ -953,7 +961,7 @@ export const ShellTool = Tool.define(
         })
       job.kill = stop("terminated")
 
-      const reader = yield* Stream.runForEach(Stream.decodeText(handle.all), (chunk) =>
+      const reader = yield* Stream.runForEach(decodeOutput(handle), (chunk) =>
         Effect.suspend(() => {
           ShellBackground.append(job, chunk)
           return input.monitor && ShellBackground.monitorFeed(job, chunk) ? input.monitor.onHits(job) : Effect.void
