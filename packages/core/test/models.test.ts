@@ -250,6 +250,29 @@ describe("ModelsDev Service", () => {
     }),
   )
 
+  it.live("refresh(false) adopts a fresh catalog downloaded by another instance, without fetching", () =>
+    Effect.gen(function* () {
+      yield* writeCache(fixture, Date.now() - 10 * 60 * 1000)
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
+      yield* provided(
+        state,
+        Effect.gen(function* () {
+          const idle = yield* ModelsDev.Service
+          const busy = yield* ModelsDev.Service.pipe(Effect.provide(buildLayer(state)))
+          expect(yield* idle.get()).toEqual(fixture)
+          yield* busy.refresh()
+          yield* idle.refresh()
+          const adopted = yield* idle.get()
+          expect(adopted).toEqual(fixture2)
+          // Nothing new on disk: the same object is kept.
+          yield* idle.refresh()
+          expect(yield* idle.get()).toBe(adopted)
+        }),
+      )
+      expect((yield* Ref.get(state)).calls.length).toBe(1)
+    }),
+  )
+
   it.live("refresh(false) fetches when on-disk file is stale", () =>
     Effect.gen(function* () {
       // Stale: mtime 10 minutes ago, beyond the 5-minute TTL.

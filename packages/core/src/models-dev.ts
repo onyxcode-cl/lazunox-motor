@@ -165,12 +165,18 @@ const layer = Layer.effect(
     const ttl = Duration.minutes(5)
     const lockKey = `models-dev:${filepath}`
 
-    const fresh = Effect.fnUntraced(function* () {
+    const modified = Effect.fnUntraced(function* () {
       const stat = yield* fs.stat(filepath).pipe(Effect.catch(() => Effect.succeed(undefined)))
-      if (!stat) return false
-      const mtime = Option.getOrElse(stat.mtime, () => new Date(0)).getTime()
-      return Date.now() - mtime < Duration.toMillis(ttl)
+      return stat && Option.getOrElse(stat.mtime, () => new Date(0)).getTime()
     })
+
+    const fresh = Effect.fnUntraced(function* () {
+      const mtime = yield* modified()
+      return mtime !== undefined && Date.now() - mtime < Duration.toMillis(ttl)
+    })
+
+    // Version of the shared file behind the in-memory catalog.
+    let loaded: { mtime: number | undefined } | undefined
 
     const fetchApi = Effect.fn("ModelsDev.fetchApi")(function* () {
       return yield* HttpClientRequest.get(`${source}/api.json`).pipe(
@@ -215,6 +221,7 @@ const layer = Layer.effect(
     })
 
     const populate = Effect.gen(function* () {
+      loaded = { mtime: yield* modified() }
       const fromDisk = yield* loadFromDisk
       if (fromDisk) return fromDisk
       const snapshot = yield* loadSnapshot
@@ -227,6 +234,7 @@ const layer = Layer.effect(
           return yield* fetchAndWrite()
         }),
       )
+      loaded = { mtime: yield* modified() }
       return JSON.parse(text) as Record<string, Provider>
     }).pipe(Effect.withSpan("ModelsDev.populate"), Effect.orDie)
 
@@ -234,14 +242,22 @@ const layer = Layer.effect(
 
     const get = (): Effect.Effect<Record<string, Provider>> => cachedGet
 
+    // Another instance (the server and the app runtime each have one, and so does every engine sharing this cache) may have
+    // downloaded the catalog. A fresh file then means there is nothing to fetch, not that our copy is current.
+    const adopt = Effect.fnUntraced(function* () {
+      if (!loaded || loaded.mtime === (yield* modified())) return
+      yield* invalidate
+      yield* events.publish(Event.Refreshed, {})
+    })
+
     const refresh = Effect.fn("ModelsDev.refresh")(function* (force = false) {
-      if (!force && (yield* fresh())) return
+      if (!force && (yield* fresh())) return yield* adopt()
       yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Flock.effect(lockKey)
           // Re-check under the lock: another process may have refreshed between
           // our outer check and lock acquisition.
-          if (!force && (yield* fresh())) return
+          if (!force && (yield* fresh())) return yield* adopt()
           yield* fetchAndWrite()
           yield* invalidate
           yield* events.publish(Event.Refreshed, {})
