@@ -50,7 +50,7 @@ import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
 import { Process } from "@/util/process"
-import { Cause, Effect, Exit, Fiber, Latch, Layer, Option, Schedule, Scope, Context, Schema, Types } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Latch, Layer, Option, Schedule, Scope, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { LazunoxWake } from "@/tool/lazunox-wake"
@@ -250,28 +250,45 @@ const layer = Layer.effect(
       Programadas.borrarTodas(String(sessionID)) // Lazunox (7.12): Detener también borra las tareas programadas de la sesión (nada sigue solo)
       // Lazunox: Detener cierra los formularios MCP abiertos de la sesión (publica rejected/abort y contesta cancel al servidor).
       yield* elicitation.cancelSession(sessionID, "abort")
-      yield* state.cancel(sessionID, motivo === "persona" ? () => anotarParada(enCurso.detener(sessionID)) : undefined)
+      yield* aparte(
+        state.cancel(sessionID, motivo === "persona" ? () => anotarParada(enCurso.detener(sessionID)) : undefined),
+      )
       // Lazunox (7.6): gancho de usuario `Interrupt` (informativo: ningún fallo suyo impide la detención).
       yield* plugin
         .trigger("session.interrupt", { sessionID: String(sessionID) }, {})
         .pipe(Effect.catchCause(() => Effect.void))
     })
 
-    /**
-     * Deja constancia aunque la base esté ocupada: insiste por su cuenta hasta lograrlo y, mientras tanto, los avisos esperan. Quien detuvo
-     * recibe la confirmación con la parada ya guardada, o pasado `PLAZO_PARADA`.
-     */
-    const anotarParada = Effect.fnUntraced(function* (marca: Parada.Marca) {
-      const escritura = yield* db
-        .transaction(() => Parada.detenerHastaAhora(db, marca), { behavior: "immediate" })
+    /** Sigue hasta el final aunque el cliente que lo pidió se vaya: una parada a medias no quedaría guardada. */
+    const aparte = <A, E>(efecto: Effect.Effect<A, E>) =>
+      Effect.flatMap(efecto.pipe(Effect.forkIn(scope, { startImmediately: true })), (fibra) => Fiber.join(fibra))
+
+    /** Guarda la parada por su cuenta y con insistencia: no puede fallar para quien detiene. Mientras falte, los avisos esperan. */
+    const guardarParada = (marca: Parada.Marca) =>
+      db
+        .transaction(() => Parada.anotar(db, marca), { behavior: "immediate" })
         .pipe(
           Effect.sandbox,
           Effect.tapError((cause) => Effect.logError("no se pudo anotar la parada", { sessionID: marca.sessionID, cause })),
           Effect.retry(Schedule.exponential("100 millis").pipe(Schedule.either(Schedule.spaced("5 seconds")))),
-          Effect.ensuring(Effect.sync(() => enCurso.anotada(marca))),
+          // Solo si se logró: si el motor se cierra antes, la copia en disco la anota al volver a abrir.
+          Effect.tap(() => Effect.sync(() => enCurso.anotada(marca))),
           Effect.forkIn(scope, { startImmediately: true }),
         )
-      yield* Fiber.await(escritura).pipe(Effect.timeoutOption(PLAZO_PARADA))
+
+    yield* Effect.forEach(enCurso.recuperar(), guardarParada, { discard: true })
+
+    /** Quien detuvo recibe la confirmación con la parada ya guardada o, pasado `PLAZO_PARADA`, el aviso de que aún no consta. */
+    const anotarParada = Effect.fnUntraced(function* (marca: Parada.Marca) {
+      const escrita = yield* Fiber.await(yield* guardarParada(marca)).pipe(Effect.timeoutOption(PLAZO_PARADA))
+      if (Option.isSome(escrita)) return
+      yield* events.publish(Session.Event.Error, {
+        sessionID: marca.sessionID,
+        error: new NamedError.Unknown({
+          message:
+            "La tarea se detuvo, pero la base de datos está ocupada y todavía no se pudo guardar que la detuviste. Se sigue intentando.",
+        }).toObject(),
+      })
     })
 
     const cancelarTurno = Effect.fn("SessionPrompt.cancelarTurno")(function* (
@@ -305,14 +322,20 @@ const layer = Layer.effect(
       )
       if (otro) return false
       const corte = pedido.info.time.created
-      return yield* state.cancelIf(sessionID, {
+      const marca = yield* Deferred.make<Parada.Marca | undefined>()
+      const cortar = state.cancelIf(sessionID, {
         work: trabajo.work,
         requests: pendientes.filter(propio),
-        onStop: Effect.suspend(() => {
+        onStop: () => {
           for (const p of abiertos) if (propio(p.guardado)) p.detenido = true
-          return motivo === "persona" ? Parada.cortar(db, sessionID, corte) : Effect.void
-        }),
+          if (motivo === "persona") Deferred.doneUnsafe(marca, Effect.succeed(enCurso.marcar(sessionID, corte)))
+        },
       })
+      const anotar = Effect.flatMap(Deferred.await(marca), (m) => (m ? anotarParada(m) : Effect.void))
+      const [detenido] = yield* aparte(
+        Effect.all([cortar.pipe(Effect.ensuring(Deferred.succeed(marca, undefined))), anotar], { concurrency: "unbounded" }),
+      )
+      return detenido
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -789,7 +812,7 @@ const layer = Layer.effect(
             aborted = true
           }
           // Pudo detenerse antes de que existiera su mensaje: la parada se anotó sin él.
-          if (aborted && pedido.detenido) yield* Parada.cortar(db, input.sessionID, creado)
+          if (aborted && pedido.detenido) yield* guardarParada(enCurso.marcar(input.sessionID, creado))
           yield* finish
 
           if (Exit.isFailure(exit) && !aborted && !Cause.hasInterruptsOnly(exit.cause)) {
@@ -1511,7 +1534,9 @@ const layer = Layer.effect(
       const cerrar = Effect.sync(() => enCurso.cerrar(sessionID, propio))
       const decidir = Effect.gen(function* () {
         // La persona acaba de detener y aún no consta qué: puede ser el turno de este aviso.
-        if (enCurso.porAnotar()) return { estado: "espera" as const, motivo: "ocupada" as const }
+        const sesiones = yield* Parada.cadena(db, aviso.sessionID)
+        if (sesiones.some((id) => enCurso.porAnotar(id) !== undefined))
+          return { estado: "espera" as const, motivo: "ocupada" as const }
         const repetidos = yield* Parada.entregados(db, sessionID, aviso.ids)
         if (aviso.ids.every((id) => repetidos.includes(id))) return { estado: "repetido" as const }
         if (repetidos.length > 0) return { estado: "espera" as const, motivo: "parcial" as const, repetidos }

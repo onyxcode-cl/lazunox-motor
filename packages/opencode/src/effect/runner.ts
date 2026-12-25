@@ -35,15 +35,21 @@ export interface Target {
   readonly work: number
   /** Stopped along with the work. The rest of the pending requests keep their run. */
   readonly requests: readonly string[]
-  /** Runs under the lock, once it is certain that the work stops and before interrupting it. */
-  readonly onStop: Effect.Effect<void>
+  /** Runs in the same step that stops the work. It cannot fail, so nothing is left half stopped. */
+  readonly onStop: () => void
 }
 
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
 export class Busy extends Schema.TaggedErrorClass<Busy>()("RunnerBusy", {}) {}
 
+/** Interrupted work ends first: until then the next one only waits. Whoever stops it and whoever starts it decide in a single step. */
+interface Gate {
+  phase: "waiting" | "started" | "discarded"
+}
+
 interface RunHandle<A, E> {
   id: number
+  gate: Gate
   done: Deferred.Deferred<A, E | Cancelled>
   fiber: Fiber.Fiber<A, E>
   work: Effect.Effect<A, E>
@@ -55,6 +61,7 @@ interface RunHandle<A, E> {
 
 interface ShellHandle<A, E> {
   id: number
+  gate: Gate
   stops: number
   cancelled: Deferred.Deferred<void>
   ready?: Latch.Latch
@@ -172,18 +179,35 @@ export const make = <A, E = never>(
   // Interruptible: cancelling who waits does not free the others, because the work they wait for stays in `cleaning`.
   const cleaned = Effect.suspend(() => Effect.forEach([...cleaning], (fiber) => Fiber.await(fiber), { discard: true }))
 
+  const enter = (gate: Gate, work: Effect.Effect<A, E>) =>
+    cleaned.pipe(
+      Effect.andThen(
+        Effect.suspend(() => {
+          if (gate.phase === "discarded") return Effect.interrupt
+          gate.phase = "started"
+          return work
+        }),
+      ),
+    )
+
+  /** `false`: it was still waiting and will never start. */
+  const started = (gate: Gate) => {
+    if (gate.phase === "waiting") gate.phase = "discarded"
+    return gate.phase === "started"
+  }
+
   const startRun = (
     work: Effect.Effect<A, E>,
     done: Deferred.Deferred<A, E | Cancelled>,
   ): Effect.Effect<RunHandle<A, E>> =>
     Effect.gen(function* () {
       const id = next()
-      const fiber = yield* cleaned.pipe(
-        Effect.andThen(work),
+      const gate: Gate = { phase: "waiting" }
+      const fiber = yield* enter(gate, work).pipe(
         Effect.onExit((exit) => finishRun(id, done, exit)),
         Effect.forkIn(scope),
       )
-      return { id, done, fiber, work, stops, seen: new Set<string>() } satisfies RunHandle<A, E>
+      return { id, gate, done, fiber, work, stops, seen: new Set<string>() } satisfies RunHandle<A, E>
     })
 
   const finishShell = (id: number) =>
@@ -201,9 +225,10 @@ export const make = <A, E = never>(
       }),
     ).pipe(Effect.flatten)
 
-  const stopShell = (shell: ShellHandle<A, E>) =>
+  const stopShell = (shell: ShellHandle<A, E>, began: boolean) =>
     Effect.gen(function* () {
-      if (shell.ready) yield* shell.ready.await.pipe(Effect.exit, Effect.asVoid)
+      // Once started, it opens `ready` when there is something to clean up.
+      if (began && shell.ready) yield* shell.ready.await.pipe(Effect.exit, Effect.asVoid)
       yield* Deferred.succeed(shell.cancelled, undefined).pipe(Effect.asVoid)
       yield* Fiber.interrupt(shell.fiber)
     })
@@ -262,8 +287,9 @@ export const make = <A, E = never>(
         yield* onBusy
         const id = next()
         const cancelled = yield* Deferred.make<void>()
-        const fiber = yield* cleaned.pipe(Effect.andThen(work), Effect.ensuring(finishShell(id)), Effect.forkChild)
-        const shell = { id, stops, cancelled, ready, fiber } satisfies ShellHandle<A, E>
+        const gate: Gate = { phase: "waiting" }
+        const fiber = yield* enter(gate, work).pipe(Effect.ensuring(finishShell(id)), Effect.forkChild)
+        const shell = { id, gate, stops, cancelled, ready, fiber } satisfies ShellHandle<A, E>
         return [
           Effect.gen(function* () {
             const exit = yield* Fiber.await(fiber)
@@ -295,6 +321,7 @@ export const make = <A, E = never>(
       Effect.fnUntraced(function* (st) {
         if (st._tag === "Idle" || !(yield* allowed(st))) return [Effect.succeed(false), st] as const
         if (st._tag === "Running") {
+          started(st.run.gate)
           // Whoever sent a request that this run was serving, and that nobody stopped, waits for the next one.
           const served =
             st.run.stops === stops && owing().some((id) => !st.run.next?.requests.has(id) || st.run.seen.has(id))
@@ -320,11 +347,12 @@ export const make = <A, E = never>(
             following,
           ] as const
         }
+        const began = started(st.shell.gate)
         const late = st._tag === "ShellThenRun" ? st.run : undefined
         const following = yield* relay(late, st.shell.fiber)
         return [
           Effect.gen(function* () {
-            yield* stopShell(st.shell)
+            yield* stopShell(st.shell, began)
             yield* cleaned
             if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
             yield* idleIfCurrent()
@@ -377,7 +405,7 @@ export const make = <A, E = never>(
             owed.delete(id)
             if (st._tag === "Running") st.run.next?.requests.delete(id)
           }
-          yield* target.onStop
+          target.onStop()
           return true
         }),
       ),
