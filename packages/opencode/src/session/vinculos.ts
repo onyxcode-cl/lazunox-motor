@@ -5,6 +5,9 @@
 
 /** Un asunto que sale en más clases de pedidos que estas, y en más de la mitad, está en todas partes y no señala a ninguno. */
 const COMUN = 8
+/** Lo mismo para avisar de que falta algo, si lo que comparten es una palabra de tres letras. Casi todas son de enlace. */
+const CORTAS = 4
+const CORTA = /^(?!\p{Script=Arabic}|\p{Script=Hebrew}|\p{Script=Han}|\p{Script=Katakana})...$/u
 /** Pedidos con la misma plantilla a partir de los cuales son una serie. */
 const SERIE = 3
 /** Palabras de un pedido tan corto que puede no decir de qué habla: «mejor tres», «no, en azul». */
@@ -96,7 +99,7 @@ export function analizar(
 ) {
   const todas = pedidos.map(palabras)
   const { clase, rutina, base } = clases(todas)
-  const asuntos = pedidos.map(temas)
+  const asuntos = pedidos.map((p) => temas(p))
   // De cada asunto, el último pedido de cada clase que lo nombra. Una serie entera es una sola voz.
   const deSerie = (i: number, x: string) => base[i] !== undefined && asuntos[base[i]].has(x)
   const voces = new Map<string, Map<string, number>>()
@@ -108,7 +111,10 @@ export function analizar(
       voces.set(x, de.set(voz, i))
     }
   const total = new Set(clase).size
-  const comun = Math.max(COMUN, total / 2)
+  const muchas = Math.max(COMUN, total / 2)
+  const enTodas = (x: string) => voces.get(x)!.size > muchas
+  // «Bus» o «web» son un asunto y «los» o «the» no. No se distinguen sin saber el idioma: se citan juntos, y solo se avisa si es poco común.
+  const senala = (x: string) => !enTodas(x) && !(CORTA.test(x) && voces.get(x)!.size > CORTAS)
 
   // «Haz el lote 7», «haz el lote 8», «haz el lote 9» seguidos son tareas. «Que sean 4» y, más tarde, «que sean 6» contestan a cosas distintas.
   const tareas = new Set(
@@ -161,7 +167,7 @@ export function analizar(
     if (cuelga[i]) juntos.add(i - 1)
     if (rutina[i]) juntos.add(ultimos.get(clase[i])!)
     for (const x of asuntos[i]) {
-      if (voces.get(x)!.size > comun) continue
+      if (enTodas(x)) continue
       // El último que lo nombra aparte, y el último de la serie: puede ser una lista de tareas o el mismo cambio con otra cifra.
       const de = [...voces.get(x)!.values()].filter((j) => j > i)
       for (const serie of deSerie(i, x) ? [false] : [true, false]) {
@@ -174,8 +180,7 @@ export function analizar(
   const despues = pedidos.map((_, i) => {
     const juntos = new Set(colgados[i])
     for (const x of asuntos[i])
-      if (voces.get(x)!.size <= comun && !deSerie(i, x))
-        for (const j of voces.get(x)!.values()) if (j > i) juntos.add(j)
+      if (senala(x) && !deSerie(i, x)) for (const j of voces.get(x)!.values()) if (j > i) juntos.add(j)
     return [...juntos].sort((a, b) => b - a)
   })
   /** El pedido con todo lo que exige, y lo que exige eso. */

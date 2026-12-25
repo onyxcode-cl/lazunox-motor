@@ -4,6 +4,7 @@ import { RecorteResumen } from "@/session/recorte-resumen"
 import { AJUSTE } from "./conversaciones-ajuste"
 import { tanda } from "./conversaciones-medir"
 import { RESERVA } from "./conversaciones-reserva"
+import { RESERVA2 } from "./conversaciones-reserva2"
 
 const user = (text: string) =>
   ({ info: { role: "user" }, parts: [{ type: "text", text }] }) as unknown as SessionV1.WithParts
@@ -36,7 +37,8 @@ const REGLA = ["Haz el catálogo con una foto por producto.", "Cambia a dos foto
 describe("en conversaciones al azar, lo último que se dijo de cada tema", () => {
   for (const [nombre, idiomas, tope] of [
     ["con las que se ajustó", AJUSTE, 0],
-    ["con las de reserva", RESERVA, 0.002],
+    ["con la primera reserva", RESERVA, 0.002],
+    ["con la segunda reserva", RESERVA2, 0.002],
   ] as const)
     test(
       nombre,

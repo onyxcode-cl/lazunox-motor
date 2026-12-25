@@ -54,8 +54,8 @@ const TROZOS =
   /[\p{Script=Han}]+|[\p{Script=Katakana}ー]+|[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]+|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}])[\p{L}\p{N}])+/gu
 const seguidos = (texto: string, n: number) => Array.from({ length: Math.max(0, texto.length - n + 1) }, (_, i) => texto.slice(i, i + n))
 
-/** Raíces de cuatro letras: «incluyas» e «incluye», «borres» y «borra» son el mismo tema. */
-export const temas = (texto: string) =>
+/** Raíces de cuatro letras: «incluyas» e «incluye», «borres» y «borra» son el mismo tema. `minimo` es la palabra más corta que cuenta. */
+export const temas = (texto: string, minimo = 4) =>
   new Set(
     (texto.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().match(TROZOS) ?? [])
       .flatMap((p) => {
@@ -66,7 +66,7 @@ export const temas = (texto: string) =>
           const raiz = p.replace(/^(?:[وفبك]?ال|لل|ה)(?=.{3})/u, "")
           return raiz.length >= 3 ? [raiz.slice(0, 3)] : []
         }
-        return p.length >= 4 ? [p.slice(0, 4)] : []
+        return p.length >= minimo ? [p.slice(0, 4)] : []
       })
       .filter((p) => !VACIAS.has(p)),
   )
@@ -87,7 +87,7 @@ export function grupos(pedidos: string[]) {
       .join("\n"),
   )
   if (!condiciones.some(Boolean)) return []
-  const todos = pedidos.map(temas)
+  const todos = pedidos.map((p) => temas(p))
   const veces = new Map<string, number>()
   for (const t of todos) for (const x of t) veces.set(x, (veces.get(x) ?? 0) + 1)
   const propios = condiciones.map((c) => (c ? temas(c) : new Set<string>()))

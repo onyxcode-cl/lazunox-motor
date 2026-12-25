@@ -287,7 +287,7 @@ function repartir(
   }
   const { exige, despues, lejanos, unidad, sinCambio, suelto, unico, conversacion } = Vinculos.analizar(
     textos.map(Consigna.propio),
-    Condiciones.temas,
+    (texto) => Condiciones.temas(texto, 3),
     Condiciones.ajeno,
     faltan,
   )
