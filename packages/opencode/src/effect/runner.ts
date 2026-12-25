@@ -4,7 +4,12 @@ export interface Runner<A, E = never> {
   readonly state: State<A, E>
   readonly busy: boolean
   readonly ensureRunning: (work: Effect.Effect<A, E>, request?: Request) => Effect.Effect<A, E>
-  readonly startShell: (work: Effect.Effect<A, E>, ready?: Latch.Latch) => Effect.Effect<A, E | Busy>
+  /** `onStop` runs as soon as a stop is decided. The interruption itself only arrives after `ready`: work that opens it checks first. */
+  readonly startShell: (
+    work: Effect.Effect<A, E>,
+    ready?: Latch.Latch,
+    onStop?: () => void,
+  ) => Effect.Effect<A, E | Busy>
   /** Interrupts the current work. Requests without a finished run, unless `stop` came later, get a new one together. */
   readonly cancel: Effect.Effect<void>
   /** Number of stops so far. A request remembers the one in force when it was made. */
@@ -65,6 +70,7 @@ interface ShellHandle<A, E> {
   stops: number
   cancelled: Deferred.Deferred<void>
   ready?: Latch.Latch
+  onStop?: () => void
   fiber: Fiber.Fiber<A, E>
 }
 
@@ -276,7 +282,11 @@ export const make = <A, E = never>(
       }),
     ).pipe(Effect.flatten)
 
-  const startShell = (work: Effect.Effect<A, E>, ready?: Latch.Latch): Effect.Effect<A, E | Busy> =>
+  const startShell = (
+    work: Effect.Effect<A, E>,
+    ready?: Latch.Latch,
+    onStop?: () => void,
+  ): Effect.Effect<A, E | Busy> =>
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
@@ -289,7 +299,7 @@ export const make = <A, E = never>(
         const cancelled = yield* Deferred.make<void>()
         const gate: Gate = { phase: "waiting" }
         const fiber = yield* enter(gate, work).pipe(Effect.ensuring(finishShell(id)), Effect.forkChild)
-        const shell = { id, gate, stops, cancelled, ready, fiber } satisfies ShellHandle<A, E>
+        const shell = { id, gate, stops, cancelled, ready, onStop, fiber } satisfies ShellHandle<A, E>
         return [
           Effect.gen(function* () {
             const exit = yield* Fiber.await(fiber)
@@ -348,6 +358,7 @@ export const make = <A, E = never>(
           ] as const
         }
         const began = started(st.shell.gate)
+        st.shell.onStop?.()
         const late = st._tag === "ShellThenRun" ? st.run : undefined
         const following = yield* relay(late, st.shell.fiber)
         return [

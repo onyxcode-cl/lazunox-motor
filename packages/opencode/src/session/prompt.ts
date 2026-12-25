@@ -644,11 +644,12 @@ const layer = Layer.effect(
     const shellImpl = Effect.fn("SessionPrompt.shellImpl")(function* (
       input: ShellInput,
       pedido: Parada.EnCurso,
-      ready?: Latch.Latch,
+      ready: Latch.Latch,
+      parado: () => boolean,
     ) {
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const markReady = ready ? ready.open.pipe(Effect.asVoid) : Effect.void
+          const markReady = ready.open.pipe(Effect.asVoid)
           const { msg, part, cwd, creado } = yield* Effect.gen(function* () {
             const ctx = yield* InstanceState.context
             const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
@@ -769,6 +770,8 @@ const layer = Layer.effect(
 
           const exit = yield* restore(
             Effect.gen(function* () {
+              // Quien detuvo mientras se preparaba esperaba a que quedara guardada: la interrupción aún viene y la orden no debe adelantarse.
+              if (parado()) return yield* Effect.interrupt
               const shellEnv = yield* plugin.trigger(
                 "shell.env",
                 { cwd, sessionID: input.sessionID, callID: part.callID },
@@ -2818,8 +2821,15 @@ const layer = Layer.effect(
     )(function* (input: ShellInput) {
       const ready = yield* Latch.make()
       const pedido = enCurso.abrir(input.sessionID)
+      const orden = { parada: false }
       return yield* state
-        .startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, pedido, ready), ready)
+        .startShell(
+          input.sessionID,
+          lastAssistant(input.sessionID),
+          shellImpl(input, pedido, ready, () => orden.parada),
+          ready,
+          () => void (orden.parada = true),
+        )
         .pipe(Effect.ensuring(Effect.sync(() => enCurso.cerrar(input.sessionID, pedido))))
     })
 

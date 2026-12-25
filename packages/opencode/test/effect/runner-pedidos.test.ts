@@ -227,6 +227,38 @@ describe("Runner requests", () => {
   )
 
   it.live(
+    "a shell stopped while it prepares knows it before opening ready",
+    Effect.gen(function* () {
+      const s = yield* setup
+      for (const stop of [true, false]) {
+        const ready = yield* Latch.make()
+        const preparing = yield* Latch.make()
+        const prepared = yield* Latch.make()
+        const seen: boolean[] = []
+        let stopped = false
+        const work = Effect.uninterruptible(
+          preparing.open.pipe(
+            Effect.andThen(prepared.await),
+            Effect.andThen(ready.open),
+            // The same step that opens it: the interruption cannot have arrived yet.
+            Effect.andThen(Effect.sync(() => void seen.push(stopped))),
+            Effect.as("shell"),
+          ),
+        )
+        const shell = yield* s.runner.startShell(work, ready, () => void (stopped = true)).pipe(Effect.forkChild)
+        yield* preparing.await
+        const stopping = stop ? yield* s.runner.cancel.pipe(Effect.forkChild) : undefined
+        yield* yields(20)
+        yield* prepared.open
+        yield* Fiber.await(shell)
+        if (stopping) yield* Fiber.join(stopping)
+        expect(seen).toEqual([stop])
+        expect(s.runner.busy).toBe(false)
+      }
+    }),
+  )
+
+  it.live(
     "no arrival time loses or repeats a request",
     Effect.gen(function* () {
       for (const delay of Array.from({ length: 120 }, (_, i) => i)) {
