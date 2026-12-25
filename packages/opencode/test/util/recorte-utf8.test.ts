@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { finalUtf8, principioUtf8 } from "@/util/recorte-utf8"
+import { finalUtf8, principioUtf8, splitCharacter } from "@/util/recorte-utf8"
 
 // Codificando de verdad: `Buffer.byteLength` de Bun 1.3.14 cuenta de menos los sustitutos sueltos.
 const bytes = (texto: string) => Buffer.from(texto, "utf-8").length
@@ -71,19 +71,19 @@ describe("recorte UTF-8", () => {
     }
   })
 
-  test("los sustitutos que ya venían sueltos se conservan y cuentan 3 bytes", () => {
+  test("un sustituto que ya venía suelto sale como U+FFFD y cuenta 3 bytes", () => {
     const alto = "\ud83d"
     const bajo = "\ude42"
-    expect(principioUtf8(`a${alto}b`, 4)).toBe(`a${alto}`)
+    expect(principioUtf8(`a${alto}b`, 5)).toBe("a\ufffdb")
+    expect(principioUtf8(`a${alto}b`, 4)).toBe("a\ufffd")
     expect(principioUtf8(`a${alto}b`, 3)).toBe("a")
-    expect(finalUtf8(`a${bajo}b`, 4)).toBe(`${bajo}b`)
+    expect(finalUtf8(`a${bajo}b`, 4)).toBe("\ufffdb")
     expect(finalUtf8(`a${bajo}b`, 3)).toBe("b")
-    // Orden invertido: no es una pareja.
-    expect(principioUtf8(bajo + alto, 3)).toBe(bajo)
-    expect(finalUtf8(bajo + alto, 3)).toBe(alto)
-    // Uno suelto pegado a una pareja válida.
-    expect(principioUtf8(alto + "🙂", 6)).toBe(alto)
-    expect(finalUtf8("🙂" + bajo, 6)).toBe(bajo)
+    // Uno suelto pegado a una pareja válida, y una pareja partida por la ventana que se codifica.
+    expect(principioUtf8(alto + "🙂", 6)).toBe("\ufffd")
+    expect(finalUtf8("🙂" + bajo, 6)).toBe("\ufffd")
+    expect(principioUtf8("aa🙂", 3)).toBe("aa")
+    expect(finalUtf8("🙂aa", 3)).toBe("aa")
   })
 
   test("coincide con la versión ingenua en textos al azar, también rotos", () => {
@@ -114,11 +114,11 @@ describe("recorte UTF-8", () => {
       const max = azar(bytes(texto) + 4)
       const principio = principioUtf8(texto, max)
       const final = finalUtf8(texto, max)
-      expect(principio).toBe(principioIngenuo(texto, max))
-      expect(final).toBe(finalIngenuo(texto, max))
-      expect(texto.startsWith(principio) && texto.endsWith(final)).toBe(true)
+      expect(principio).toBe(principioIngenuo(texto, max).toWellFormed())
+      expect(final).toBe(finalIngenuo(texto, max).toWellFormed())
+      expect(texto.toWellFormed().startsWith(principio) && texto.toWellFormed().endsWith(final)).toBe(true)
       expect(Math.max(bytes(principio), bytes(final))).toBeLessThanOrEqual(max)
-      if (texto.isWellFormed()) expect(principio.isWellFormed() && final.isWellFormed()).toBe(true)
+      expect(principio.isWellFormed() && final.isWellFormed()).toBe(true)
     }
   })
 
@@ -136,5 +136,18 @@ describe("recorte UTF-8", () => {
       )
       expect(trozos.reduce((cola, trozo) => finalUtf8(cola + trozo, max), "")).toBe(finalUtf8(texto, max))
     }
+  })
+
+  // Contrato con el que lo usa OpenCode v2.6.7 (packages/core/src/shell.ts) al leer una ventana de bytes.
+  test("splitCharacter: carácter que cruza el corte, final aún abierto y bytes rotos", () => {
+    const texto = Buffer.from("a界🙂")
+    expect([0, 1, 4, 8].map((corte) => splitCharacter(texto, corte, false))).toEqual(Array(4).fill(undefined))
+    expect([2, 3].map((corte) => splitCharacter(texto, corte, false))).toEqual(Array(2).fill({ start: 1, end: 4 }))
+    expect([5, 6, 7].map((corte) => splitCharacter(texto, corte, false))).toEqual(Array(3).fill({ start: 4, end: 8 }))
+    const abierto = Buffer.from([0x61, 0xe7, 0x95])
+    expect(splitCharacter(abierto, 3, true)).toEqual({ start: 1, end: undefined })
+    expect(splitCharacter(abierto, 3, false)).toBeUndefined()
+    expect(splitCharacter(Buffer.from([0x80, 0x80, 0x80, 0x80]), 4, true)).toBeUndefined()
+    expect(splitCharacter(Buffer.from([0xe7, 0x41, 0x42]), 1, true)).toBeUndefined()
   })
 })
