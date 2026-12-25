@@ -125,14 +125,24 @@ function lector(hechas: readonly Instruccion[], python: boolean) {
 /** Un valor esperado nuevo solo puede calcular: si llama a otra cosa, podría ser el propio código que se comprueba. */
 const CALCULA = /^(?:Math|Number|BigInt|int|float|round|abs|floor|ceil|trunc|Fraction|Decimal|min|max)$/
 
-/** `nuevo` hace todo lo que hacía `viejo`, y quizá más. */
-export function contiene(nuevo: Texto, viejo: Texto): boolean {
+/** Escribirlo antes de lo que ya se comprobaba no ejecuta nada que pueda cambiar un objeto. */
+const inerte = (i: Instruccion) => {
+  const p = llano(i)
+  return (
+    esFuncion(i) || !p.some((x, k) => /^(?:for|\*)$/.test(x) || (x === "(" && k > 0) || (x === "." && p[k + 1] === "."))
+  )
+}
+
+/** `nuevo` hace todo lo que hacía `viejo`, y quizá más. `puras` son las funciones de las que se sabe que no cambian lo que reciben. */
+export function contiene(nuevo: Texto, viejo: Texto, puras: ReadonlySet<string> = new Set()): boolean {
   if (nuevo.python !== viejo.python || Math.max(nuevo.codigo.length, viejo.codigo.length) > MAX_CODIGO) return false
   const [ahora, previo] = [leer(nuevo), leer(viejo)]
   if (!ahora || !previo?.hechas.length || !previo.carga.isSubsetOf(ahora.carga)) return false
   const l = lector(previo.hechas, viejo.python)
   // Lo que falló al azar puede no volver a salir.
   if (l.azar) return false
+  /** Sin añadir nada que pueda llegar antes a un objeto por el que pasan varias llamadas. */
+  let estricto = l.conEstado
   const conocidos = new Set(l.texto.split(" ").filter((p) => NOMBRE.test(p)))
 
   /** La condición se cumple en todos los casos que ya se comprobaban: para ellos el valor esperado sigue siendo el mismo. */
@@ -204,7 +214,7 @@ export function contiene(nuevo: Texto, viejo: Texto): boolean {
   /** Más valores en lo que se recorre. Si cada caso depende de los anteriores, tiene que ser lo mismo. */
   const amplia = (n: Nodo | undefined, v: Nodo | undefined) => {
     const [x, y] = [n, v].map((m) => miembros(m, nuevo.python))
-    if (l.conEstado || !x || !y || !esGrupo(n) || !esGrupo(v) || n.abre !== v.abre) return false
+    if (estricto || !x || !y || !esGrupo(n) || !esGrupo(v) || n.abre !== v.abre) return false
     if (!literal(n.nodos) || !literal(v.nodos)) return false
     const tiene = new Set(x.map(junto))
     return y.every((t) => tiene.has(junto(t)))
@@ -213,7 +223,7 @@ export function contiene(nuevo: Texto, viejo: Texto): boolean {
     typeof n === "string" && typeof v === "string" && NUMERO.test(n) && NUMERO.test(v) && valor(n) >= valor(v)
   const iterable = (n: readonly Nodo[], v: readonly Nodo[]) => {
     if (igual(n, v)) return true
-    if (l.conEstado) return false
+    if (estricto) return false
     if (n.length === 1 && v.length === 1) return amplia(n[0], v[0])
     const [a, b] = [n[1], v[1]]
     if (n[0] !== "range" || v[0] !== "range" || n.length !== 2 || v.length !== 2 || !esGrupo(a) || !esGrupo(b))
@@ -236,7 +246,7 @@ export function contiene(nuevo: Texto, viejo: Texto): boolean {
     const tope = v.nodos.findIndex(
       (x, k) => /^<=?$/.test(String(v.nodos[k - 1])) && v.nodos[k + 1] === ";" && typeof x === "string",
     )
-    if (tope === -1 || l.conEstado || n.nodos.length !== v.nodos.length) return igual(n.nodos, v.nodos)
+    if (tope === -1 || estricto || n.nodos.length !== v.nodos.length) return igual(n.nodos, v.nodos)
     return v.nodos.every((x, k) => (k === tope ? sube(n.nodos[k], x) || n.nodos[k] === x : igual([n.nodos[k]!], [x])))
   }
 
@@ -295,14 +305,35 @@ export function contiene(nuevo: Texto, viejo: Texto): boolean {
   // Estructura entera: en Python, sacar una línea del bucle deja el mismo texto seguido.
   const instruccion = (n: Instruccion, v: Instruccion) =>
     JSON.stringify(n) === JSON.stringify(v) || (!esFuncion(v) && nodos(n.nodos, v.nodos) && bloque(n.cuerpo, v.cuerpo))
+  const conNombre = todas(ahora.hechas).some((i) => /^(?:test|it|describe)$/.test(String(i.nodos[0])))
+  /** Lo añadido corre después de todo lo de antes. Lo suelto puede adelantarse a las pruebas con nombre. */
+  const detras = (i: Instruccion, raiz: boolean) =>
+    raiz && (!conNombre || /^(?:test|it|describe)$/.test(String(i.nodos[0])))
   const bloque = (n: readonly Instruccion[], v: readonly Instruccion[], raiz = false): boolean => {
     let k = 0
     for (const i of n) {
       if (k < v.length && instruccion(i, v[k]!)) k++
-      else if (!añade(i) || (l.conEstado && !(raiz && k === v.length))) return false
+      else if (!añade(i)) return false
+      else if (estricto && !(k === v.length && detras(i, raiz)) && (l.conEstado || !inerte(i))) return false
     }
     return k === v.length
   }
+  if (!bloque(ahora.hechas, previo.hechas, true)) return false
+  if (estricto) return true
+  // Tiene las mismas llamadas, y quizá otras en medio. Con valores sueltos da igual; un objeto que comparten puede llegar cambiado.
+  const ids = new Map<string, number>()
+  const sigue = (hechas: readonly Instruccion[], entero: boolean) =>
+    RastroPrograma.rastro(hechas, {
+      python: nuevo.python,
+      nombra: (x, modulo) => (modulo ? `${modulo}.${x}` : x),
+      puras,
+      entero,
+      ids,
+    })
+  if ([previo, ahora].every((p) => RastroPrograma.independiente(sigue(p.hechas, false)))) return true
+  const antes = sigue(previo.hechas, true)
+  if (antes.completo && antes.hechos.isSubsetOf(sigue(ahora.hechas, true).hechos)) return true
+  estricto = true
   return bloque(ahora.hechas, previo.hechas, true)
 }
 

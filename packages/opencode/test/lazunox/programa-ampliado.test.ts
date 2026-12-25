@@ -781,3 +781,148 @@ test("en Python un paréntesis sin coma no es una lista que se amplía", () => {
   expect(ProgramaAmpliado.contiene(en('("ab", "c")'), en('("ab")'))).toBe(false)
   expect(ProgramaAmpliado.contiene(en('("ab", "c")'), en('("ab",)'))).toBe(true)
 })
+
+/** La función es opaca y puede cambiar lo que recibe: con un objeto compartido cuentan la identidad, el orden y las repeticiones. */
+describe("un objeto que pasa por varias llamadas", () => {
+  const funciones = [{ local: "extrae", propio: "extrae" }]
+  // Una instrucción por línea, igual en los dos lenguajes. Lo que va tras `=>` es el valor esperado.
+  const js = (lineas: string) => {
+    const una = (l: string): string => {
+      const bucle = /^(\s*)for (\w+) in (.*?):(.*)$/.exec(l)
+      if (bucle) return `${bucle[1]}for (const ${bucle[2]} of ${bucle[3]}) ${bucle[4] ? una(bucle[4].trim()) : "{"}`
+      const [hace, debe] = l.split(" => ")
+      if (debe) return `assert.deepEqual(${hace!.trim()}, ${debe})`
+      return l.replace(/^(\w+) = /, "const $1 = ")
+    }
+    const cuerpo = lineas.split("\n").map(una).join("\n")
+    return {
+      codigo: `import assert from 'node:assert/strict'; import { extrae } from './m.mjs'\n${cuerpo}${cuerpo.includes("{\n") ? "\n}" : ""}`,
+      python: false,
+    }
+  }
+  const py = (lineas: string) => ({
+    codigo: `from m import extrae\n${lineas.replace(/^(\s*(?:for .*: )?)(.*) => (.*)$/gm, "$1assert $2 == $3")}`,
+    python: true,
+  })
+  const juzga = (nuevo: string, viejo: string) =>
+    [js, py].flatMap((en) => [
+      ProgramaAmpliado.incluye([{ programa: en(nuevo), funciones }], { programa: en(viejo), funciones }),
+      ProgramaAmpliado.contiene(en(nuevo), en(viejo)),
+    ])
+  const a = "a = [2, 1]\n"
+
+  test.each<[string, string, string]>([
+    ["las dos líneas al revés", a + "extrae(a, 2) => 1\nextrae(a, 1) => 1", a + "extrae(a, 1) => 1\nextrae(a, 2) => 1"],
+    ["otra llamada delante", a + "extrae(a, 2) => 1\nextrae(a, 1) => 1", a + "extrae(a, 1) => 1"],
+    ["una llamada sin comparar delante", a + "extrae(a, 2)\nextrae(a, 1) => 1", a + "extrae(a, 1) => 1"],
+    ["una repetición menos", a + "extrae(a, 2) => 1", a + "extrae(a, 2) => 1\nextrae(a, 2) => 1"],
+    ["el recorrido al revés", a + "for x in [2, 1]: extrae(a, x) => 1", a + "for x in [1, 2]: extrae(a, x) => 1"],
+    ["el recorrido sin la repetición", a + "for x in [2]: extrae(a, x) => 1", a + "for x in [2, 2]: extrae(a, x) => 1"],
+    [
+      "un valor más en medio del recorrido",
+      a + "for x in [2, 3, 1]: extrae(a, x) => 1",
+      a + "for x in [2, 1]: extrae(a, x) => 1",
+    ],
+    [
+      "más vueltas del bucle de dentro",
+      a + "for x in [1, 2]:\n  for y in [1, 2, 3]: extrae(a, y) => 1",
+      a + "for x in [1, 2]:\n  for y in [1, 2]: extrae(a, y) => 1",
+    ],
+    [
+      "con otro nombre para el mismo objeto",
+      a + "b = a\nextrae(b, 2) => 1\nextrae(a, 1) => 1",
+      a + "b = a\nextrae(a, 1) => 1\nextrae(b, 2) => 1",
+    ],
+    [
+      "el objeto dentro de otro",
+      a + "c = [a, 5]\nextrae(c, 2) => 1\nextrae(a, 1) => 1",
+      a + "c = [a, 5]\nextrae(a, 1) => 1\nextrae(c, 2) => 1",
+    ],
+    [
+      "un elemento de la lista que se recorre",
+      "v = [[2, 1], [3]]\nextrae(v, 1) => 1\nfor x in v: extrae(x, 1) => 1",
+      "v = [[2, 1], [3]]\nfor x in v: extrae(x, 1) => 1\nextrae(v, 1) => 1",
+    ],
+    [
+      "un objeto que otra llamada unió al primero",
+      a + "b = [3]\nextrae(a, b) => 1\nextrae(b, 1) => 1\nextrae(a, 1) => 1",
+      a + "b = [3]\nextrae(a, b) => 1\nextrae(a, 1) => 1\nextrae(b, 1) => 1",
+    ],
+    [
+      "un valor leído de un objeto ya cambiado",
+      a + "extrae(a, 1) => 1\nx = a[0]\nextrae(x, 1) => 1",
+      a + "x = a[0]\nextrae(a, 1) => 1\nextrae(x, 1) => 1",
+    ],
+    ["sin mirar cómo quedó la entrada", a + "extrae(a, 1) => 1", a + "extrae(a, 1) => 1\na => [2, 1]"],
+    [
+      "el resultado se mira después de otra llamada",
+      a + "r = extrae(a, 1)\nextrae(a, 2) => 1\nr => 1",
+      a + "r = extrae(a, 1)\nr => 1\nextrae(a, 2) => 1",
+    ],
+  ])("no: %s", (_, nuevo, viejo) => {
+    expect(juzga(nuevo, viejo)).toEqual([false, false, false, false])
+    // El mismo programa se reconoce siempre: el «no» viene del cambio.
+    expect(juzga(viejo, viejo).filter((_, k) => k % 2)).toEqual([true, true])
+  })
+
+  test.each<[string, string, string]>([
+    ["otra llamada detrás", a + "extrae(a, 2) => 1\nextrae(a, 1) => 1", a + "extrae(a, 2) => 1"],
+    ["más vueltas al final", a + "for x in [2, 1, 3]: extrae(a, x) => 1", a + "for x in [2, 1]: extrae(a, x) => 1"],
+    [
+      "un objeto nuevo en cada vuelta, en otro orden",
+      "for x in [3, 1, 2]: extrae([x, 1], x) => 1",
+      "for x in [1, 2, 3]: extrae([x, 1], x) => 1",
+    ],
+    [
+      "otro objeto, delante",
+      a + "extrae([9], 1) => 1\nextrae(a, 2) => 1\nextrae(a, 1) => 1",
+      a + "extrae(a, 2) => 1\nextrae(a, 1) => 1",
+    ],
+    ["valores sueltos en otro orden", "extrae(2, 1) => 1\nextrae(1, 1) => 1", "extrae(1, 1) => 1\nextrae(2, 1) => 1"],
+  ])("sí: %s", (_, nuevo, viejo) => {
+    const [incluyeJs, contieneJs, incluyePy, contienePy] = juzga(nuevo, viejo)
+    expect([incluyeJs || contieneJs, incluyePy || contienePy]).toEqual([true, true])
+  })
+
+  test("el recorrido escrito vuelta a vuelta vale solo en el mismo orden", () => {
+    const viejo = a + "for x in [2, 1]: extrae(a, x) => 1"
+    expect(juzga(a + "extrae(a, 2) => 1\nextrae(a, 1) => 1", viejo)).toEqual([true, false, true, false])
+    expect(juzga(a + "extrae(a, 1) => 1\nextrae(a, 2) => 1", viejo)).toEqual([false, false, false, false])
+  })
+
+  test("dentro de pruebas con nombre, y con lo suelto que quizá corre antes", () => {
+    const en = (cuerpo: string) => ({
+      codigo: `import assert from 'node:assert'; import { extrae } from './m.mjs'\nconst a = [2, 1]\n${cuerpo}`,
+      python: false,
+    })
+    const prueba = (n: number) => `test('p${n}', () => { assert.equal(extrae(a, ${n}), 1) })\n`
+    expect(ProgramaAmpliado.contiene(en(prueba(2) + prueba(1)), en(prueba(2)))).toBe(true)
+    expect(ProgramaAmpliado.contiene(en(prueba(1) + prueba(2)), en(prueba(2)))).toBe(false)
+    expect(ProgramaAmpliado.contiene(en(prueba(2) + "assert.equal(extrae(a, 1), 1)"), en(prueba(2)))).toBe(false)
+  })
+
+  test("dos bucles en la misma línea son dos instrucciones", () => {
+    const en = (cuerpo: string) => ({
+      programa: {
+        codigo: `import assert from 'node:assert'; import { extrae } from './m.mjs'; ${cuerpo}`,
+        python: false,
+      },
+      funciones,
+    })
+    const uno = "for (const x of ['a']) { assert.equal(extrae(x, 1), 1) }"
+    const dos = `${uno} for (const y of ['b']) { assert.equal(extrae(y, 2), 1) }`
+    expect(ProgramaAmpliado.incluye([en(uno)], en(dos))).toBe(false)
+    expect(ProgramaAmpliado.incluye([en(dos)], en(dos))).toBe(true)
+  })
+
+  test("muchas vueltas sobre el mismo objeto no bloquean", () => {
+    const en = (n: number) =>
+      js(a + "extrae(a, 1) => 1").codigo +
+      `\nfor (let i = 0; i < ${n}; i++) for (let j = 0; j < ${n}; j++) assert.equal(extrae(a, i), j)`
+    const inicio = performance.now()
+    const p = (n: number) => ({ codigo: en(n), python: false })
+    expect(ProgramaAmpliado.contiene(p(5000), p(4999))).toBe(false)
+    expect(ProgramaAmpliado.incluye([{ programa: p(5000), funciones }], { programa: p(4999), funciones })).toBe(false)
+    expect(performance.now() - inicio).toBeLessThan(3000)
+  })
+})

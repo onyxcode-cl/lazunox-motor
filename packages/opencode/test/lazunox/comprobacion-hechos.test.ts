@@ -629,6 +629,11 @@ describe("un fallo con objetos solo se da por superado si se repite de verdad", 
       "const a = [2, 1]\nassert.equal(turno(a, 1), true)\nassert.equal(turno(a, 2), true)",
       "const a = [2, 1]\nassert.equal(turno(a, 2), true)\nassert.equal(turno(a, 1), true)",
     ],
+    [
+      "una consulta repetida que se quita",
+      "const a = [2, 1]\nfor (const x of [2, 2]) assert.equal(turno(a, x), true)",
+      "const a = [2, 1]\nfor (const x of [2]) assert.equal(turno(a, x), true)",
+    ],
   ])("un objeto que la función vacía, sigue pendiente: %s", (_, viejo, nuevo) => {
     const con = (codigo: string) =>
       estado(
