@@ -856,7 +856,7 @@ const layer = Layer.effect(
         const base = SoloGratis.marcador()
         yield* session.updatePart({
           ...base,
-          metadata: { ...(freeOnly ? base.metadata : {}), [REENVIO]: userMessage.id, [Continuidad.ORIGINAL]: Continuidad.identidad(pedido) },
+          metadata: { ...(freeOnly ? base.metadata : {}), [REENVIO]: userMessage.id, [MessageV2.DE_COMPACTACION]: userMessage.id, [Continuidad.ORIGINAL]: Continuidad.identidad(pedido) },
           id: PartID.ascending(),
           sessionID: input.sessionID,
           messageID: copia.id,
@@ -1171,7 +1171,7 @@ const layer = Layer.effect(
               // Internal marker for auto-compaction followups so provider plugins
               // can distinguish them from manual post-compaction user prompts.
               // This is not a stable plugin contract and may change or disappear.
-              metadata: { compaction_continue: true, ...(freeOnly ? SoloGratis.marca : {}) },
+              metadata: { compaction_continue: true, [MessageV2.DE_COMPACTACION]: userMessage.id, ...(freeOnly ? SoloGratis.marca : {}) },
               synthetic: true,
               text,
               time: {

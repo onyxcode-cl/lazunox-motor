@@ -743,12 +743,28 @@ function orderCompacted(result: WithParts[]) {
         (msg) =>
           !(msg.info.role === "assistant" ? msg.info.summary : msg.parts.some((part) => part.type === "compaction")),
       ),
+    // The request resent by the compaction, or its continuation, goes before anything the person wrote after the marker,
+    // even if that message was stored later.
+    ...result.slice(compactionIndex + 1).filter((msg) => compactacionDe(msg) === compaction.info.id),
     // A correction received while summarizing is newer than the retained tail. Earlier attempts at this summary are not
     // part of the conversation.
     ...result
       .slice(compactionIndex + 1)
-      .filter((msg) => !(msg.info.role === "assistant" && msg.info.summary && msg.info.parentID === compaction.info.id)),
+      .filter(
+        (msg) =>
+          compactacionDe(msg) !== compaction.info.id &&
+          !(msg.info.role === "assistant" && msg.info.summary && msg.info.parentID === compaction.info.id),
+      ),
   ]
+}
+
+/** Metadato de los mensajes que añade una compactación en nombre de la persona. Su valor es el marcador que los originó. */
+export const DE_COMPACTACION = "lazunox_compactacion"
+
+function compactacionDe(msg: WithParts) {
+  if (msg.info.role !== "user") return
+  const marca = msg.parts.find((p) => p.type === "text" && p.synthetic && p.metadata?.[DE_COMPACTACION])
+  return marca?.type === "text" ? marca.metadata?.[DE_COMPACTACION] : undefined
 }
 
 export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -759,13 +775,24 @@ export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: Ses
 // ([compaction-user, summary, ...retained tail..., continue-user]), so array
 // position is not chronological. IDs are only a deterministic tie-breaker
 // because imported messages do not necessarily have monotonic IDs.
+// A message added by a compaction ranks as its marker: it stands for an earlier request, so it never hides a real one that
+// was still being prepared (attachments, hooks) when the compaction looked for newer messages.
 export function latest(msgs: WithParts[]) {
   let user: User | undefined
+  let lugar: Info | undefined
   let assistant: Assistant | undefined
   let finished: Assistant | undefined
   for (const msg of msgs) {
     const info = msg.info
-    if (info.role === "user" && isAfter(info, user)) user = info
+    if (info.role === "user") {
+      const marcador = compactacionDe(msg)
+      const propio = (marcador && msgs.find((m) => m.info.id === marcador)?.info) || info
+      // Con el mismo lugar que su marcador, gana el mensaje añadido.
+      if (propio === lugar ? propio !== info : isAfter(propio, lugar)) {
+        user = info
+        lugar = propio
+      }
+    }
     if (info.role === "assistant" && isAfter(info, assistant)) assistant = info
     if (
       info.role === "assistant" &&

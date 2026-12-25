@@ -1172,10 +1172,30 @@ const layer = Layer.effect(
         })
       }
 
-      yield* sessions.updateMessage(info)
-      for (const part of parts) yield* sessions.updatePart(part)
+      // Los adjuntos y los complementos pueden tardar. El pedido ocupa el lugar del momento en que se guarda, detrás de todo lo que ya
+      // hay: con la hora de llegada quedaría delante de una compactación empezada entretanto, que lo daría por resumido sin haberlo visto.
+      // Idea adaptada de OpenCode v2.6.7, packages/core/src/session/inbox.ts (MIT): el sitio se decide al entregar, no al recibir.
+      const guardado = yield* database.db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const ultimo = (yield* MessageV2.page({ sessionID: input.sessionID, limit: 1, partType: "compaction" }).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.orDie,
+              )).items[0]
+              const guardado: SessionV1.User = {
+                ...info,
+                time: { ...info.time, created: Math.max(Date.now(), (ultimo?.info.time.created ?? 0) + 1) },
+              }
+              yield* sessions.updateMessage(guardado)
+              for (const part of parts) yield* sessions.updatePart(part)
+              return guardado
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.catchTag("SqlError", Effect.die))
 
-      return { info, parts }
+      return { info: guardado, parts }
     }, Effect.scoped)
 
     const prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
