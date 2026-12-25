@@ -7163,7 +7163,7 @@
             }
           }
         },
-        "description": "Create and send a new message to a session asynchronously, starting the session if needed and returning immediately.",
+        "description": "Create and send a new message to a session asynchronously, starting the session if needed. Returns once the message is stored, without waiting for the reply. Any other status means that it was not stored; sending it again with the same messageID never duplicates it.",
         "summary": "Send async message",
         "requestBody": {
           "content": {
@@ -16029,6 +16029,9 @@
             "additionalProperties": {
               "type": "boolean"
             }
+          },
+          "noReply": {
+            "type": "boolean"
           }
         },
         "required": ["id", "sessionID", "role", "time", "agent", "model"],

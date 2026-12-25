@@ -1,4 +1,3 @@
-import { GanchoRechazoError } from "@/plugin/lazunox-rechazo"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -15,6 +14,8 @@ import { SessionCompaction } from "@/session/compaction"
 import { PausaCompactacion } from "@/session/pausa-compactacion"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
+import { PedidoGuardado } from "@/session/pedido-guardado"
+import type { Image } from "@/image/image"
 import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
@@ -23,7 +24,7 @@ import { Todo } from "@/session/todo"
 import * as Uso from "@/session/uso"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
-import { Cause, Effect, Option, Schema, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Option, Schema, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
@@ -394,22 +395,37 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof PromptPayload.Type
     }) {
       yield* admitirMensaje(ctx.params.sessionID)
-      yield* promptSvc.prompt({ ...ctx.payload, sessionID: ctx.params.sessionID }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.gen(function* () {
-            yield* Effect.logError("prompt_async failed", { sessionID: ctx.params.sessionID, cause })
-            // B2: el rechazo de un gancho viaja solo con su motivo (sin la pila de Cause.pretty).
-            const rechazo = cause.reasons.filter(Cause.isDieReason).find((r) => GanchoRechazoError.isInstance(r.defect))
-            yield* events.publish(Session.Event.Error, {
-              sessionID: ctx.params.sessionID,
-              error: new NamedError.Unknown({
-                message: rechazo ? (rechazo.defect as GanchoRechazoError).message : Cause.pretty(cause),
-              }).toObject(),
-            })
-          }),
-        ),
+      const sessionID = ctx.params.sessionID
+      // Se confirma cuando el pedido ya está guardado. Todo va en una fibra aparte: si el cliente corta la espera, el pedido sigue su curso.
+      const guardado = yield* Deferred.make<Exit.Exit<unknown, Image.Error>>()
+      yield* promptSvc.admitir({ ...ctx.payload, sessionID }).pipe(
+        Effect.onExit((exit) => Deferred.succeed(guardado, exit)),
+        Effect.matchCauseEffect({
+          onFailure: (cause) =>
+            Effect.logError("prompt_async not saved", { sessionID, cause }).pipe(
+              Effect.andThen(events.publish(Session.Event.Error, { sessionID, error: PedidoGuardado.rechazo(cause).error })),
+            ),
+          onSuccess: (pedido) =>
+            pedido.turno.pipe(
+              Effect.catchCause((cause) =>
+                Effect.logError("prompt_async failed", { sessionID, cause }).pipe(
+                  Effect.andThen(
+                    events.publish(Session.Event.Error, {
+                      sessionID,
+                      error: new NamedError.Unknown({ message: Cause.pretty(cause) }).toObject(),
+                    }),
+                  ),
+                ),
+              ),
+            ),
+        }),
         Effect.forkIn(scope, { startImmediately: true }),
       )
+      const exit = yield* Deferred.await(guardado)
+      if (Exit.isFailure(exit)) {
+        const rechazo = PedidoGuardado.rechazo(exit.cause)
+        return HttpServerResponse.jsonUnsafe(rechazo.error, { status: rechazo.status })
+      }
       return HttpApiSchema.NoContent.make()
     })
 
