@@ -88,7 +88,6 @@ describe("los pasos se acumulan al insistir (bucle real)", () => {
     ["otra vacía", vacia, RespuestaVacia.ERROR_SIN_PASOS],
     ["una herramienta anunciada sin pedir", anuncio, RespuestaVacia.ERROR_SIN_PASOS],
     ["una llamada que ya no tocaba", busca, RespuestaVacia.ERROR_SIN_PASOS],
-    ["un texto cortado", () => corte("Llevo la mitad del informe."), RespuestaVacia.ERROR_SIN_TERMINAR],
   ] as const)
     it.instance(`steps=2: tras el último paso, ${nombre} no genera otra petición`, () =>
       Effect.gen(function* () {
@@ -101,6 +100,19 @@ describe("los pasos se acumulan al insistir (bucle real)", () => {
         expect(otro).toMatchObject({ eleccion: ["auto", "none", "auto", "none"], error: undefined, texto: "Hecho." })
       }),
     )
+
+  it.instance("steps=2: un texto cortado en el último paso se conserva, se explica y no genera otra petición", () =>
+    Effect.gen(function* () {
+      const { llm, pedir, estado } = yield* abrir("build", 2)
+      yield* llm.push(vacia(), corte("Llevo la mitad del informe."))
+      const r = yield* estado(yield* pedir())
+      expect(r).toMatchObject({ eleccion: ["auto", "none"], error: undefined })
+      expect(r.texto).toContain(RespuestaVacia.NOTA_SIN_PASOS)
+      yield* llm.push(dice("Aquí está el resto."))
+      yield* pedir("Continúa.")
+      expect(JSON.stringify((yield* llm.inputs).at(-1))).toContain("Llevo la mitad del informe.")
+    }),
+  )
 
   it.instance("con pasos de sobra, varias respuestas sin nada separadas por trabajo gastan cada una el suyo", () =>
     Effect.gen(function* () {

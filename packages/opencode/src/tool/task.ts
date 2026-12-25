@@ -11,7 +11,7 @@ import { SessionID, MessageID } from "../session/schema"
 import { MessageV2 } from "../session/message-v2"
 import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
-import { esParcial, marcarParcial } from "../agent/parcial"
+import { esParcial, LLAMADA_SIN_PASOS, marcarParcial } from "../agent/parcial"
 import * as Exhaustividad from "../agent/exhaustividad"
 import { ContextoMinimo } from "../session/contexto-minimo"
 import { AyudanteHeredado } from "../session/heredado"
@@ -477,7 +477,11 @@ export const TaskTool = Tool.define(
               : result.info.error.name
           return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${message}`))
         }
-        const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
+        // Una llamada que llegó con los pasos ya gastados no hace fallar el informe que la acompaña.
+        const failed = result.parts.findLast(
+          (item) =>
+            item.type === "tool" && item.state.status === "error" && !item.state.error.includes(LLAMADA_SIN_PASOS),
+        )
         if (failed?.type === "tool" && failed.state.status === "error") {
           return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${failed.state.error}`))
         }

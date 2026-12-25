@@ -60,6 +60,9 @@ const resumen = Layer.succeed(
 /** Lazunox (Q1.1): conectores que el MCP falso dice que siguen conectando (los tests lo cambian entre pasos). */
 export const mcpPendientes: { nombres: string[] } = { nombres: [] }
 
+/** Herramientas que ofrece el MCP falso. Vacío salvo en las pruebas que las necesitan. */
+export const mcpHerramientas: { todas: Record<string, MCP.McpTool> } = { todas: {} }
+
 const mcpVacio = Layer.succeed(
   MCP.Service,
   MCP.Service.of({
@@ -67,7 +70,7 @@ const mcpVacio = Layer.succeed(
     clients: () => Effect.succeed({}),
     instructions: () => Effect.succeed([]),
     pendientes: () => Effect.sync(() => [...mcpPendientes.nombres]),
-    tools: () => Effect.succeed({}),
+    tools: () => Effect.sync(() => mcpHerramientas.todas),
     prompts: () => Effect.succeed({}),
     resources: () => Effect.succeed({}),
     resourceTemplates: () => Effect.succeed({}),
@@ -158,9 +161,7 @@ export const reemplazos = [
 ] as const
 
 /** `it.instance(nombre, () => Effect, { config })` con el bucle real y el proveedor HTTP falso. */
-export const it = testEffect(
-  LayerNode.compile(raiz, reemplazos),
-)
+export const it = testEffect(LayerNode.compile(raiz, reemplazos))
 
 /** Como `it`, pero con un Plugin falso que registra cada `trigger` (nombre y entrada) y deja la salida intacta. */
 export const registroDeTriggers: { name: string; input: unknown }[] = []

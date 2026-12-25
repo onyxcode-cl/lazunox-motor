@@ -85,7 +85,7 @@ import { marcaModoPlan } from "./plan-modo"
 import { ContextoMinimo } from "./contexto-minimo"
 import { InstruccionesDiff } from "./instrucciones-diff"
 import { VistazoCarpeta } from "./vistazo-carpeta"
-import { ultimoPasoSinHerramientas } from "../agent/parcial"
+import { sinEjecutar, ultimoPasoSinHerramientas } from "../agent/parcial"
 import { AvisosCambios } from "./avisos-cambios"
 import * as ExhaustividadExplore from "../agent/exhaustividad"
 import { SessionTurnos } from "./turnos"
@@ -1277,6 +1277,45 @@ const layer = Layer.effect(
       })
     })
 
+    const fallarRespuesta = Effect.fnUntraced(function* (
+      asistente: SessionV1.Assistant,
+      error: NonNullable<SessionV1.Assistant["error"]>,
+    ) {
+      asistente.error = error
+      yield* sessions.updateMessage(asistente)
+      yield* events.publish(Session.Event.Error, { sessionID: asistente.sessionID, error })
+    })
+
+    /**
+     * El agente gastó sus pasos y la última respuesta no cerró el pedido. Se dice en vez de terminar en silencio. Si hay texto, un ayudante o un
+     * objetivo en marcha lo entregan tal cual: quien los espera ya sabe que llegaron a su límite.
+     */
+    const cerrarSinPasos = Effect.fn("SessionPrompt.cerrarSinPasos")(function* (
+      session: Session.Info,
+      asistente: SessionV1.Assistant,
+      parts: SessionV1.Part[],
+      estructurada = false,
+    ) {
+      if (estructurada || !parts.some(RespuestaVacia.visibleText)) {
+        const message = RespuestaVacia.ERROR_SIN_PASOS
+        return yield* fallarRespuesta(
+          asistente,
+          estructurada
+            ? new SessionV1.StructuredOutputError({ message, retries: 0 }).toObject()
+            : new NamedError.Unknown({ message }).toObject(),
+        )
+      }
+      if (session.parentID !== undefined || Objetivo.activo(String(session.id))) return
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        messageID: asistente.id,
+        sessionID: asistente.sessionID,
+        type: "text",
+        text: "\n\n" + RespuestaVacia.NOTA_SIN_PASOS,
+        metadata: { [RespuestaVacia.MARCA]: "sin-pasos" },
+      })
+    })
+
     const avisarFalloPlan = (asistente: SessionV1.Assistant) =>
       sessions.updatePart({
         id: PartID.ascending(),
@@ -1634,17 +1673,11 @@ const layer = Layer.effect(
       const cierre = CierreTurno.paraContinuar(msgs)
       if (!cierre) return { seguir: false }
       const { user: lastUser, assistant: asistente } = cierre
-      const fallar = Effect.fnUntraced(function* (message: string) {
-        asistente.error = new NamedError.Unknown({ message }).toObject()
-        yield* sessions.updateMessage(asistente)
-        yield* events.publish(Session.Event.Error, { sessionID, error: asistente.error })
-        return { seguir: false, detener: true, ganchos, recupera: false }
-      })
       // Insistir es seguir con el mismo pedido: los pasos ya dados cuentan. Con otro pedido delante se atiende ese, desde cero.
       const insistir = Effect.fnUntraced(function* (texto: string, marca: string) {
-        const recupera = yield* esUltimoPedido(lastUser)
-        if (recupera) yield* mensajeSintetico(sessionID, lastUser, texto, { [marca]: "aviso" })
-        return { seguir: true, detener: false, ganchos, recupera }
+        const acumula = yield* esUltimoPedido(lastUser)
+        if (acumula) yield* mensajeSintetico(sessionID, lastUser, texto, { [marca]: "aviso" })
+        return { seguir: true, detener: false, ganchos, acumula }
       })
       const inicio = intentos.findLast((m) => m.info.role === "user")
       const rechazo = CierreTurno.huboRechazo(intentos, inicio?.info.id ?? lastUser.id)
@@ -1663,11 +1696,8 @@ const layer = Layer.effect(
         )
       ) {
         if (!agotado) return yield* insistir(SalidaCortada.AVISO_SINTETICO, SalidaCortada.MARCA)
-        const error = RespuestaVacia.errorSinPasos(
-          cierre.parts,
-          session.parentID !== undefined || Objetivo.activo(id) !== undefined,
-        )
-        if (error) return yield* fallar(error)
+        yield* cerrarSinPasos(session, asistente, cierre.parts)
+        if (asistente.error) return { seguir: false, detener: true }
       }
       // Un cierre sin nada que mostrar no es una respuesta. Tras un rechazo o sin presupuesto no se insiste, y volver a un turno que ya
       // estaba cerrado no lo reabre.
@@ -1679,10 +1709,12 @@ const layer = Layer.effect(
       ) {
         const agent = yield* agents.get(lastUser.agent)
         const tope = ExhaustividadExplore.topeEfectivo(agent?.steps, ExhaustividadExplore.nivelDe(id)) ?? Infinity
-        if (agotado || ComprobacionCambio.pasosDados(historial) >= tope)
-          return yield* fallar(RespuestaVacia.ERROR_SIN_PASOS)
+        const sinPasos = agotado || ComprobacionCambio.pasosDados(historial) >= tope
         const parado = RespuestaVacia.exhausted(intentos) ? RespuestaVacia.ERROR : CierreTurno.sinAvance(intentos)
-        return yield* parado ? fallar(parado) : insistir(RespuestaVacia.AVISO, RespuestaVacia.MARCA)
+        const mensaje = sinPasos ? RespuestaVacia.ERROR_SIN_PASOS : parado
+        if (!mensaje) return yield* insistir(RespuestaVacia.AVISO, RespuestaVacia.MARCA)
+        yield* fallarRespuesta(asistente, new NamedError.Unknown({ message: mensaje }).toObject())
+        return { seguir: false, detener: true }
       }
       let sinGancho = false
 
@@ -1915,16 +1947,8 @@ const layer = Layer.effect(
           // Tras el último paso no se pide nada más: ni si no llegó a responder, ni si el proveedor mandó una llamada que ya no tocaba.
           if (anterior && anterior.id === ultimo && anterior.parentID === lastUser.id && !tasks.length) {
             const parts = msgs.findLast((m) => m.info.id === anterior.id)?.parts ?? []
-            const cerrado = ultimoPasoSinHerramientas() && lastUser.format?.type !== "json_schema"
-            if (cerrado || !parts.some((p) => p.type === "tool")) {
-              const mensaje = RespuestaVacia.errorSinPasos(
-                parts,
-                session.parentID !== undefined || Objetivo.activo(String(sessionID)) !== undefined,
-              )
-              if (!mensaje) break
-              anterior.error = new NamedError.Unknown({ message: mensaje }).toObject()
-              yield* sessions.updateMessage(anterior)
-              yield* events.publish(Session.Event.Error, { sessionID, error: anterior.error })
+            if (ultimoPasoSinHerramientas() || !parts.some((p) => p.type === "tool")) {
+              yield* cerrarSinPasos(session, anterior, parts, lastUser.format?.type === "json_schema")
               break
             }
           }
@@ -2243,7 +2267,10 @@ const layer = Layer.effect(
                 ...(notaCiclo ? [{ role: "user" as const, content: notaCiclo }] : []),
                 ...(isLastStep && !closeTodo ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
               ],
-              tools,
+              tools:
+                isLastStep && !closeTodo && ultimoPasoSinHerramientas()
+                  ? sinEjecutar(tools, format.type === "json_schema" ? "StructuredOutput" : undefined)
+                  : tools,
               model,
               toolChoice: closeTodo
                 ? "auto"
@@ -2337,7 +2364,7 @@ const layer = Layer.effect(
           // Insistir tras una respuesta vacía o cortada no devuelve pasos. El objetivo, un gancho Stop y el aviso de comprobación piden otro
           // turno a propósito y cada uno trae su propio tope.
           if (despues.seguir)
-            return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos, "recupera" in despues && despues.recupera ? pasos : 0)
+            return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos, "acumula" in despues && despues.acumula ? pasos : 0)
 
           const asistente = CierreTurno.paraPlan(intentos, session, step)
           if (!despues.detener && asistente && !Presupuesto.estaAgotado(String(sessionID), session.metadata)) {

@@ -1,3 +1,5 @@
+import type { Tool } from "ai"
+
 /**
  * Lazunox (2A, P06): `max_turns` marca la salida «parcial».
  *
@@ -27,4 +29,30 @@ export function marcarParcial(texto: string, maxTurns: number, taskId?: string):
  * fuerza `toolChoice: "none"` SIN quitar la lista de herramientas (para no romper la caché del prompt).
  * `LAZUNOX_ULTIMO_PASO_SIN_HERRAMIENTAS=0` lo apaga.
  */
-export const ultimoPasoSinHerramientas = (env: NodeJS.ProcessEnv = process.env) => env.LAZUNOX_ULTIMO_PASO_SIN_HERRAMIENTAS !== "0"
+export const ultimoPasoSinHerramientas = (env: NodeJS.ProcessEnv = process.env) =>
+  env.LAZUNOX_ULTIMO_PASO_SIN_HERRAMIENTAS !== "0"
+
+export const LLAMADA_SIN_PASOS =
+  "NO se ejecutó: el agente ya gastó todos sus pasos en este pedido y en el último no se usan herramientas. Nada cambió. Si todavía hace falta, vuelve a pedirla cuando la persona diga que continúes."
+
+const sinPasos = async () => {
+  throw new Error(LLAMADA_SIN_PASOS)
+}
+
+/** ¿Esta herramienta no va a hacer nada? Entonces tampoco hay que pedirle permiso a nadie por ella. */
+export const estaBloqueada = (herramienta?: Tool) => herramienta?.execute === sinPasos
+
+/**
+ * `toolChoice: "none"` es solo un ruego: algunos proveedores mandan la llamada igual y el SDK la ejecuta en cuanto llega. En el último paso las
+ * herramientas conservan su definición, para no romper la caché, pero ninguna actúa salvo `permitida`, la que entrega el resultado.
+ *
+ * Adaptado de OpenCode v2.6.7, packages/core/src/session/runner/step.ts, líneas 129-132 (MIT). Allí todas pasan por `executeTool`. Aquí el
+ * punto común es la lista que recibe la petición, sea cual sea el transporte.
+ */
+export const sinEjecutar = (tools: Record<string, Tool>, permitida?: string): Record<string, Tool> =>
+  Object.fromEntries(
+    Object.entries(tools).map(([nombre, herramienta]) => [
+      nombre,
+      nombre === permitida ? herramienta : { ...herramienta, execute: sinPasos },
+    ]),
+  )

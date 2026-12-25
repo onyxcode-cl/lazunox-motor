@@ -24,6 +24,7 @@ import * as Presupuesto from "./presupuesto"
 import type { PausaCompactacion } from "./pausa-compactacion"
 import * as SalidaCortada from "./salida-cortada"
 import * as Uso from "./uso"
+import { estaBloqueada } from "../agent/parcial"
 import { entradaGuardada, metadatosGuardados, textoParaElModelo, textoGuardado } from "./sanitizar-partes"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
@@ -152,6 +153,7 @@ const layer = Layer.effect(
         crudo: {},
       }
       let aborted = false
+      let herramientas: LLM.StreamInput["tools"] = {}
 
       const parse = (e: unknown) =>
         MessageV2.fromError(e, {
@@ -534,7 +536,7 @@ const layer = Layer.effect(
                       .map((part) => (part.type === "tool" ? Bucles.firma(part.tool, part.state.input) : "")),
                   )
                 : undefined
-            if (!identicas && largo === undefined) return
+            if ((!identicas && largo === undefined) || estaBloqueada(herramientas[value.name])) return
 
             const agent = yield* agents.get(ctx.assistantMessage.agent)
             yield* permission.ask({
@@ -902,6 +904,7 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
         })
         ctx.needsCompaction = false
+        herramientas = streamInput.tools
         // Lazunox (7.18): huella de herramientas y sistema de esta petición, para explicar fallos de caché (solo en memoria).
         Uso.registrarHuella(
           String(ctx.assistantMessage.id),
