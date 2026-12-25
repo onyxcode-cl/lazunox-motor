@@ -5,6 +5,7 @@ import { SessionParadaTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Deferred, Effect, Fiber } from "effect"
 import { Question } from "../../src/question"
+import { MessageV2 } from "../../src/session/message-v2"
 import { AyudanteHeredado } from "../../src/session/heredado"
 import { Detenido } from "../../src/session/detenido"
 import type { SessionID } from "../../src/session/schema"
@@ -73,6 +74,32 @@ describe("retomar lo detenido", () => {
     }),
   )
 
+  it.instance("deshacerlo también vale con una nota de fondo en medio, y cancela sus tareas aunque avanzaran", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const todos = yield* Todo.Service
+      const { id } = yield* x.nueva()
+      yield* x.llm.tool("todowrite", { todos: [{ content: "t", status: "pending", priority: "high" }] })
+      yield* x.llm.hang
+      const n = yield* x.llm.calls
+      yield* pararEn(x, id, n + 2, yield* x.pide(id, A).pipe(Effect.forkChild))
+      yield* x.avisa(id, (yield* mensaje(x, id, A)).info.id, ["exit:1"])
+      yield* x.llm.reset
+      for (let i = 0; i < 4; i++) yield* x.llm.text("listo")
+      yield* x.pide(id, "continúa")
+      expect((yield* todos.get(id)).map((t) => t.status)).toEqual(["pending"])
+      yield* todos.update({
+        sessionID: id,
+        todos: (yield* todos.get(id)).map((t) => ({ ...t, status: "in_progress" })),
+      })
+      yield* x.revert.revert({ sessionID: id, messageID: (yield* mensaje(x, id, "continúa")).info.id })
+      yield* x.llm.reset
+      yield* x.hecho(id, B)
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      expect((yield* todos.get(id)).map((t) => t.status)).toEqual(["cancelled"])
+    }),
+  )
+
   it.instance("una nota de un trabajo de fondo en medio no lo impide", () =>
     Effect.gen(function* () {
       const x = yield* montar()
@@ -81,6 +108,60 @@ describe("retomar lo detenido", () => {
       expect(yield* x.avisa(id, turno, ["exit:1"])).toMatchObject({ estado: "nota" })
       yield* x.hecho(id, "continúa")
       expect(yield* ultimo(x)).toContain("ORDEN-ALFA")
+    }),
+  )
+})
+
+describe("lo que se encargó a un ayudante", () => {
+  const encarga = Effect.fnUntraced(function* (x: Montaje, id: SessionID) {
+    yield* x.llm.tool("task", {
+      description: "Limpiar DESC-HIJA",
+      prompt: "Encargo ORDEN-HIJA",
+      subagent_type: "general",
+    })
+    yield* x.llm.hang
+    const n = yield* x.llm.calls
+    yield* pararEn(x, id, n + 2, yield* x.pide(id, A).pipe(Effect.forkChild))
+    return (yield* x.sessions.children(id))[0]!.id
+  })
+  /** El modelo vuelve a llamar al mismo ayudante. Devuelve lo que leyó este. */
+  const vuelve = Effect.fnUntraced(function* (
+    x: Montaje,
+    id: SessionID,
+    pedido: string,
+    prompt: string,
+    hija: SessionID,
+  ) {
+    yield* x.llm.reset
+    yield* x.llm.tool("task", { description: "Otra vez", prompt, subagent_type: "general", task_id: hija })
+    yield* x.llm.text("hecho por el ayudante")
+    yield* x.llm.text("listo")
+    const n = yield* x.llm.calls
+    yield* x.pide(id, pedido)
+    const hits = (yield* x.llm.hits).slice(n)
+    return JSON.stringify(
+      hits.map((h) => h.body).find((b) => JSON.stringify(b).includes(prompt) && !JSON.stringify(b).includes(pedido)),
+    )
+  })
+
+  it.instance("no lo reactiva el propio modelo, y sí la persona, hasta que lo deshace", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      const hija = yield* encarga(x, id)
+      expect(yield* vuelve(x, id, B, "sigue donde ibas", hija)).not.toContain("ORDEN-HIJA")
+      expect(yield* ultimo(x)).not.toMatch(/DESC-HIJA|ORDEN-HIJA|ORDEN-ALFA/)
+    }),
+  )
+
+  it.instance("se retoma con el pedido y se vuelve a anular con él", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      const hija = yield* encarga(x, id)
+      expect(yield* vuelve(x, id, "continúa", "Termina lo que falta", hija)).toContain("ORDEN-HIJA")
+      yield* x.revert.revert({ sessionID: id, messageID: (yield* mensaje(x, id, "continúa")).info.id })
+      expect(yield* vuelve(x, id, B, "Cuenta los archivos", hija)).not.toContain("ORDEN-HIJA")
     }),
   )
 })
@@ -123,6 +204,36 @@ describe("lo que no se detuvo", () => {
       const texto = yield* ultimo(x)
       expect(texto).toContain("REGLA-UNO")
       expect(texto).not.toContain("ORDEN-ALFA")
+    }),
+  )
+
+  it.instance("salvo que ya hubiera otro mensaje esperando: el motor seguía con los dos", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const preguntas = yield* Question.Service
+      const { id } = yield* x.nueva()
+      yield* x.llm.tool("question", {
+        questions: [{ question: "¿Cuál?", header: "Cuál", options: [{ label: "Uno", description: "1" }] }],
+      })
+      yield* x.llm.hang
+      const n = yield* x.llm.calls
+      const uno = yield* x.pide(id, A).pipe(Effect.forkChild)
+      const pregunta = yield* pollWithTimeout(
+        preguntas.list().pipe(Effect.map((l) => l[0])),
+        "no llegó la pregunta",
+        "10 seconds",
+      )
+      const dos = yield* x.pide(id, "Y además ORDEN-DOS.").pipe(Effect.forkChild)
+      yield* pollWithTimeout(
+        x.usuarios(id).pipe(Effect.map((ms) => (ms.length > 1 ? true : undefined))),
+        "no se guardó el segundo",
+        "5 seconds",
+      )
+      yield* preguntas.reject(pregunta.id)
+      yield* pararEn(x, id, n + 2, uno)
+      yield* Fiber.await(dos)
+      yield* x.hecho(id, B)
+      expect(yield* ultimo(x)).not.toMatch(/ORDEN-ALFA|ORDEN-DOS/)
     }),
   )
 
@@ -331,6 +442,22 @@ describe("lo que se conserva en un pedido detenido", () => {
       expect(visto).toContain("GUARDADO")
       expect(visto).not.toContain("TAREA-ALFA")
     }
+  })
+
+  test("la marca de una respuesta no viaja como texto, ni con razonamiento firmado", () => {
+    const respuesta = {
+      info: { id: "m2", role: "assistant", providerID: "test", modelID: "m", time: { created: 1 } },
+      parts: [
+        { type: "reasoning", text: "pienso", metadata: { anthropic: { signature: "firma" } } },
+        texto("hecho"),
+        Detenido.marca({ tipo: "respuesta" }),
+      ],
+    } as unknown as SessionV1.WithParts
+    const modeloFalso = { providerID: "test", id: "m", api: { id: "m", npm: "@ai-sdk/anthropic" }, capabilities: {} }
+    return Effect.runPromise(MessageV2.toModelMessagesEffect([respuesta], modeloFalso as never)).then((enviado) => {
+      expect(JSON.stringify(enviado)).toContain("hecho")
+      expect(JSON.stringify(enviado)).not.toContain('"text":" "')
+    })
   })
 
   test("la elección de «solo gratis» que hizo entonces, no la de un pedido anterior", () => {

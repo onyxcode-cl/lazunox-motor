@@ -1,7 +1,7 @@
 // Guarda y retira la marca de los pedidos que la persona detuvo. Qué significa cada marca y qué lee el modelo está en `detenido.ts`.
 import path from "path"
 import { Database } from "@opencode-ai/core/database/database"
-import { PartTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable } from "@opencode-ai/core/session/sql"
 import { AbortedError, SessionV1 } from "@opencode-ai/core/v1/session"
 import { and, eq, sql } from "drizzle-orm"
 import { Effect } from "effect"
@@ -20,7 +20,7 @@ import { PedidoPendiente } from "./pedido-pendiente"
 import { RespuestaVacia } from "./respuesta-vacia"
 import { ResumenDegradado } from "./resumen-degradado"
 import * as SalidaCortada from "./salida-cortada"
-import { PartID, SessionID, type MessageID } from "./schema"
+import { MessageID, PartID, SessionID } from "./schema"
 import type { Session } from "./session"
 import { Todo } from "./todo"
 
@@ -41,12 +41,15 @@ const sigueElPedido = (m: SessionV1.WithParts) =>
 
 /**
  * ¿Terminó el turno con esta respuesta? Una parada no lo termina, y con llamadas propias por contestar el modelo aún tenía que leer su resultado.
- * `ultima`: es la última respuesta a ese pedido. Descartar una pregunta acaba el turno ahí, sin otro cierre.
+ * `ultima`: es la última respuesta a ese pedido. Un permiso rechazado o una pregunta descartada acaban el turno ahí, sin otro cierre, salvo que ya
+ * hubiera otro mensaje esperando (`siguiente`: cuándo se escribió): entonces el motor siguió con los dos.
  */
-function cierra(m: SessionV1.WithParts, ultima: boolean) {
+function cierra(m: SessionV1.WithParts, ultima: boolean, siguiente: number | undefined) {
   if (m.info.role !== "assistant" || m.info.summary) return false
   if (m.info.error) return !AbortedError.isInstance(m.info.error)
-  if (m.info.structured !== undefined || (ultima && CierreTurno.huboRechazo([m], m.info.parentID))) return true
+  if (m.info.structured !== undefined) return true
+  const esperaba = siguiente !== undefined && siguiente < (m.info.time.completed ?? Infinity)
+  if (ultima && !esperaba && CierreTurno.huboRechazo([m], m.info.parentID)) return true
   return (
     CierreTurno.finalizo(m.info.finish) &&
     !m.parts.some((p) => p.type === "tool" && !p.metadata?.providerExecuted && !CierreTurno.interrumpida(p))
@@ -185,13 +188,15 @@ export function crear(deps: {
     vistas.add(sessionID)
     // Basta con llegar al pedido que contestó la última respuesta terminada: lo anterior ya se atendió.
     let cierre: SessionV1.Assistant | undefined
+    let siguiente: number | undefined
     const padres = new Set<MessageID>()
     const msgs = yield* leer(sessionID, (m) => {
       if (cierre && m.info.id === cierre.parentID) return true
+      if (m.info.role === "user" && !m.info.noReply) siguiente = m.info.time.created
       if (m.info.role !== "assistant" || m.info.time.created > hora) return false
       const ultima = !padres.has(m.info.parentID)
       padres.add(m.info.parentID)
-      if (!cierra(m, ultima)) return false
+      if (!cierra(m, ultima, siguiente)) return false
       // Si el pedido de ese cierre se borró, el turno terminado anterior ya queda fuera.
       if (cierre) return m.info.parentID !== cierre.parentID
       cierre = m.info
@@ -217,6 +222,7 @@ export function crear(deps: {
       return i > respuesta && sigueElPedido(m) ? [{ m, i, tipo: "aviso" }] : []
     })
     const primero = nuevos[0]
+    const deAyudantes: SessionV1.Info[] = []
     if (primero) {
       const suyas = msgs.filter((m, i) => i > primero.i && m.info.role === "assistant" && m.info.time.created <= hora)
       const canceladas = suyas.some(lista) ? yield* cancelarTareas(sessionID, primero.m.info.id) : undefined
@@ -234,14 +240,22 @@ export function crear(deps: {
       // El encargo a un ayudante es parte del pedido: si después se le vuelve a hablar, tampoco debe leerlo como orden.
       for (const hija of ayudantes(suyas)) {
         if (vistas.has(hija)) continue
+        // Se detuvo por su cuenta casi a la vez. Con la misma hora se reconoce como parte de este pedido, y se retoma con él.
+        const desde = suyas.find((m) => ayudantes([m]).includes(hija))!.info.time.created
+        for (const m of yield* leer(hija)) {
+          const d = Detenido.vigente(m)
+          if (d && (d.hora ?? 0) >= desde && d.hora !== hora) yield* poner(m, { ...d, hora })
+        }
         const suya = { ...marca, sessionID: hija, corte: undefined, recuperada: true }
         const hasta = yield* Parada.corteDe(db, suya)
-        if (hasta !== undefined) yield* marcar(suya, hasta, vistas)
+        if (hasta !== undefined) deAyudantes.push(...(yield* marcar(suya, hasta, vistas)))
       }
     }
     // Los que marcó otra vuelta de esta misma parada pueden no tener copia todavía.
     const sinCopia = msgs.filter((m) => Detenido.es(m) && Detenido.datos(m)?.hora === hora && !Detenido.datos(m)?.ruta)
-    return [...sinCopia, ...nuevos.flatMap((n) => (n.tipo === "pedido" ? [n.m] : []))].map((m) => m.info)
+    return [...sinCopia, ...nuevos.flatMap((n) => (n.tipo === "pedido" ? [n.m] : []))]
+      .map((m) => m.info)
+      .concat(deAyudantes)
   })
 
   /** Un resumen hecho a mitad del pedido lo cuenta como trabajo en curso. Se sustituye por lo que consta guardado. */
@@ -275,7 +289,9 @@ export function crear(deps: {
     for (const r of resumidos) {
       const hasta = visibles.findIndex((m) => m.info.time.created >= r.marcador.info.time.created)
       const texto = ResumenDegradado.sinPedido({
-        messages: hasta < 0 ? visibles : visibles.slice(0, hasta),
+        messages: (hasta < 0 ? visibles : visibles.slice(0, hasta)).map((m, i) =>
+          i < inicioDetenido ? m : { ...m, parts: m.parts.map(Detenido.sinOrden) },
+        ),
         detenidos: Math.max(0, inicioDetenido),
         previousSummary: anterior && MessageV2.summaryText(anterior),
       })
@@ -309,42 +325,74 @@ export function crear(deps: {
   const devolverTareas = Effect.fnUntraced(function* (
     sessionID: SessionID,
     suyas: NonNullable<Detenido.Datos["tareas"]>,
-    viva: boolean,
+    devolver: boolean,
   ) {
     if (!suyas.length) return
     yield* todos.update({
       sessionID,
       todos: (yield* todos.get(sessionID)).map((t) => {
         const antes = suyas.find((x) => Todo.mismaTarea(x, t))
-        if (!antes || t.status !== (viva ? "cancelled" : antes.status)) return t
-        return { ...t, status: viva ? antes.status : "cancelled" }
+        if (!antes || (devolver ? t.status !== "cancelled" : !viva(t))) return t
+        return { ...t, status: devolver ? antes.status : "cancelled" }
       }),
     })
   })
 
+  /** Un pedido detenido y lo que se encargó por él a sus ayudantes se retoman, o se vuelven a detener, a la vez. */
+  const cambiar = Effect.fnUntraced(function* (
+    msgs: readonly SessionV1.WithParts[],
+    suyo: (d: Detenido.Datos) => boolean,
+    retomado: MessageID | undefined,
+  ) {
+    const vistas = new Set<SessionID>()
+    let grupos: { sessionID: SessionID; msgs: readonly SessionV1.WithParts[] }[] = msgs[0]
+      ? [{ sessionID: msgs[0].info.sessionID, msgs }]
+      : []
+    while (grupos.length) {
+      const hijas: SessionID[] = []
+      for (const grupo of grupos) {
+        vistas.add(grupo.sessionID)
+        const suyos = grupo.msgs.flatMap((m) => {
+          const d = Detenido.datos(m)
+          return d && suyo(d) ? [{ m, d }] : []
+        })
+        for (const { m, d } of suyos) yield* poner(m, { ...d, retomado })
+        yield* devolverTareas(
+          grupo.sessionID,
+          suyos.flatMap((x) => x.d.tareas ?? []),
+          retomado !== undefined,
+        )
+        hijas.push(...ayudantes(suyos.map((x) => x.m)).filter((id) => !vistas.has(id)))
+      }
+      grupos = []
+      for (const sessionID of new Set(hijas)) grupos.push({ sessionID, msgs: yield* leer(sessionID) })
+    }
+  })
+
+  /** Un pedido de verdad, no una nota ni el resultado de un trabajo de fondo. */
+  const deLaPersona = (m: SessionV1.WithParts, avisos: ReadonlySet<string>) =>
+    !(m.info.role === "user" && m.info.noReply) && !avisos.has(m.info.id) && Continuidad.pedidoReal(m)
+
   /** Deshacer el mensaje con el que se retomó devuelve lo detenido a como estaba. */
   const deshacerRetomados = Effect.fn("DetenerPedidos.deshacerRetomados")(function* (sessionID: SessionID) {
-    const msgs = yield* leer(sessionID, (m) => Continuidad.pedidoReal(m) && Detenido.datos(m)?.retomado === undefined)
-    const ids = new Set<string>(msgs.map((m) => m.info.id))
-    for (const m of msgs) {
-      const d = Detenido.datos(m)
-      if (!d?.retomado || ids.has(d.retomado)) continue
-      yield* poner(m, { ...d, retomado: undefined })
-      yield* devolverTareas(sessionID, d.tareas ?? [], false)
+    const avisos = yield* Parada.mensajesDeAviso(db, sessionID)
+    const msgs = yield* leer(sessionID, (m) => deLaPersona(m, avisos) && Detenido.datos(m)?.retomado === undefined)
+    // En un ayudante, el mensaje que lo retomó está en la conversación de quien le encargó el trabajo.
+    for (const id of new Set(msgs.flatMap((m) => Detenido.datos(m)?.retomado ?? []))) {
+      const sigue = yield* db
+        .select({ id: MessageTable.id })
+        .from(MessageTable)
+        .where(eq(MessageTable.id, MessageID.make(id)))
+        .get()
+        .pipe(Effect.orDie)
+      if (!sigue) yield* cambiar(msgs, (d) => d.retomado === id, undefined)
     }
   })
 
   /** La persona pidió seguir: lo último que detuvo vuelve a valer tal como lo escribió, con sus tareas. `id`: el mensaje que lo pide. */
   const retomar = Effect.fn("DetenerPedidos.retomar")(function* (sessionID: SessionID, id: MessageID) {
     const avisos = yield* Parada.mensajesDeAviso(db, sessionID)
-    const msgs = yield* leer(
-      sessionID,
-      (m) =>
-        m.info.id !== id &&
-        !(m.info.role === "user" && m.info.noReply) &&
-        !avisos.has(m.info.id) &&
-        Continuidad.pedidoReal(m),
-    )
+    const msgs = yield* leer(sessionID, (m) => m.info.id !== id && deLaPersona(m, avisos))
     const marcados = msgs.flatMap((m) => {
       const d = Detenido.vigente(m)
       return d ? [{ m, d }] : []
@@ -352,12 +400,7 @@ export function crear(deps: {
     const hora = marcados.findLast((x) => x.d.tipo === "pedido" || x.d.tipo === "aviso")?.d.hora
     if (hora === undefined) return
     const suyos = marcados.filter((x) => x.d.hora === hora)
-    for (const { m, d } of suyos) yield* poner(m, { ...d, retomado: id })
-    yield* devolverTareas(
-      sessionID,
-      suyos.flatMap((x) => x.d.tareas ?? []),
-      true,
-    )
+    yield* cambiar(msgs, (d) => d.hora === hora && d.retomado === undefined, id)
     // Un resumen hecho después de detener ya no lo cuenta: su texto va con el mensaje que lo retoma.
     const aLaVista = new Set(
       (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))).map(

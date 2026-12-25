@@ -233,6 +233,9 @@ function sinAvance(texto: string) {
 
 const MAX_HECHAS = 60
 const MAX_TEXTO_HECHO = 8_000
+/** Lo ya contestado no está en ningún otro sitio: el resumen del modelo que lo recogía se descarta. */
+const MAX_CONVERSACION = 24_000
+const MAX_MENSAJE = 4_000
 const MAX_RESULTADO = 300
 
 /**
@@ -245,7 +248,7 @@ export function sinPedido(input: { messages: ReadonlyArray<Mensaje>; detenidos: 
   const previo = input.previousSummary && sinAvance(deDegradado(input.previousSummary)?.resumenModelo ?? input.previousSummary)
   const conversacion = antes.flatMap((m) => {
     const texto = m.info.role === "user" ? textoPersona(m) : textoAsistente(m)
-    return texto ? [`- ${m.info.role === "user" ? "Persona" : "Asistente"}: ${plano(enLinea(texto, MAX_PEDIDO))}`] : []
+    return texto ? [`- ${m.info.role === "user" ? "Persona" : "Asistente"}: ${plano(enLinea(texto, MAX_MENSAJE))}`] : []
   })
   // Con su resultado: el resumen del modelo, que lo contaba, ya no se usa.
   const hechas = input.messages
@@ -266,7 +269,7 @@ export function sinPedido(input: { messages: ReadonlyArray<Mensaje>; detenidos: 
   }
   return [
     ...(previo ? ["Resumen anterior a ese pedido:", plano(recortar(previo, MAX_PREVIO)), ""] : []),
-    ...seccion("Conversación anterior a ese pedido, ya contestada:", conversacion, MAX_TEXTO_HECHO),
+    ...seccion("Conversación anterior a ese pedido, ya contestada:", conversacion, MAX_CONVERSACION),
     ...seccion("Acciones ya ejecutadas (no las repitas):", hechas.map((t) => `- ${plano(t)}`), MAX_TEXTO_HECHO),
     ...seccion("Archivos:", archivos.map((a) => `- ${a.ruta}${a.escrito ? " (modificado)" : ""}`), 4_000),
   ]

@@ -90,6 +90,9 @@ const deEstado = (p: Parte) =>
 /** Metadato de los mensajes con los que el motor ordena trabajar por su cuenta: una tarea programada, un plan aprobado, un cambio de agente. */
 export const SIGUE = "lazunoxSigue"
 
+/** Metadato del texto que un agente encarga a un ayudante: no lo escribió la persona, así que nunca retoma lo que ella detuvo. */
+export const DE_AGENTE = "lazunoxDeAgente"
+
 const ENCARGO = "[Encargo de un pedido que la persona detuvo]"
 const LISTA = "[Lista de tareas de un pedido que la persona detuvo. Está anulada.]"
 
@@ -97,7 +100,7 @@ const LISTA = "[Lista de tareas de un pedido que la persona detuvo. Está anulad
 const PLAN_PEGADO = /\n\nPlan: (?:si|marqué) «[^\n]*$/
 
 /** Las llamadas que solo repiten la orden: su lista de tareas y lo que se le encargó a un ayudante. Lo demás son hechos y se queda. */
-function sinOrden(p: Parte): Parte {
+export function sinOrden(p: Parte): Parte {
   if (p.type !== "tool") return p
   if (p.tool === "todowrite") {
     const state = { ...p.state, input: { todos: [] } }
@@ -105,7 +108,11 @@ function sinOrden(p: Parte): Parte {
   }
   const estado =
     p.state.status === "completed" ? { ...p.state, output: p.state.output.replace(PLAN_PEGADO, "") } : p.state
-  return { ...p, state: p.tool === "task" ? { ...estado, input: { ...estado.input, prompt: ENCARGO } } : estado }
+  return {
+    ...p,
+    state:
+      p.tool === "task" ? { ...estado, input: { ...estado.input, description: ENCARGO, prompt: ENCARGO } } : estado,
+  }
 }
 export const repiteOrden = (p: Parte) =>
   p.type === "tool" &&

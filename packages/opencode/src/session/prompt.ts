@@ -232,8 +232,13 @@ const layer = Layer.effect(
         cancel: (sessionID: SessionID) => cancel(sessionID, "automatico"),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
         // El mismo canal sirve para task, skills y avisos de ayudantes en segundo plano.
-        prompt: (input: PromptInput) =>
-          prompt(freeOnly ? { ...input, parts: [...input.parts, SoloGratis.marcador()] } : input).pipe(Effect.catch(Effect.die)),
+        prompt: (input: PromptInput) => {
+          // Lo escribe el agente, no la persona: un «sigue» suyo no retoma lo que ella detuvo.
+          const parts = input.parts.map((p) =>
+            p.type === "text" && !p.synthetic ? { ...p, metadata: { ...p.metadata, [Detenido.DE_AGENTE]: true } } : p,
+          )
+          return prompt({ ...input, parts: freeOnly ? [...parts, SoloGratis.marcador()] : parts }).pipe(Effect.catch(Effect.die))
+        },
       } satisfies TaskPromptOps
     })
 
@@ -1405,7 +1410,7 @@ const layer = Layer.effect(
                 return guardado
               }
               const escrito = parts.filter((p) => !("synthetic" in p && p.synthetic))
-              if (!guardado.noReply && escrito.length === 1 && escrito[0]!.type === "text" && Detenido.pideRetomar(escrito[0]!.text)) {
+              if (!guardado.noReply && escrito.length === 1 && escrito[0]!.type === "text" && !escrito[0]!.metadata?.[Detenido.DE_AGENTE] && Detenido.pideRetomar(escrito[0]!.text)) {
                 const texto = yield* detenidos.retomar(input.sessionID, guardado.id)
                 if (texto) {
                   const parte = assign({

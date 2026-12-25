@@ -208,13 +208,23 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
       messageID: userMessage.info.id,
       sessionID: userMessage.info.sessionID,
       type: "text",
-      text: exists
-        ? `${BUILD_SWITCH}\n\nA plan file exists at ${plan}. You should execute on the plan defined within it`
-        : BUILD_SWITCH,
+      text: BUILD_SWITCH,
       synthetic: true,
       metadata: { [Detenido.ESTADO]: true },
     })
     userMessage.parts.push(part)
+    // Aparte: es una orden, y si la persona detiene este turno deja de valer. El cambio de modo, no.
+    if (exists)
+      userMessage.parts.push(
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: userMessage.info.id,
+          sessionID: userMessage.info.sessionID,
+          type: "text",
+          text: `A plan file exists at ${plan}. You should execute on the plan defined within it`,
+          synthetic: true,
+        }),
+      )
     return input.messages
   }
 
