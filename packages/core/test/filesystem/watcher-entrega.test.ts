@@ -1,4 +1,6 @@
 // Lazunox: toda suscripción nativa que llega a existir se libera una vez, llegue cuando llegue.
+// Los casos de entrega tardía y liberación única parten de OpenCode v2.6.7,
+// packages/core/test/filesystem/watcher.test.ts (MIT).
 // El módulo nativo se sustituye con `Watcher.Native` para cada servicio; el módulo global no se toca.
 import { $ } from "bun"
 import { describe, expect } from "bun:test"
@@ -122,7 +124,7 @@ describe("entrega de suscripciones del vigilante", () => {
     }),
   )
 
-  it.effect("cerrando antes de que las fibras empiecen, no espera y libera al llegar", () =>
+  it.effect("cerrando enseguida, no espera y libera al llegar", () =>
     Effect.gen(function* () {
       const native = yield* start
       yield* native.close

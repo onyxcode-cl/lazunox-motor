@@ -4,7 +4,7 @@ export * as Watcher from "./watcher"
 import { createWrapper } from "@parcel/watcher/wrapper"
 import type ParcelWatcher from "@parcel/watcher"
 import { makeLocationNode } from "../effect/app-node"
-import { Cause, Context, Effect, Exit, Layer, Scope } from "effect"
+import { Cause, Context, Effect, Layer, Scope } from "effect"
 import { FileSystemWatcher } from "@opencode-ai/schema/filesystem-watcher"
 import path from "path"
 import { Config } from "../config"
@@ -92,33 +92,37 @@ const layer = Layer.effect(
       }
     }
 
-    // Lazunox: cada suscripción tiene su propio scope, que se cierra con el servicio o al vencer el plazo.
-    // Se libera como finalizador de ese scope; si llega con el scope ya cerrado, Effect lo ejecuta en el acto.
-    // La entrega se atiende fuera de la fibra que espera, porque esa puede interrumpirse antes de empezar.
-    const subscribe = Effect.fnUntraced(function* (directory: string, ignore: string[]) {
-      const owned = yield* Scope.fork(scope)
+    // Adaptado de OpenCode v2.6.7, packages/core/src/filesystem/watcher.ts (MIT): `subscribeDirectory`.
+    // Si la fibra se interrumpe o vence el plazo, la suscripción pendiente se cierra en cuanto llega.
+    // Lazunox: la que llega a tiempo queda como finalizador del servicio, y los fallos tardíos se anotan.
+    // La fibra arranca en el acto: interrumpida antes de empezar, no habría pedido ni anotado nada.
+    const subscribe = (directory: string, ignore: string[]) => {
       const report = (message: string, error: unknown) =>
         Effect.logError(message, { directory, cause: Cause.pretty(Cause.fail(error)) })
-      const arrival = w.subscribe(directory, callback, { ignore, backend }).then(
-        (subscription) =>
-          runFork(
-            Scope.addFinalizer(
-              owned,
-              Effect.tryPromise(() => subscription.unsubscribe()).pipe(
-                Effect.catch((error) => report("failed to unsubscribe", error)),
-              ),
+      const release = (subscription: ParcelWatcher.AsyncSubscription) =>
+        Effect.tryPromise(() => subscription.unsubscribe()).pipe(
+          Effect.catch((error) => report("failed to unsubscribe", error)),
+        )
+      return Effect.uninterruptibleMask((restore) =>
+        Effect.suspend(() => {
+          const pending = w.subscribe(directory, callback, { ignore, backend }).catch((error) => {
+            runFork(report("failed to subscribe", error))
+            return undefined
+          })
+          return restore(Effect.promise(() => pending).pipe(Effect.timeout(SUBSCRIBE_TIMEOUT_MS))).pipe(
+            Effect.onError(() =>
+              Effect.sync(() => void pending.then((subscription) => subscription && runFork(release(subscription)))),
             ),
-          ),
-        (error) => runFork(report("failed to subscribe", error)),
+            Effect.flatMap((subscription) =>
+              subscription ? Scope.addFinalizer(scope, release(subscription)) : Effect.void,
+            ),
+          )
+        }),
+      ).pipe(
+        Effect.catchTag("TimeoutError", (error) => report("failed to subscribe", error)),
+        Effect.forkScoped({ startImmediately: true }),
       )
-      yield* Effect.promise(() => arrival).pipe(
-        Effect.timeout(SUBSCRIBE_TIMEOUT_MS),
-        Effect.catchTag("TimeoutError", (error) =>
-          Scope.close(owned, Exit.void).pipe(Effect.andThen(report("failed to subscribe", error))),
-        ),
-        Effect.forkScoped,
-      )
-    })
+    }
 
     const config = (yield* (yield* Config.Service).entries())
       .filter((entry): entry is Config.Document => entry.type === "document")
