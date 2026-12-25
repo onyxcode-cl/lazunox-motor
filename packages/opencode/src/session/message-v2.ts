@@ -532,7 +532,15 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
 
   return yield* Effect.promise(() =>
     convertToModelMessages(
-      result.filter((msg) => msg.parts.some((part) => part.type !== "step-start")),
+      // Si el motor se cerró mientras llegaba el texto, el mensaje guardado queda vacío. Varios proveedores rechazan un asistente sin contenido.
+      result.filter((msg) =>
+        msg.parts.some(
+          (part) =>
+            part.type !== "step-start" &&
+            !(msg.role === "assistant" && part.type === "text" && part.text === "") &&
+            !(part.type === "reasoning" && part.text === "" && !part.providerMetadata),
+        ),
+      ),
       {
         //@ts-expect-error (convertToModelMessages expects a ToolSet but only actually needs tools[name]?.toModelOutput)
         tools,

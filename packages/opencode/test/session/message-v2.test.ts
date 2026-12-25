@@ -1795,6 +1795,41 @@ describe("session.message-v2.toModelMessage", () => {
     }
   })
 
+  test("drops the empty assistant left when the engine stopped before saving its text", async () => {
+    const vacio = (id: string, parts: object[]) => ({
+      info: assistantInfo(id, "m-user"),
+      parts: parts.map((part, i) => ({ ...basePart(id, `${id}-${i}`), ...part })) as SessionV1.Part[],
+    })
+    const user = (id: string, text: string) => ({
+      info: userInfo(id),
+      parts: [{ ...basePart(id, `${id}-0`), type: "text", text }] as SessionV1.Part[],
+    })
+
+    expect(
+      await MessageV2.toModelMessages(
+        [
+          user("m-user", "uno"),
+          vacio("m-texto", [{ type: "step-start" }, { type: "text", text: "" }]),
+          vacio("m-razon", [{ type: "step-start" }, { type: "reasoning", text: "", time: { start: 0 } }]),
+          user("m-user-2", "dos"),
+          vacio("m-firma", [
+            {
+              type: "reasoning",
+              text: "",
+              time: { start: 0 },
+              metadata: { anthropic: { redactedData: "opaco" } },
+            },
+          ]),
+        ],
+        model,
+      ),
+    ).toMatchObject([
+      { role: "user", content: [{ type: "text", text: "uno" }] },
+      { role: "user", content: [{ type: "text", text: "dos" }] },
+      { role: "assistant", content: [{ type: "reasoning", text: "" }] },
+    ])
+  })
+
   test("substitutes space for empty text between signed reasoning blocks", async () => {
     // Reproduces the bug pattern: [reasoning(sig), text(""), reasoning(sig), text(full)]
     const assistantID = "m-assistant"
