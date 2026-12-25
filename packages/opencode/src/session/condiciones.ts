@@ -65,6 +65,12 @@ const temas = (texto: string) =>
 
 const frases = (texto: string) => texto.split(/(?<=[.!?;])\s+|\n+/)
 
+/** Un tramo que fija o retira una condición. Dentro de un mensaje largo entra en la cita antes que el resto. */
+export const importa = (tramo: string) => CONDICION.test(tramo) || RETIRA.test(tramo)
+
+/** Alguna de las listas sabe qué es esto. Lo que ninguna reconoce puede estar en otro idioma: no se sabe si cambia algo. */
+export const reconoce = (texto: string) => importa(texto) || PERMISO.test(texto)
+
 /** Grupos de índices, del más antiguo al más nuevo: cada condición con todo lo posterior que la toca. Va entero o no va. */
 export function grupos(pedidos: string[]) {
   const condiciones = pedidos.map((p) =>
@@ -85,6 +91,28 @@ export function grupos(pedidos: string[]) {
     if (!c) return []
     const despues = pedidos.flatMap((_, j) => (j > i && (toca(i, j) || sueltos.includes(j)) ? [j] : []))
     return [[i, ...despues]]
+  })
+}
+
+/**
+ * De cada pedido, los posteriores que hablan de algo suyo, lleve o no palabras de condición: «escribe las fechas así» se cambia con otra
+ * frase sobre las fechas. `ultimos` son los que dicen la última palabra sobre alguno de sus temas. `rutina`, si casi todo lo que dice se
+ * repite en los demás.
+ */
+export function relaciones(pedidos: string[]) {
+  const todos = pedidos.map(temas)
+  const veces = new Map<string, number>()
+  for (const t of todos) for (const x of t) veces.set(x, (veces.get(x) ?? 0) + 1)
+  // Un tema corregido muchas veces sigue siendo un tema. Deja de señalar cuando está en la mitad de los pedidos.
+  const comun = (x: string) => veces.get(x)! > Math.max(COMUN + 1, pedidos.length / 2)
+  return todos.map((propios, i) => {
+    const senales = [...propios].filter((x) => !comun(x))
+    const ultimos = new Set(senales.map((x) => todos.findLastIndex((t) => t.has(x))))
+    return {
+      despues: todos.flatMap((t, j) => (j > i && senales.some((x) => t.has(x)) ? [j] : [])),
+      ultimos: [...ultimos].filter((j) => j > i).sort((a, b) => b - a),
+      rutina: propios.size > 0 && [...propios].filter((x) => veces.get(x)! > COMUN + 1).length * 3 >= propios.size * 2,
+    }
   })
 }
 

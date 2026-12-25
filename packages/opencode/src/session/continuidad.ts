@@ -1,6 +1,8 @@
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { sanitizar } from "@opencode-ai/core/sanitizar"
 import { Schema } from "effect"
+import { Condiciones } from "./condiciones"
+import { Consigna } from "./consigna"
 
 /** SQLite devuelve el formato como objeto plano. El bus exige la instancia del esquema. */
 export function contrato(user?: SessionV1.User) {
@@ -121,7 +123,7 @@ export function recordar(
   origen: ReturnType<typeof referencia>,
   condicion: string | undefined,
   ventana: number,
-  /** Primer pedido de la sesión cuando ya no está en el historial visible: suele llevar el objetivo y las decisiones. */
+  /** Primer pedido de la sesión, solo si el resumen no lo cita. Va marcado como antiguo: lo que la persona dijo después lo cambia. */
   inicial?: ReturnType<typeof referencia>,
   /** El último pedido no tenía trabajo propio al reanudar (`sinEmpezar`). */
   pendiente = false,
@@ -143,8 +145,8 @@ export function recordar(
   const literal = pendiente && !!pedido
   const max = Math.min(2000, Math.floor((ventana || 32_000) / 10))
   const datos = JSON.stringify({
-    pedido_inicial: pedidoInicial ? recortar(pedidoInicial, max) : undefined,
-    pedido: pedido && !literal ? recortar(pedido, max) : undefined,
+    pedido_inicial: pedidoInicial ? Consigna.extraer(pedidoInicial, max, Condiciones.importa) : undefined,
+    pedido: pedido && !literal ? Consigna.extraer(pedido, max, Condiciones.importa) : undefined,
     objetivo: condicion ? recortar(sanitizar(condicion), max) : undefined,
   }).replaceAll("<", "\\u003c")
   const conDatos = datos !== "{}"
@@ -153,7 +155,10 @@ export function recordar(
     ? "El último pedido de la persona llegó justo antes del resumen y el resumen no lo incluye: hazlo completo, tal como lo pide."
     : "Comprueba qué pasos del pedido en curso ya terminaron y sigue desde ahí, sin rehacerlos."
   const nota =
-    (conDatos ? "Referencia vigente. Si el resumen discrepa, prevalecen estos datos. " : "") +
+    (conDatos && (pedido || condicion) ? "Referencia vigente. Si el resumen discrepa, prevalecen estos datos. " : "") +
+    (pedidoInicial
+      ? "pedido_inicial es el mensaje más antiguo de la persona: no está al día y cualquier cosa que dijera después lo corrige. "
+      : "") +
     avance +
     " Si la persona pide repetir, releer o volver a comprobar algo, hazlo de nuevo: un resultado anterior no lo sustituye. No asumas permisos. Si falta un dato esencial, pregunta." +
     (conDatos ? "\n" + datos : "") +
