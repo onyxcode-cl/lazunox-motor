@@ -26,6 +26,7 @@ import * as SalidaCortada from "./salida-cortada"
 import * as Uso from "./uso"
 import { estaBloqueada } from "../agent/parcial"
 import { PedidoPendiente } from "./pedido-pendiente"
+import { Continuidad } from "./continuidad"
 import { entradaGuardada, metadatosGuardados, textoParaElModelo, textoGuardado } from "./sanitizar-partes"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
@@ -370,25 +371,22 @@ const layer = Layer.effect(
         })
       })
 
-      /** Aviso pendiente para la persona, solo en la primera respuesta a ese mensaje. El id se reserva ya para que salga delante. */
-      const leerAvisoPedido = Effect.fn("SessionProcessor.leerAvisoPedido")(function* (user: SessionV1.User) {
+      /** Aviso pendiente para la persona, solo mientras nadie haya respondido. El id se reserva ya para que salga delante. */
+      const leerAvisoPedido = Effect.fn("SessionProcessor.leerAvisoPedido")(function* () {
         if (ctx.assistantMessage.summary) return undefined
-        const partes = yield* MessageV2.parts(user.id)
+        const { items } = yield* MessageV2.page({ sessionID: ctx.sessionID, limit: 20 })
+        // Tras una caída, el pedido recortado puede no ser el último mensaje: la persona escribió otro detrás.
+        const pendientes = Continuidad.sinEmpezar(items, ctx.assistantMessage.id)
+        if (!pendientes.length) return undefined
+        const partes = [...pendientes, ...items.filter((m) => m.info.id === ctx.assistantMessage.parentID)].flatMap(
+          (m) => m.parts,
+        )
         const texto =
           PedidoPendiente.avisoPersona(partes) ??
           partes
             .map((p) => (p.type === "text" ? p.metadata?.[PedidoPendiente.AVISO] : undefined))
             .find((a): a is string => typeof a === "string")
-        if (!texto) return undefined
-        const { items } = yield* MessageV2.page({ sessionID: ctx.sessionID, limit: 4 })
-        const respondido = items.some(
-          (m) =>
-            m.info.role === "assistant" &&
-            m.info.id !== ctx.assistantMessage.id &&
-            m.info.parentID === user.id &&
-            m.parts.some((p) => p.type === "tool" || (p.type === "text" && !!p.text)),
-        )
-        return respondido ? undefined : { id: PartID.ascending(), texto }
+        return texto ? { id: PartID.ascending(), texto } : undefined
       }, Effect.provideService(Database.Service, database), Effect.orElseSucceed(() => undefined))
 
       const avisarPedido = Effect.fnUntraced(function* () {
@@ -948,7 +946,7 @@ const layer = Layer.effect(
         })
         ctx.needsCompaction = false
         herramientas = streamInput.tools
-        ctx.avisoPedido = yield* leerAvisoPedido(streamInput.user)
+        ctx.avisoPedido = yield* leerAvisoPedido()
         // Lazunox (7.18): huella de herramientas y sistema de esta petición, para explicar fallos de caché (solo en memoria).
         Uso.registrarHuella(
           String(ctx.assistantMessage.id),

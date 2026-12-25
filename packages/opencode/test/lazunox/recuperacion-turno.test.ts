@@ -125,8 +125,9 @@ it.instance(
         text: "a".repeat(5000),
         metadata: { [PedidoPendiente.MARCA]: { max: 1000 } },
       })
-      yield* g.prompt.loop({ sessionID: g.session.id })
-      yield* g.prompt.prompt({ sessionID: g.session.id, agent: "build", parts: [{ type: "text", text: "gracias" }] })
+      // El motor murió antes de contestar y la persona insiste: el recortado ya no es el último mensaje.
+      for (const text of ["sigue", "gracias"])
+        yield* g.prompt.prompt({ sessionID: g.session.id, agent: "build", parts: [{ type: "text", text }] })
       const asistente = (yield* todasLasPartes(g.session.id)).msgs.filter((m) => m.info.role === "assistant")
       const avisos = asistente.flatMap((m, i) =>
         m.parts.flatMap((p) => (p.type === "text" && p.metadata?.[PedidoPendiente.AVISO] ? [{ i, p }] : [])),
