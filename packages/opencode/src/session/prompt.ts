@@ -1887,7 +1887,7 @@ const layer = Layer.effect(
           if (previo) return previo
           const relativo = path.relative(raiz, archivo).replaceAll("\\", "/")
           const diff = yield* snapshot.fileDiff(desde, hasta, relativo, MAX_PARCHE_BYTES)
-          leidos.set(clave, diff)
+          if (!diff.fallo) leidos.set(clave, diff)
           return diff
         })
     })
@@ -2013,7 +2013,7 @@ const layer = Layer.effect(
           netos.length && desde && hasta && (yield* snapshot.hasMany([desde, hasta])).size === new Set([desde, hasta]).size
             ? (yield* Effect.forEach(
                 netos,
-                (archivo) => leer(desde, hasta, archivo).pipe(Effect.map((neto) => (!neto.patch && !neto.binary ? [archivo] : []))),
+                (archivo) => leer(desde, hasta, archivo).pipe(Effect.map((neto) => (!neto.patch && !neto.binary && !neto.fallo ? [archivo] : []))),
                 { concurrency: 4 },
               )).flat()
             : [],

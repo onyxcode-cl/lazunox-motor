@@ -30,7 +30,8 @@ import { LazunoxWake } from "./lazunox-wake"
 import { tryCompile, type Compiled } from "./shell/regex-seguro"
 import { TrabajosDisco } from "./shell/trabajos-disco"
 import { utf8Command } from "./shell/utf8-windows"
-import { finalUtf8, recortarLineas } from "@/util/recorte-utf8"
+import { finalUtf8, MARCA_RECORTE, recortarLineas } from "@/util/recorte-utf8"
+import { terminarGrupo } from "@/util/grupo-procesos"
 import { AvisosCambios } from "@/session/avisos-cambios"
 import { comandoDeSoloLectura, MENSAJE_SOLO_LECTURA } from "@/session/plan-modo"
 
@@ -44,7 +45,6 @@ Background mode (Lazunox): for long-running commands (dev servers, watchers, lon
 
 /** Tope en bytes UTF-8 de la vista previa; la marca de recorte va aparte. Un `tool_output.max_bytes` menor lo baja. */
 const MAX_METADATA_BYTES = 30_000
-const MARCA_RECORTE = "...\n\n"
 const CWD = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"])
 const FILES = new Set([
   ...CWD,
@@ -739,7 +739,13 @@ export const ShellTool = Tool.define(
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
+          let pid: number | undefined
+          // Antes de lanzarla, para que corra después de que el lanzador cierre la shell. Si acabó por sí sola, lo que dejó en marcha se respeta.
+          yield* Effect.addFinalizer((exit) =>
+            pid !== undefined && (aborted || expired || Exit.isFailure(exit)) ? terminarGrupo(pid) : Effect.void,
+          )
           const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
+          pid = handle.pid
 
           const reader = yield* Effect.forkScoped(
             Stream.runForEach(decodeOutput(handle), (chunk) => {
@@ -929,20 +935,22 @@ export const ShellTool = Tool.define(
         resolve()
         // Lazunox (3E): la última línea sin salto de línea también se mira.
         const hits = input.monitor && ShellBackground.monitorEnd(job) ? input.monitor.onHits(job) : Effect.void
-        // Sin huérfanos: lo que el comando haya dejado vivo en su grupo de procesos se detiene.
+        // Sin huérfanos: lo que el comando haya dejado vivo en su grupo de procesos se detiene, también si ignora SIGTERM.
         if (process.platform !== "win32") {
           try {
             process.kill(-handle.pid, "SIGTERM")
           } catch {}
         }
+        const resto = terminarGrupo(handle.pid).pipe(Effect.forkDetach, Effect.asVoid)
         const wake = input.onFinish ? input.onFinish(job).pipe(Effect.ignore, Effect.forkDetach, Effect.asVoid) : Effect.void
-        return Effect.andThen(Effect.andThen(hits, wake), Scope.close(scope, Exit.void).pipe(Effect.forkDetach, Effect.asVoid))
+        return Effect.andThen(Effect.andThen(Effect.andThen(resto, hits), wake), Scope.close(scope, Exit.void).pipe(Effect.forkDetach, Effect.asVoid))
       }
       const stop = (reason: "terminated" | "lifetime") =>
         Effect.gen(function* () {
           if (!job.running) return
           job.reason = reason
           yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.ignore)
+          yield* terminarGrupo(handle.pid)
           yield* finish(null)
         })
       job.kill = stop("terminated")

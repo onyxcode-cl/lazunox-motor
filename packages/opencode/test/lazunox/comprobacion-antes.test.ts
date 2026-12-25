@@ -5,6 +5,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { MessageID, PartID } from "../../src/session/schema"
 import { Afirmaciones } from "../../src/session/afirmaciones"
 import { ComprobacionCambio } from "../../src/session/comprobacion-cambio"
+import { Snapshot } from "../../src/snapshot"
 import { conEntorno, it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
 
 const EJECUTA = JSON.stringify(process.execPath)
@@ -267,6 +268,39 @@ describe("bucle: el fallo superado y lo que falta se dicen por separado", () => 
         expect(dicho).toContain("no se pudo confirmar que repita los casos que antes fallaron")
         expect(dicho).not.toContain("quedó sin comprobar")
         expect(yield* s.llm.calls).toBe(6)
+      }),
+    { git: true },
+  )
+})
+
+describe("bucle: git no pudo leer lo que cambió", () => {
+  it.instance(
+    "un fallo al comparar no cuenta como «quedó igual»: el cierre sigue retenido",
+    () =>
+      Effect.gen(function* () {
+        const snapshot = yield* Snapshot.Service
+        const original = snapshot.fileDiff
+        const lecturas: boolean[] = []
+        // La primera lectura pide a git un árbol que no existe: el error es el real, una sola vez.
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Object.assign(snapshot, {
+              fileDiff: (...[desde, hasta, archivo, tope]: Parameters<typeof original>) =>
+                original(lecturas.length ? desde : "0".repeat(40), hasta, archivo, tope).pipe(
+                  Effect.tap((d) => Effect.sync(() => lecturas.push(d.fallo === true))),
+                ),
+            }),
+          ),
+          () => Effect.sync(() => Object.assign(snapshot, { fileDiff: original })),
+        )
+        const s = yield* preparar()
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.llm.text("Listo.")
+        yield* s.llm.text("Listo de verdad.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        expect((yield* s.notas).avisos).toEqual(["pedir", "limite"])
+        // El fallo no se recuerda: en el cierre siguiente se vuelve a leer.
+        expect(lecturas).toEqual([true, false])
       }),
     { git: true },
   )

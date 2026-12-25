@@ -36,7 +36,7 @@ import { generaCuadros, REVISION_SIN_VISION } from "@/mcp/video"
 import { iife } from "@/util/iife"
 import { errorMessage } from "@/util/error"
 import { isMedia } from "@/util/media"
-import { principioUtf8 } from "@/util/recorte-utf8"
+import { finalUtf8, MARCA_RECORTE, principioUtf8 } from "@/util/recorte-utf8"
 import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
@@ -55,7 +55,10 @@ interface FetchDecompressionError extends Error {
 export const SYNTHETIC_ATTACHMENT_PROMPT = "Attached media from tool result:"
 export { isMedia }
 
-function truncateToolOutput(text: string, maxChars?: number) {
+const avisoOmitido = (chars: number) => `\n[Tool output truncated for compaction: omitted ${chars} chars]`
+
+/** Con `maxBytes`, el aviso cuenta dentro de ese tope. */
+function truncateToolOutput(text: string, maxChars?: number, maxBytes?: number) {
   if (!maxChars || text.length <= maxChars) return text
   // Puntos de código, para no partir un emoji. Adaptado de OpenCode v2.6.7, packages/core/src/session/recent-text.ts (MIT).
   let end = 0
@@ -66,15 +69,22 @@ function truncateToolOutput(text: string, maxChars?: number) {
     kept++
   }
   if (end === text.length) return text
-  return `${text.slice(0, end)}\n[Tool output truncated for compaction: omitted ${text.length - end} chars]`
+  const inicio = text.slice(0, end)
+  // El hueco se mide con el mayor número posible: recortar más puede añadirle cifras.
+  const cabe = maxBytes === undefined ? inicio : principioUtf8(inicio, maxBytes - avisoOmitido(text.length).length)
+  return cabe + avisoOmitido(text.length - cabe.length)
 }
 
 const SALIDA_ANTIGUA = "[Old tool result content cleared]"
 /** Los topes en bytes de `Truncate`. Importarlo desde aquí cierra un ciclo de módulos y el motor no arranca. */
 export const topeSalida = (tool: string) => (tool === "bash" ? 30_000 : 50 * 1024)
-const CORTE_PARCIAL = "\n[Partial tool output truncated]"
+const CORTE_PARCIAL = "[Partial tool output truncated]"
 
-/** Lo que imprimió una herramienta interrumpida, que no pasó por el recorte de `Truncate`: lleva aquí los mismos topes que una terminada. */
+/**
+ * Lo que imprimió una herramienta interrumpida, que no pasó por el recorte de `Truncate`: lleva aquí los mismos topes que una terminada.
+ * Bash guarda ya el final de una salida larga (`MARCA_RECORTE`). Volver a cortar por ese lado perdería lo último que imprimió, donde
+ * suele estar el error: se quita del principio y un solo aviso sustituye a la marca.
+ */
 function salidaParcial(part: SessionV1.ToolPart, antigua: boolean, maxChars?: number) {
   if (part.state.status !== "running" && part.state.status !== "error") return
   const output = part.state.metadata?.output
@@ -82,10 +92,18 @@ function salidaParcial(part: SessionV1.ToolPart, antigua: boolean, maxChars?: nu
   if (antigua && output) return SALIDA_ANTIGUA
   const tope = topeSalida(part.tool)
   const entera = principioUtf8(output, tope)
-  return truncateToolOutput(
-    entera.length === output.length ? entera : principioUtf8(output, tope - CORTE_PARCIAL.length) + CORTE_PARCIAL,
-    maxChars,
-  )
+  const hueco = tope - CORTE_PARCIAL.length - 1
+  if (output.startsWith(MARCA_RECORTE)) {
+    const final = output.slice(MARCA_RECORTE.length)
+    const puntos = maxChars ? Array.from(final) : []
+    const sobran = !!maxChars && puntos.length > maxChars
+    if (!sobran && entera.length === output.length) return entera
+    return `${CORTE_PARCIAL}\n${finalUtf8(sobran ? puntos.slice(-maxChars).join("") : final, hueco)}`
+  }
+  const porCaracteres = truncateToolOutput(output, maxChars, tope)
+  if (porCaracteres !== output) return porCaracteres
+  if (entera.length === output.length) return entera
+  return `${principioUtf8(output, hueco)}\n${CORTE_PARCIAL}`
 }
 
 /** Partes anteriores a la última salida que la poda ya retiró: su salida también es antigua. */

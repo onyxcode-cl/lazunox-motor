@@ -5,6 +5,7 @@ import { APICallError, generateText } from "ai"
 import { Effect } from "effect"
 import { Truncate } from "../../src/tool/truncate"
 import { MessageV2 } from "../../src/session/message-v2"
+import { preview } from "../../src/tool/shell"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
 
@@ -1767,6 +1768,51 @@ describe("session.message-v2.toModelMessage", () => {
           const salida = texto!.split("Output received before the interruption:\n").at(-1)!
           expect(Buffer.from(salida).length).toBeLessThanOrEqual(Truncate.TOPES_HERRAMIENTA.bash!.maxBytes)
           expect(Buffer.from(salida).length).toBeGreaterThan(Truncate.TOPES_HERRAMIENTA.bash!.maxBytes - 40)
+          expect(salida.isWellFormed()).toBe(true)
+        }
+      })
+
+      test(`${nombre}: a preview that already lost its beginning keeps its end, with a single notice`, async () => {
+        const tope = Truncate.TOPES_HERRAMIENTA.bash!.maxBytes
+        for (const letra of ["x", "界", "😀"])
+          // Cada relleno mueve el corte a otro byte del carácter.
+          for (const relleno of ["", "a", "ab", "abc"]) {
+            const vista = preview(letra.repeat(20_000) + relleno + "y".repeat(12_000) + "\nERROR: 界😀 FIN")
+            expect(vista).toStartWith("...\n\n")
+            const [texto] = await enviar([parcial("a1", estado(vista))])
+            const salida = texto!.split("Output received before the interruption:\n").at(-1)!
+            expect(salida).toEndWith("\nERROR: 界😀 FIN")
+            expect(salida).toStartWith("[Partial tool output truncated]\n" + letra)
+            expect(salida.split("truncated]")).toHaveLength(2)
+            expect(salida).not.toContain("...")
+            expect(salida.isWellFormed()).toBe(true)
+            expect(salida).not.toContain("\uFFFD")
+            expect(Buffer.byteLength(salida)).toBeLessThanOrEqual(tope)
+            expect(Buffer.byteLength(salida)).toBeGreaterThan(tope - 4)
+          }
+      })
+
+      test(`${nombre}: both limits cut a preview that lost its beginning from the same side`, async () => {
+        for (const [letra, chars] of [["x", 29_999], ["x", 100], ["界", 9_990], ["😀", 7_499], ["😀", 50]] as const) {
+          const vista = preview(letra.repeat(45_000) + "\nERROR: 界😀 FIN")
+          const [texto] = await enviar([parcial("a1", estado(vista))], chars)
+          const [aviso, ...queda] = texto!.split("Output received before the interruption:\n").at(-1)!.split("\n")
+          expect(aviso).toBe("[Partial tool output truncated]")
+          expect(queda.join("\n")).toEndWith("\nERROR: 界😀 FIN")
+          expect([...queda.join("\n")].length).toBeLessThanOrEqual(chars)
+          expect(Buffer.byteLength([aviso, ...queda].join("\n"))).toBeLessThanOrEqual(30_000)
+          expect(texto!.isWellFormed()).toBe(true)
+        }
+      })
+
+      test(`${nombre}: the toolOutputMaxChars notice counts inside the byte limit`, async () => {
+        const tope = Truncate.TOPES_HERRAMIENTA.bash!.maxBytes
+        for (const [letra, chars] of [["x", 29_999], ["x", 29_945], ["😀", 7_499], ["😀", 20_000]] as const) {
+          const [texto] = await enviar([parcial("a1", estado(letra.repeat(30_000)))], chars)
+          const salida = texto!.split("Output received before the interruption:\n").at(-1)!
+          const [queda, omitidos] = salida.split("\n[Tool output truncated for compaction: omitted ")
+          expect(Buffer.byteLength(salida)).toBeLessThanOrEqual(tope)
+          expect(queda!.length + Number.parseInt(omitidos!)).toBe(letra.length * 30_000)
           expect(salida.isWellFormed()).toBe(true)
         }
       })

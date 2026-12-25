@@ -57,7 +57,7 @@ export interface Resultado {
  * agotar el presupuesto la libera, y un pedido nuevo empieza de cero.
  */
 export function leidos() {
-  const parches = new Map<string, { patch: string; binary: boolean }>()
+  const parches = new Map<string, { patch: string; binary: boolean; fallo?: boolean }>()
   let actual: string | undefined
   return {
     de(pedido: string | undefined) {
