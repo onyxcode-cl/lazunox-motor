@@ -58,6 +58,8 @@ export interface RunInput {
   readonly opts: ToolExecutionOptions
   readonly ctx: Pick<Tool.Context, "sessionID" | "ask">
   readonly messageID: string
+  /** Mensaje de usuario que abrió el turno. Se comunica al servidor solo si lo pide (`McpCatalog.TURNO`). */
+  readonly turno?: string
   readonly plugin: Pick<Plugin.Interface, "trigger">
   readonly truncate: Pick<Truncate.Interface, "output">
   readonly agent: Agent.Info
@@ -112,7 +114,10 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
     const fallo = validarControl(entry, args, input.control)
     if (fallo) return yield* Effect.die(new Error(`No se ejecutó ningún paso. ${fallo} Corrige los argumentos antes de continuar.`))
   }
-  const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
+  const turno = input.turno
+    ? { sessionID: ctx.sessionID, turno: input.turno, messageID: input.messageID, callID: opts.toolCallId }
+    : undefined
+  const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout, undefined, turno)
   const execute = item.execute
   if (!execute) return yield* Effect.die(new Error(`MCP tool ${key} is not executable`))
   const call: Omit<LiveCall, "pausar"> = {
@@ -142,7 +147,7 @@ export const run = Effect.fn("McpInvocar.run")(function* (input: RunInput) {
       use: (t) =>
         Effect.promise(() => {
           if (!t.activo) return execute(args, opts)
-          const vivo = McpCatalog.convertTool(entry.def, entry.client, t.timeout, t.onprogress)
+          const vivo = McpCatalog.convertTool(entry.def, entry.client, t.timeout, t.onprogress, turno)
           return vivo.execute!(args, { ...opts, abortSignal: t.signal })
         }),
     })

@@ -190,6 +190,7 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
     { tool: input.entry.key, sessionID: input.ctx.sessionID, callID: input.callID },
     { args: input.args },
   )
+  const turno: unknown = input.ctx.extra?.turno
   const result: CallToolResult = yield* Effect.gen(function* () {
     yield* input.ctx.ask({ permission: input.entry.key, metadata: {}, patterns: ["*"], always: ["*"] })
     // Deliberately mirrors McpCatalog.convertTool's transport call so the MCP service stays free of tool-loop concerns.
@@ -208,7 +209,16 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
       use: (t) =>
         Effect.promise(async () => {
           const raw = await input.entry.tool.client.callTool(
-            { name: input.entry.tool.def.name, arguments: input.args },
+            {
+              name: input.entry.tool.def.name,
+              arguments: input.args,
+              ...McpCatalog.metaTurno(
+                input.entry.tool.client,
+                typeof turno === "string"
+                  ? { sessionID: input.ctx.sessionID, turno, messageID: input.ctx.messageID, callID: input.callID }
+                  : undefined,
+              ),
+            },
             CallToolResultSchema,
             {
               resetTimeoutOnProgress: true,
