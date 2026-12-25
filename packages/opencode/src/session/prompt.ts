@@ -2059,14 +2059,16 @@ const layer = Layer.effect(
               if (!visible) origen = nuevos.length ? Continuidad.referencias(nuevos) : pedido && Continuidad.referencia(pedido)
               reanudado = { id, pendiente: nuevos.length > 0 }
             }
-            if (!inicial) {
+            // Con citas, el resumen ya lo trae en su orden. Repetirlo aquí lo pondría detrás de las correcciones, como si siguiera vigente.
+            const citado = msgs.some((m) => m.parts.some((p) => p.type === "text" && p.metadata?.lazunoxPedidos))
+            if (!inicial && !citado) {
               const primero = yield* MessageV2.primero(sessionID, Continuidad.pedidoReal).pipe(
                 Effect.provideService(Database.Service, database),
               )
               if (primero) inicial = { id: primero.info.id, ref: Continuidad.referencia(primero) }
             }
             // El primer pedido se recuerda solo si el resumen lo dejó fuera del historial visible.
-            const primeroOculto = inicial && !msgs.some((m) => m.info.id === inicial!.id) ? inicial.ref : undefined
+            const primeroOculto = inicial && !citado && !msgs.some((m) => m.info.id === inicial!.id) ? inicial.ref : undefined
             msgs[indice] = Continuidad.recordar(
               msgs[indice]!,
               origen,

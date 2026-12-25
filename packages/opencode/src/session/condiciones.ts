@@ -65,6 +65,12 @@ const temas = (texto: string) =>
 
 const frases = (texto: string) => texto.split(/(?<=[.!?;])\s+|\n+/)
 
+/** Un tramo que fija o retira una condición. Dentro de un mensaje largo entra en la cita antes que el resto. */
+export const importa = (tramo: string) => CONDICION.test(tramo) || RETIRA.test(tramo)
+
+/** Alguna de las listas sabe qué es esto. Lo que ninguna reconoce puede estar en otro idioma: no se sabe si cambia algo. */
+export const reconoce = (texto: string) => importa(texto) || PERMISO.test(texto)
+
 /** Grupos de índices, del más antiguo al más nuevo: cada condición con todo lo posterior que la toca. Va entero o no va. */
 export function grupos(pedidos: string[]) {
   const condiciones = pedidos.map((p) =>

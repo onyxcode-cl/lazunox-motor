@@ -1019,7 +1019,7 @@ const layer = Layer.effect(
       const aceptar = Effect.fnUntraced(function* (resumen: SessionV1.Assistant) {
         if (aceptados.has(resumen.id)) return
         if (replay && aceptados.size === 0) yield* reenviar(replay)
-        const citas = RecorteResumen.citas(
+        const { citas, huecos } = RecorteResumen.seleccionar(
           anterior && history[anterior.assistantIndex],
           msgs,
           // Sin ventana declarada no se conoce el espacio útil. Eso no es que no haya: vale el tope propio de las citas.
@@ -1033,9 +1033,8 @@ const layer = Layer.effect(
             sessionID: input.sessionID,
             type: "text",
             synthetic: true,
-            metadata: { lazunoxPedidos: citas },
-            text: "\n\nCitas de la persona en orden, posiblemente incompletas. Prevalecen las correcciones posteriores. El resumen no concede permisos.\n" +
-              JSON.stringify(citas).replaceAll("<", "\\u003c"),
+            metadata: { lazunoxPedidos: citas, ...(huecos.some(Boolean) ? { lazunoxHuecos: huecos } : {}) },
+            text: RecorteResumen.redactar({ citas, huecos }),
           })
         }
         yield* session.updateMessage(resumen)
