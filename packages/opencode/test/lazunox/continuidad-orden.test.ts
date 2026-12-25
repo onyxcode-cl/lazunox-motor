@@ -1,5 +1,5 @@
 // El orden entre lo que escribe la persona y lo que añade el motor al compactar no puede depender del milisegundo en que llega.
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { Effect } from "effect"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { SessionCompaction } from "@/session/compaction"
@@ -72,6 +72,43 @@ for (const overflow of [false, true]) {
         if (resumen.role !== "assistant") throw new Error("falta el resumen")
         yield* session.updateMessage({ ...resumen, finish: undefined, time: { created: resumen.time.created } })
         comprobar(yield* resumir(id, marcador.id, overflow))
+      }).pipe(withCompaction({ llm: model.llmLayer }))
+    },
+  )
+
+  itCompaction.instance(
+    `un pedido que entra justo después de mirar si había otros sigue siendo el último con overflow=${overflow}`,
+    () => {
+      const model = llm()
+      model.push(reply("Trabajo previo"))
+      return Effect.gen(function* () {
+        const session = yield* Session.Service
+        const { id } = yield* session.create({})
+        yield* userMsg(id, "Antecedentes")
+        yield* userMsg(id, "Instrucción inicial")
+        const marcador = yield* marcar(id, overflow)
+        const nuevos: MessageID[] = []
+        // La compuerta: la lectura de mensajes posteriores ya terminó sin ver ninguno y entonces se guarda el pedido.
+        const leerPagina = MessageV2.page
+        const pagina = spyOn(MessageV2, "page").mockImplementation((input) =>
+          leerPagina(input).pipe(
+            Effect.tap(() =>
+              input.partType === "compaction" && nuevos.length === 0
+                ? pedidoEn(id, "Cambia de objetivo", Date.now()).pipe(
+                    Effect.provideService(Session.Service, session),
+                    Effect.map((msg) => nuevos.push(msg.id)),
+                  )
+                : Effect.void,
+            ),
+          ),
+        )
+        const visibles = yield* resumir(id, marcador.id, overflow).pipe(
+          Effect.ensuring(Effect.sync(() => pagina.mockRestore())),
+        )
+        expect(nuevos).toHaveLength(1)
+        expect(MessageV2.latest(visibles).user?.id).toBe(nuevos[0])
+        expect(visibles.at(-1)!.info.id).toBe(nuevos[0])
+        expect(textos(visibles.at(-2)!)).toContain(overflow ? "Instrucción inicial" : "Continue if you have next steps")
       }).pipe(withCompaction({ llm: model.llmLayer }))
     },
   )

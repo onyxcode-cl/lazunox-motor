@@ -829,6 +829,8 @@ const layer = Layer.effect(
       // El pedido que no llegó a ejecutarse queda fuera del resumen y se reenvía completo. Si entretanto llegó otro mensaje,
       // va antes que él: la corrección posterior sigue siendo lo último que lee el modelo.
       const reenviar = Effect.fnUntraced(function* (pedido: NonNullable<typeof replay>) {
+        // Se fijan antes de mirar: lo que la persona escriba desde aquí queda detrás aunque la lectura no llegue a verlo.
+        const propio = { id: MessageID.ascending(), created: Date.now() }
         const ids = yield* posteriores()
         if (!ids) return
         let hayNuevos = false
@@ -843,10 +845,10 @@ const layer = Layer.effect(
         const copia = yield* session.updateMessage({
           // A igual instante decide el identificador. Este va justo detrás del marcador: un pedido llegado en ese mismo
           // milisegundo tiene uno mayor, y con uno recién creado la copia quedaría como lo último que pidió la persona.
-          id: hayNuevos ? MessageID.make(userMessage.id + "0") : MessageID.ascending(),
+          id: hayNuevos ? MessageID.make(userMessage.id + "0") : propio.id,
           role: "user",
           sessionID: input.sessionID,
-          time: { created: hayNuevos ? userMessage.time.created : Date.now() },
+          time: { created: hayNuevos ? userMessage.time.created : propio.created },
           agent: original.agent,
           model: original.model,
           ...Continuidad.contrato(original),
@@ -1125,6 +1127,8 @@ const layer = Layer.effect(
         // La continuación sintética, en cambio, no debe adelantarse al nuevo pedido.
         if (!replay && !enviar) {
           const info = yield* provider.getProvider(userMessage.model.providerID)
+          // Como en `reenviar`: la continuación nunca queda detrás de un pedido que llegó después de mirar.
+          const propio = { id: MessageID.ascending(), created: Date.now() }
           if (
             (yield* plugin.trigger(
               "experimental.compaction.autocontinue",
@@ -1144,10 +1148,10 @@ const layer = Layer.effect(
             )).enabled && (yield* posteriores())?.length === 0
           ) {
             const continueMsg = yield* session.updateMessage({
-              id: MessageID.ascending(),
+              id: propio.id,
               role: "user",
               sessionID: input.sessionID,
-              time: { created: Date.now() },
+              time: { created: propio.created },
               agent: userMessage.agent,
               model: userMessage.model,
               ...contract,
