@@ -203,6 +203,33 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  // Lazunox: las paradas y los avisos entregados llegan en dos tablas nuevas. Una base anterior se abre con sus sesiones intactas.
+  test("session_parada: añade sus tablas a una base antigua y se vacían con la sesión", async () => {
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* db.run(sql`PRAGMA foreign_keys = OFF`)
+        yield* DatabaseMigration.apply(db)
+        yield* db.run(sql`DROP TABLE session_parada`)
+        yield* db.run(sql`DROP TABLE session_aviso`)
+        yield* db.run(sql`DELETE FROM migration WHERE id = '20261225040228_session_parada'`)
+        yield* db.run(
+          sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s1', 'p1', 's', '/', 'vieja', '1', 1, 1)`,
+        )
+
+        yield* DatabaseMigration.apply(db)
+
+        expect(yield* db.get(sql`SELECT title FROM session WHERE id = 's1'`)).toEqual({ title: "vieja" })
+        yield* db.run(sql`PRAGMA foreign_keys = ON`)
+        yield* db.run(sql`INSERT INTO session_parada (session_id, corte, hora) VALUES ('s1', 1, 2)`)
+        yield* db.run(sql`INSERT INTO session_aviso (session_id, id, message_id, time_created) VALUES ('s1', 'exit:1', 'm1', 2)`)
+        yield* db.run(sql`DELETE FROM session WHERE id = 's1'`)
+        expect(yield* db.all(sql`SELECT * FROM session_parada`)).toEqual([])
+        expect(yield* db.all(sql`SELECT * FROM session_aviso`)).toEqual([])
+      }),
+    )
+  })
+
   test("rejects a non-empty database without a session table", async () => {
     await expect(
       run(

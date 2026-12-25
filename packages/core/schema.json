@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "89595110-f501-4ccb-8ea4-03b6acede382",
+  "id": "52f6630b-5148-408b-a81a-a78c5476145f",
   "prevIds": [
-    "1cc9d9e1-91a3-4ed5-8bf6-7d158af7e50e"
+    "89595110-f501-4ccb-8ea4-03b6acede382"
   ],
   "ddl": [
     {
@@ -59,6 +59,10 @@
       "entityType": "tables"
     },
     {
+      "name": "session_aviso",
+      "entityType": "tables"
+    },
+    {
       "name": "session_context_epoch",
       "entityType": "tables"
     },
@@ -68,6 +72,10 @@
     },
     {
       "name": "session_message",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_parada",
       "entityType": "tables"
     },
     {
@@ -884,6 +892,46 @@
     },
     {
       "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_aviso"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "id",
+      "entityType": "columns",
+      "table": "session_aviso"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "message_id",
+      "entityType": "columns",
+      "table": "session_aviso"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "session_aviso"
+    },
+    {
+      "type": "text",
       "notNull": false,
       "autoincrement": false,
       "default": null,
@@ -1061,6 +1109,36 @@
       "name": "data",
       "entityType": "columns",
       "table": "session_message"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_parada"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "corte",
+      "entityType": "columns",
+      "table": "session_parada"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "hora",
+      "entityType": "columns",
+      "table": "session_parada"
     },
     {
       "type": "text",
@@ -1638,6 +1716,21 @@
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
       "nameExplicit": false,
+      "name": "fk_session_aviso_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "session_aviso"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
       "name": "fk_session_context_epoch_session_id_session_id_fk",
       "entityType": "fks",
       "table": "session_context_epoch"
@@ -1671,6 +1764,21 @@
       "name": "fk_session_message_session_id_session_id_fk",
       "entityType": "fks",
       "table": "session_message"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "tableTo": "session",
+      "columnsTo": [
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
+      "name": "fk_session_parada_session_id_session_id_fk",
+      "entityType": "fks",
+      "table": "session_parada"
     },
     {
       "columns": [
@@ -1736,6 +1844,16 @@
       "name": "project_directory_pk",
       "entityType": "pks",
       "table": "project_directory"
+    },
+    {
+      "columns": [
+        "session_id",
+        "id"
+      ],
+      "nameExplicit": false,
+      "name": "session_aviso_pk",
+      "entityType": "pks",
+      "table": "session_aviso"
     },
     {
       "columns": [
@@ -1871,6 +1989,15 @@
       "nameExplicit": false,
       "name": "session_message_pk",
       "table": "session_message",
+      "entityType": "pks"
+    },
+    {
+      "columns": [
+        "session_id"
+      ],
+      "nameExplicit": false,
+      "name": "session_parada_pk",
+      "table": "session_parada",
       "entityType": "pks"
     },
     {

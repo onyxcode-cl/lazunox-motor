@@ -50,7 +50,7 @@ import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
 import { Process } from "@/util/process"
-import { Cause, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Latch, Layer, Option, Schedule, Scope, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { LazunoxWake } from "@/tool/lazunox-wake"
@@ -69,11 +69,13 @@ import { Bucles } from "./bucles"
 import { proximaEntrada } from "./proxima-entrada"
 import { PedidoGuardado } from "./pedido-guardado"
 import { Continuidad } from "./continuidad"
+import { Parada } from "./parada"
 import { PedidosJuntos } from "./pedidos-juntos"
 import { SoloGratis } from "./solo-gratis"
 import { Afirmaciones } from "./afirmaciones"
 import { ComprobacionCambio } from "./comprobacion-cambio"
 import { Snapshot } from "@/snapshot"
+import { terminarGrupo } from "@/util/grupo-procesos"
 import { EvidenciaTurno } from "./evidencia-turno"
 import { Todo } from "./todo"
 import { finalTitle, tituloBreve } from "./title"
@@ -122,6 +124,12 @@ const STRUCTURED_OUTPUT_SYSTEM_PROMPT = `IMPORTANT: The user has requested struc
 /** Archivos y tamaño que se miran al cerrar un turno para saber si cambió la lógica. */
 const MAX_PARCHES = 20
 const MAX_PARCHE_BYTES = 200_000
+/** Lo que espera quien pulsa Detener a que conste en la base. El turno ya está interrumpido y la escritura sigue intentándolo. */
+const PLAZO_PARADA = "2 seconds"
+const ANTES_DE_ANOTAR = "10 millis"
+
+/** Quién pidió detener. Lo automático (un límite, un relevo, un ayudante que se corta) no cuenta como decisión de la persona. */
+export type MotivoParada = "persona" | "automatico"
 
 const COMPACTACION_SIN_PROGRESO =
   "La compactación automática no avanza: después del resumen se repitieron las mismas acciones y el contexto volvió a llenarse. Se detuvo para no gastar cuota ni repetir herramientas. Reformula el pedido, divídelo o usa un modelo con más contexto."
@@ -159,7 +167,12 @@ function formatMcpResourceBytes(value: number) {
 }
 
 export interface Interface {
-  readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
+  /** Detiene lo que esté en marcha. `persona` deja constancia de que lo detuvo ella, y sus trabajos de fondo ya no despiertan la sesión. */
+  readonly cancel: (sessionID: SessionID, motivo?: MotivoParada) => Effect.Effect<void>
+  /** Detiene solo ese turno. `false`: ya no era el que estaba en marcha y no se tocó nada. */
+  readonly cancelarTurno: (sessionID: SessionID, turno: MessageID, motivo: MotivoParada) => Effect.Effect<boolean>
+  /** Entrega el aviso de un trabajo de fondo. Vuelve cuando la decisión ya está guardada; si abre un turno, sigue por su cuenta. */
+  readonly avisar: (input: AvisoInput) => Effect.Effect<AvisoRespuesta, AvisoAjenoError>
   /** Guarda el pedido y vuelve cuando ya está en disco, sin empezar a contestarlo. `turno` lo contesta. */
   readonly admitir: (input: PromptInput) => Effect.Effect<PedidoGuardado.Admitido, Image.Error>
   /** `admitir` y, después, su turno. */
@@ -207,11 +220,13 @@ const layer = Layer.effect(
     const storage = yield* Storage.Service
     const snapshot = yield* Snapshot.Service
     const { db } = database
+    const enCurso = Parada.registro()
     /** Lo que un pedido escribe, sin nada lento dentro. Las notas no hacen fila y también pasan por aquí. */
     const escrituras = KeyedMutex.makeUnsafe<SessionID>()
     const ops = Effect.fn("SessionPrompt.ops")(function* (freeOnly: boolean) {
       return {
-        cancel: (sessionID: SessionID) => cancel(sessionID),
+        // Cortar a un ayudante no es que la persona lo detenga: si fue ella, consta en la conversación desde la que lo hizo.
+        cancel: (sessionID: SessionID) => cancel(sessionID, "automatico"),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
         // El mismo canal sirve para task, skills y avisos de ayudantes en segundo plano.
         prompt: (input: PromptInput) =>
@@ -219,17 +234,101 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
-    const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
+    const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID, motivo: MotivoParada = "persona") {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       LazunoxWake.markStopped(String(sessionID)) // Lazunox: un aviso de un trabajo anterior no reanuda una sesión detenida
       Programadas.borrarTodas(String(sessionID)) // Lazunox (7.12): Detener también borra las tareas programadas de la sesión (nada sigue solo)
       // Lazunox: Detener cierra los formularios MCP abiertos de la sesión (publica rejected/abort y contesta cancel al servidor).
       yield* elicitation.cancelSession(sessionID, "abort")
-      yield* state.cancel(sessionID)
+      yield* aparte(
+        state.cancel(sessionID, motivo === "persona" ? () => anotarParada(enCurso.detener(sessionID)) : undefined),
+      )
       // Lazunox (7.6): gancho de usuario `Interrupt` (informativo: ningún fallo suyo impide la detención).
       yield* plugin
         .trigger("session.interrupt", { sessionID: String(sessionID) }, {})
         .pipe(Effect.catchCause(() => Effect.void))
+    })
+
+    /** Sigue hasta el final aunque el cliente que lo pidió se vaya: una parada a medias no quedaría guardada. */
+    const aparte = <A, E>(efecto: Effect.Effect<A, E>) =>
+      Effect.flatMap(efecto.pipe(Effect.forkIn(scope, { startImmediately: true })), (fibra) => Fiber.join(fibra))
+
+    /** Guarda la parada por su cuenta y con insistencia: no puede fallar para quien detiene. Mientras falte, los avisos esperan. */
+    const guardarParada = (marca: Parada.Marca) =>
+      db
+        .transaction(() => Parada.anotar(db, marca), { behavior: "immediate" })
+        .pipe(
+          // Con la base bloqueada por otro proceso, SQLite para el motor entero hasta 5 s. Antes tiene que salir el corte hacia el proveedor.
+          Effect.delay(ANTES_DE_ANOTAR),
+          Effect.sandbox,
+          Effect.tapError((cause) => Effect.logError("no se pudo anotar la parada", { sessionID: marca.sessionID, cause })),
+          // Cada intento contra una base bloqueada vuelve a parar el motor, y la copia en disco ya vale: sin prisa.
+          Effect.retry(Schedule.exponential("500 millis", 3).pipe(Schedule.either(Schedule.spaced("30 seconds")))),
+          // Solo si se logró: si el motor se cierra antes, la copia en disco la anota al volver a abrir.
+          Effect.tap(() => Effect.sync(() => enCurso.anotada(marca))),
+          Effect.forkIn(scope, { startImmediately: true }),
+        )
+
+    yield* Effect.forEach(enCurso.recuperar(), guardarParada, { discard: true })
+
+    /** Quien detuvo recibe la confirmación con la parada ya guardada o, pasado `PLAZO_PARADA`, el aviso de que aún no consta. */
+    const anotarParada = Effect.fnUntraced(function* (marca: Parada.Marca) {
+      const escrita = yield* Fiber.await(yield* guardarParada(marca)).pipe(Effect.timeoutOption(PLAZO_PARADA))
+      if (Option.isSome(escrita)) return
+      yield* events.publish(Session.Event.Error, {
+        sessionID: marca.sessionID,
+        error: new NamedError.Unknown({
+          message:
+            "La tarea se detuvo, pero la base de datos está ocupada y todavía no se pudo guardar que la detuviste. Se sigue intentando.",
+        }).toObject(),
+      })
+    })
+
+    const cancelarTurno = Effect.fn("SessionPrompt.cancelarTurno")(function* (
+      sessionID: SessionID,
+      turno: MessageID,
+      motivo: MotivoParada,
+    ) {
+      const trabajo = yield* state.current(sessionID)
+      // Antes de leer el historial: lo que se registre después es más nuevo que `turno` y sigue en pie.
+      const pendientes = yield* state.pending(sessionID)
+      const abiertos = enCurso.de(sessionID).filter((p) => p.guardado)
+      if (!trabajo) return false
+      const recientes = yield* MessageV2.stream(sessionID, (m) => m.info.id === turno).pipe(
+        Effect.provideService(Database.Service, database),
+      )
+      const pedido = recientes.at(-1)
+      if (pedido?.info.id !== turno || pedido.info.role !== "user") return false
+      // Un pedido que espera a que termine una orden manual todavía no está en marcha.
+      if (trabajo.shell && !PedidoGuardado.orden(pedido)) return false
+      const posteriores = recientes.slice(0, -1)
+      // Las copias que deja una compactación son el mismo pedido. Un mensaje nuevo, una orden manual o un resumen a mano son otra cosa.
+      const propio = (id: string | undefined) => id === turno || id === Continuidad.identidad(pedido)
+      const nuevos = new Set<string>(posteriores.map((m) => m.info.id))
+      // Si lo que está en marcha debe respuesta a otro pedido anterior, cortarlo dejaría sin contestar a ese otro.
+      if (pendientes.some((id) => !propio(id) && !nuevos.has(id))) return false
+      const otro = posteriores.some(
+        (m) =>
+          (Continuidad.pedidoReal(m) && Continuidad.identidad(m) !== Continuidad.identidad(pedido)) ||
+          PedidoGuardado.orden(m) ||
+          (m.info.role === "user" && m.parts.some((p) => p.type === "compaction" && !p.auto)),
+      )
+      if (otro) return false
+      const corte = pedido.info.time.created
+      const marca = yield* Deferred.make<Parada.Marca | undefined>()
+      const cortar = state.cancelIf(sessionID, {
+        work: trabajo.work,
+        requests: pendientes.filter(propio),
+        onStop: () => {
+          for (const p of abiertos) if (propio(p.guardado)) p.detenido = true
+          if (motivo === "persona") Deferred.doneUnsafe(marca, Effect.succeed(enCurso.marcar(sessionID, corte)))
+        },
+      })
+      const anotar = Effect.flatMap(Deferred.await(marca), (m) => (m ? anotarParada(m) : Effect.void))
+      const [detenido] = yield* aparte(
+        Effect.all([cortar.pipe(Effect.ensuring(Deferred.succeed(marca, undefined))), anotar], { concurrency: "unbounded" }),
+      )
+      return detenido
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -542,11 +641,15 @@ const layer = Layer.effect(
       } satisfies SessionV1.TextPart)
     })
 
-    const shellImpl = Effect.fn("SessionPrompt.shellImpl")(function* (input: ShellInput, ready?: Latch.Latch) {
+    const shellImpl = Effect.fn("SessionPrompt.shellImpl")(function* (
+      input: ShellInput,
+      pedido: Parada.EnCurso,
+      ready?: Latch.Latch,
+    ) {
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const markReady = ready ? ready.open.pipe(Effect.asVoid) : Effect.void
-          const { msg, part, cwd } = yield* Effect.gen(function* () {
+          const { msg, part, cwd, creado } = yield* Effect.gen(function* () {
             const ctx = yield* InstanceState.context
             const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
             if (session.revert) {
@@ -574,12 +677,18 @@ const layer = Layer.effect(
             const userMsg: SessionV1.User = {
               id: input.messageID ?? MessageID.ascending(),
               sessionID: input.sessionID,
-              time: { created: Date.now() },
+              time: {
+                created: Math.max(
+                  Date.now(),
+                  yield* Parada.siguiente(db, input.sessionID, enCurso.porAnotar(input.sessionID)),
+                ),
+              },
               role: "user",
               agent: input.agent,
               model,
             }
             yield* sessions.updateMessage(userMsg)
+            enCurso.guardar(input.sessionID, pedido, userMsg.id)
             const userPart: SessionV1.Part = {
               type: "text",
               id: PartID.ascending(),
@@ -620,7 +729,7 @@ const layer = Layer.effect(
               },
             }
             yield* sessions.updatePart(part)
-            return { msg, part, cwd: ctx.directory }
+            return { msg, part, cwd: ctx.directory, creado: userMsg.time.created }
           }).pipe(Effect.ensuring(markReady))
 
           const cfg = yield* config.get()
@@ -629,13 +738,15 @@ const layer = Layer.effect(
           let output = ""
           let vista = ""
           let aborted = false
+          let pid: number | undefined
 
           const finish = Effect.uninterruptible(
             Effect.gen(function* () {
               // Los topes de la herramienta: lo que lanza la persona también va al modelo. El texto entero queda en un archivo.
               const recorte = yield* truncate.output(output, { tool: ShellID.ToolID, direction: "tail" })
               const nota = aborted
-                ? "\n\n" + ["<metadata>", "User aborted the command", "</metadata>"].join("\n")
+                ? "\n\n" +
+                  ["<metadata>", "User aborted the command" + (pid === undefined ? " before it started" : ""), "</metadata>"].join("\n")
                 : ""
               const completed = Date.now()
               if (!msg.time.completed) {
@@ -670,7 +781,12 @@ const layer = Layer.effect(
                 stdin: "ignore",
                 forceKillAfter: "3 seconds",
               })
+              // Antes de lanzarlo, para que corra después de que el lanzador haya cerrado la shell.
+              yield* Effect.addFinalizer((exit) =>
+                Exit.isFailure(exit) && pid !== undefined ? terminarGrupo(pid) : Effect.void,
+              )
               const handle = yield* spawner.spawn(cmd)
+              pid = handle.pid
               yield* Stream.runForEach(decodeOutput(handle), (chunk) =>
                 Effect.gen(function* () {
                   output += chunk
@@ -688,7 +804,10 @@ const layer = Layer.effect(
           if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) && !Cause.hasDies(exit.cause)) {
             aborted = true
           }
+          // Pudo detenerse antes de que existiera su mensaje: la parada se anotó sin él.
+          const parada = aborted && pedido.detenido ? yield* guardarParada(enCurso.marcar(input.sessionID, creado)) : undefined
           yield* finish
+          if (parada) yield* Fiber.await(parada).pipe(Effect.timeoutOption(PLAZO_PARADA))
 
           if (Exit.isFailure(exit) && !aborted && !Cause.hasInterruptsOnly(exit.cause)) {
             return yield* Effect.failCause(exit.cause)
@@ -770,7 +889,11 @@ const layer = Layer.effect(
       return { ...model, variant: yield* supportedVariant(model, model.variant) }
     })
 
-    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (input: PromptInput, current: Session.Info) {
+    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
+      input: PromptInput,
+      current: Session.Info,
+      pedido: Parada.EnCurso,
+    ) {
       const agentName = input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
       if (!ag) {
@@ -1210,7 +1333,14 @@ const layer = Layer.effect(
               )).items[0]
               const guardado: SessionV1.User = {
                 ...info,
-                time: { ...info.time, created: Math.max(Date.now(), (ultimo?.info.time.created ?? 0) + 1) },
+                time: {
+                  ...info.time,
+                  created: Math.max(
+                    Date.now(),
+                    (ultimo?.info.time.created ?? 0) + 1,
+                    yield* Parada.siguiente(db, input.sessionID, enCurso.porAnotar(input.sessionID)),
+                  ),
+                },
               }
               if (
                 current.agent !== info.agent ||
@@ -1233,6 +1363,9 @@ const layer = Layer.effect(
               for (const part of parts) yield* sessions.updatePart(part)
               yield* sessions.touch(input.sessionID)
               if (permission.length > 0) yield* sessions.setPermission({ sessionID: input.sessionID, permission })
+              enCurso.guardar(input.sessionID, pedido, guardado.id)
+              // La persona detuvo mientras se preparaba: cuando se anotó la parada este mensaje aún no existía.
+              if (pedido.detenido) yield* Parada.cortar(db, input.sessionID, guardado.time.created)
               return guardado
             }),
           { behavior: "immediate" },
@@ -1264,20 +1397,20 @@ const layer = Layer.effect(
     const llegadas = new Map<MessageID, number>()
     const DETENIDO = -1
 
-    const responder = (sessionID: SessionID, messageID: MessageID, real: boolean, stops: number) =>
-      state
-        .ensureRunning(
+    const responder = (sessionID: SessionID, messageID: MessageID, real: boolean, stops: number, pedido: Parada.EnCurso) =>
+      Effect.suspend(() =>
+        state.ensureRunning(
           sessionID,
           lastAssistant(sessionID),
           runLoop(sessionID),
           // Lazunox: solo un pedido real obliga a otra vuelta si el turno en curso ya no llega a leerlo.
-          { id: real ? messageID : undefined, stops },
-        )
-        .pipe(
+          { id: real ? messageID : undefined, stops: pedido.detenido ? DETENIDO : stops },
+        ),
+      ).pipe(
           Effect.ensuring(
             Effect.gen(function* () {
               if (!llegadas.has(messageID)) return
-              if ((yield* state.stops(sessionID, lastAssistant(sessionID))) > stops) {
+              if (pedido.detenido || (yield* state.stops(sessionID, lastAssistant(sessionID))) > stops) {
                 llegadas.set(messageID, DETENIDO)
                 return
               }
@@ -1293,16 +1426,18 @@ const layer = Layer.effect(
               Effect.map((recientes) => PedidosJuntos.respuesta(recientes.toReversed(), messageID) ?? result),
             )
           }),
+          Effect.ensuring(Effect.sync(() => enCurso.cerrar(sessionID, pedido))),
         )
 
     /**
      * El cliente repite un envío porque no llegó la confirmación. Vale lo que se guardó la primera vez. Solo se contesta si ningún turno lo
-     * empezó: con trabajo ya hecho, volver a pedirlo podría repetir acciones.
+     * empezó: con trabajo ya hecho, volver a pedirlo podría repetir acciones. Lo que la persona detuvo sigue detenido tras un reinicio.
      */
     const repetido = Effect.fn("SessionPrompt.repetido")(function* (
       sessionID: SessionID,
       messageID: MessageID,
       stops: number,
+      pedido: Parada.EnCurso,
     ) {
       const fila = yield* mensajeGuardado(messageID)
       if (!fila) return
@@ -1312,11 +1447,18 @@ const layer = Layer.effect(
       const mensaje = historial.find((m) => m.info.id === messageID)
       if (!mensaje) return
       if (PedidoGuardado.pendientes(historial).some((m) => m.info.id === messageID)) {
-        const llegada = llegadas.get(messageID) ?? stops
+        const detenido = (yield* Parada.situacion(db, sessionID, { sessionID, turno: messageID })) === "detenido"
+        const llegada = detenido ? DETENIDO : (llegadas.get(messageID) ?? stops)
         llegadas.set(messageID, llegada)
-        return { mensaje, turno: responder(sessionID, messageID, true, llegada) }
+        yield* state.register(sessionID, { id: messageID, stops: llegada })
+        return {
+          mensaje,
+          turno: responder(sessionID, messageID, true, llegada, pedido),
+          soltar: Effect.sync(() => enCurso.cerrar(sessionID, pedido)),
+        }
       }
       llegadas.delete(messageID)
+      enCurso.cerrar(sessionID, pedido)
       const respuesta = historial.findLast((m) => m.info.role === "assistant" && m.info.parentID === messageID)
       return { mensaje, turno: Effect.succeed(respuesta ?? mensaje) }
     })
@@ -1324,23 +1466,26 @@ const layer = Layer.effect(
     const admitir: Interface["admitir"] = Effect.fn("SessionPrompt.admitir")(function* (input: PromptInput) {
       // Lazunox: un Detener posterior a este punto también detiene este pedido, aunque aún se esté guardando. Se guarda igual, para no
       // perder lo escrito, y no se contesta.
+      const pedido = enCurso.abrir(input.sessionID)
       const stops = yield* state.stops(input.sessionID, lastAssistant(input.sessionID))
       const guardar = Effect.gen(function* () {
-        const previo = input.messageID ? yield* repetido(input.sessionID, input.messageID, stops) : undefined
+        const previo = input.messageID ? yield* repetido(input.sessionID, input.messageID, stops, pedido) : undefined
         if (previo) return previo
-        // Punto para decidir sobre un aviso de fondo (nota, turno o espera): nada se ha escrito ni se ha limpiado lo deshecho.
         const real = input.parts.some((part) => !(part.type === "text" && part.synthetic === true))
         // Lazunox (3A): si la persona escribe (algo que no sea texto sintético), el objetivo de la sesión se reevalúa desde cero.
         if (real) Objetivo.personaEscribio(String(input.sessionID), MessageID.ascending())
         const session = yield* sessions
           .get(input.sessionID)
           .pipe(Effect.orDie, Effect.tap(revert.cleanup), escrituras.withLock(input.sessionID))
-        const mensaje = yield* createUserMessage(input, session)
+        const mensaje = yield* createUserMessage(input, session, pedido)
         if (!mensaje) {
-          const otro = input.messageID && (yield* repetido(input.sessionID, input.messageID, stops))
+          const otro = input.messageID && (yield* repetido(input.sessionID, input.messageID, stops, pedido))
           return otro || (yield* Effect.die(PedidoGuardado.idOcupado()))
         }
-        if (input.noReply === true) return { mensaje, turno: Effect.succeed(mensaje) }
+        if (input.noReply === true) {
+          enCurso.cerrar(input.sessionID, pedido)
+          return { mensaje, turno: Effect.succeed(mensaje) }
+        }
         // Cuenta como pendiente desde que está guardado: el turno en curso puede leerlo antes de que pida su vuelta.
         yield* state.register(input.sessionID, { id: real ? mensaje.info.id : undefined, stops })
         // Sin id del cliente no hay reenvío posible que recordar.
@@ -1349,18 +1494,158 @@ const layer = Layer.effect(
           mensaje,
           turno: Effect.andThen(
             real ? state.interruptRetry(input.sessionID) : Effect.void,
-            responder(input.sessionID, mensaje.info.id, real, stops),
+            responder(input.sessionID, mensaje.info.id, real, stops, pedido),
           ),
+          soltar: Effect.sync(() => enCurso.cerrar(input.sessionID, pedido)),
         }
       })
       // Una nota no espera su turno: la puede mandar un complemento mientras prepara el pedido que ocupa la fila. Sí comparte `escrituras`.
-      return yield* input.noReply === true ? guardar : enOrden(input.sessionID, guardar)
+      return yield* (input.noReply === true ? guardar : enOrden(input.sessionID, guardar)).pipe(
+        Effect.onError(() => Effect.sync(() => enCurso.cerrar(input.sessionID, pedido))),
+      )
     })
+
+    /** Si quien esperaba se va entre el guardado y su turno, el pedido deja de contar como en curso. */
+    const contestar = <E, R>(admitido: Effect.Effect<PedidoGuardado.Admitido, E, R>) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.flatMap(restore(admitido), ({ turno, soltar }) => restore(turno).pipe(Effect.ensuring(soltar ?? Effect.void))),
+      )
 
     const prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
       "SessionPrompt.prompt",
     )(function* (input: PromptInput) {
-      return yield* (yield* admitir(input)).turno
+      return yield* contestar(admitir(input))
+    })
+
+    /**
+     * Decide y guarda en un solo paso qué se hace con el aviso de un trabajo de fondo. Dentro de la transacción no puede colarse ni una parada
+     * ni otra entrega; el candado de `revert` impide que se deshaga la conversación entre medias. Comparte `escrituras` con los pedidos.
+     */
+    const avisar: Interface["avisar"] = Effect.fn("SessionPrompt.avisar")(function* (input: AvisoInput) {
+      const { sessionID, aviso } = input
+      const propio = enCurso.abrir(sessionID)
+      const stops = yield* state.stops(sessionID, lastAssistant(sessionID))
+      const cerrar = Effect.sync(() => enCurso.cerrar(sessionID, propio))
+      const decidir = Effect.gen(function* () {
+        // La persona acaba de detener y aún no consta qué: puede ser el turno de este aviso.
+        const sesiones = yield* Parada.cadena(db, aviso.sessionID)
+        if (sesiones.some((id) => enCurso.porAnotar(id) !== undefined))
+          return { estado: "espera" as const, motivo: "ocupada" as const }
+        const repetidos = yield* Parada.entregados(db, sessionID, aviso.ids)
+        if (aviso.ids.every((id) => repetidos.includes(id))) return { estado: "repetido" as const }
+        if (repetidos.length > 0) return { estado: "espera" as const, motivo: "parcial" as const, repetidos }
+        // Escribir aquí borraría los mensajes que la persona aún puede recuperar.
+        if ((yield* sessions.get(sessionID).pipe(Effect.orDie)).revert)
+          return { estado: "espera" as const, motivo: "revertida" as const }
+        const origen = aviso.turno
+          ? yield* Parada.situacion(db, sessionID, { sessionID: aviso.sessionID, turno: aviso.turno })
+          : "borrado"
+        if (origen === "ajeno") return yield* new AvisoAjenoError({ sessionID, origen: aviso.sessionID })
+        if (origen === "vivo" && !propio.detenido) return { estado: "turno" as const }
+        // Dentro de un turno en marcha, el modelo tomaría la nota por otro pedido de la persona.
+        const ocupada =
+          (yield* state.pending(sessionID)).length > 0 ||
+          enCurso.de(sessionID).some((pedido) => pedido !== propio && pedido.guardado) ||
+          Exit.isFailure(yield* state.assertNotBusy(sessionID).pipe(Effect.exit))
+        if (ocupada) return { estado: "espera" as const, motivo: "ocupada" as const }
+        return { estado: "nota" as const, motivo: origen === "borrado" ? ("turno_borrado" as const) : ("detenido" as const) }
+      })
+      const guardar = Effect.gen(function* () {
+        const decision = yield* decidir
+        if (decision.estado === "repetido" || decision.estado === "espera") return decision
+        const nota = decision.estado === "nota"
+        const previo = Option.getOrUndefined(yield* sessions.findMessage(sessionID, Continuidad.pedidoReal).pipe(Effect.orDie))
+        const anterior = previo?.info.role === "user" ? previo.info : undefined
+        const agente = input.agent ?? anterior?.agent ?? (yield* agents.defaultInfo()).name
+        const modelo: SessionV1.User["model"] = input.model ?? anterior?.model ?? (yield* currentModel(sessionID))
+        const ultimo = (yield* MessageV2.page({ sessionID, limit: 1 }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.orDie,
+        )).items[0]?.info.time.created
+        const ahora = Date.now()
+        const info: SessionV1.User = {
+          ...Continuidad.contrato(anterior),
+          format: undefined,
+          ...(input.system === undefined ? {} : { system: input.system }),
+          id: MessageID.ascending(),
+          sessionID,
+          role: "user",
+          noReply: nota ? true : undefined,
+          // La nota va pegada a lo último que hay: un pedido que se esté preparando tiene que quedar detrás de ella.
+          time: {
+            created: nota
+              ? Math.max(ultimo ?? 0, ahora - 1)
+              : Math.max(ahora, (ultimo ?? 0) + 1, yield* Parada.siguiente(db, sessionID, enCurso.porAnotar(sessionID))),
+          },
+          agent: agente,
+          model: {
+            providerID: modelo.providerID,
+            modelID: modelo.modelID,
+            variant: input.variant ?? modelo.variant,
+          },
+        }
+        const textos = nota
+          ? [
+              aviso.nota ?? {
+                text: input.parts.map((part) => part.text).join("\n\n"),
+                metadata: { ...input.parts[0]?.metadata, note: true },
+              },
+            ]
+          : input.parts
+        const parts = textos.map(
+          (texto): SessionV1.TextPart => ({
+            id: PartID.ascending(),
+            messageID: info.id,
+            sessionID,
+            type: "text",
+            text: texto.text,
+            ...("synthetic" in texto && texto.synthetic ? { synthetic: true } : {}),
+            ...(texto.metadata ? { metadata: { ...texto.metadata } } : {}),
+          }),
+        )
+        yield* sessions.updateMessage(info)
+        for (const part of parts) yield* sessions.updatePart(part)
+        yield* Parada.anotarEntrega(db, sessionID, aviso.ids, info.id)
+        yield* sessions.touch(sessionID)
+        enCurso.guardar(sessionID, propio, info.id)
+        return { ...decision, messageID: info.id }
+      })
+      const turno = (messageID: MessageID) =>
+        Effect.suspend(() =>
+          state.ensureRunning(
+            sessionID,
+            lastAssistant(sessionID),
+            // Si la persona empezó a deshacer antes de que arrancara, manda lo deshecho.
+            revert
+              .conCandado(sessionID, sessions.get(sessionID).pipe(Effect.orDie))
+              .pipe(Effect.flatMap((session) => (session.revert ? lastAssistant(sessionID) : runLoop(sessionID)))),
+            { id: messageID, stops: propio.detenido ? DETENIDO : stops },
+          ),
+        )
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logError("aviso failed", { sessionID, cause }).pipe(
+                Effect.andThen(
+                  events.publish(Session.Event.Error, {
+                    sessionID,
+                    error: new NamedError.Unknown({ message: Cause.pretty(cause) }).toObject(),
+                  }),
+                ),
+              ),
+            ),
+            Effect.ensuring(cerrar),
+          )
+      const entrega = Effect.gen(function* () {
+        const decision = yield* revert
+          .conCandado(sessionID, db.transaction(() => guardar, { behavior: "immediate" }))
+          .pipe(escrituras.withLock(sessionID), Effect.catchTag("SqlError", Effect.die))
+        if (decision.estado !== "turno") return decision
+        yield* state.register(sessionID, { id: decision.messageID, stops })
+        yield* turno(decision.messageID).pipe(Effect.forkIn(scope, { startImmediately: true }))
+        return decision
+      }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) && exit.value.estado === "turno" ? Effect.void : cerrar)))
+      // Aparte de quien lo pide: si el cliente se va a mitad, un aviso ya guardado no se queda sin su turno.
+      return yield* Fiber.join(yield* entrega.pipe(Effect.forkIn(scope, { startImmediately: true })))
     })
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -2529,7 +2814,10 @@ const layer = Layer.effect(
       "SessionPrompt.shell",
     )(function* (input: ShellInput) {
       const ready = yield* Latch.make()
-      return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready)
+      const pedido = enCurso.abrir(input.sessionID)
+      return yield* state
+        .startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, pedido, ready), ready)
+        .pipe(Effect.ensuring(Effect.sync(() => enCurso.cerrar(input.sessionID, pedido))))
     })
 
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
@@ -2541,8 +2829,12 @@ const layer = Layer.effect(
       // Un reenvío no vuelve a ejecutar las órdenes de la plantilla.
       if (input.messageID) {
         const stops = yield* state.stops(input.sessionID, lastAssistant(input.sessionID))
-        const previo = yield* repetido(input.sessionID, input.messageID, stops)
-        if (previo) return yield* previo.turno
+        const pedido = enCurso.abrir(input.sessionID)
+        const previo = yield* repetido(input.sessionID, input.messageID, stops, pedido).pipe(
+          Effect.onError(() => Effect.sync(() => enCurso.cerrar(input.sessionID, pedido))),
+        )
+        if (previo) return yield* contestar(Effect.succeed(previo))
+        enCurso.cerrar(input.sessionID, pedido)
       }
       const cmd = yield* commands.get(input.command)
       if (!cmd) {
@@ -2668,6 +2960,8 @@ const layer = Layer.effect(
 
     return Service.of({
       cancel,
+      cancelarTurno,
+      avisar,
       admitir,
       prompt,
       loop,
@@ -2706,6 +3000,52 @@ export const PromptInput = Schema.Struct({
   ),
 })
 export type PromptInput = Schema.Schema.Type<typeof PromptInput>
+
+/** Aviso de un trabajo de fondo. Lleva de qué turno salió y un identificador por suceso, estable aunque se reintente. */
+export const Aviso = Schema.Struct({
+  ids: Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(200),
+  ),
+  /** Sesión que lanzó el trabajo: esta o la de uno de sus ayudantes. */
+  sessionID: SessionID,
+  /** Mensaje de usuario que abrió el turno. Sin él no se puede acreditar que siga en pie y queda como nota. */
+  turno: Schema.optional(Schema.NullOr(MessageID)),
+  /** Texto para cuando se guarda sin pedir respuesta. */
+  nota: Schema.optional(
+    Schema.Struct({
+      text: Schema.String,
+      metadata: Schema.optional(Schema.Record(Schema.String, Schema.Any)),
+    }),
+  ),
+}).annotate({ identifier: "AvisoTrabajo" })
+
+export interface AvisoInput extends Pick<PromptInput, "sessionID" | "agent" | "model" | "system" | "variant"> {
+  readonly parts: readonly SessionV1.TextPartInput[]
+  readonly aviso: Schema.Schema.Type<typeof Aviso>
+}
+
+export const AvisoRespuesta = Schema.Union([
+  Schema.Struct({ estado: Schema.Literal("turno"), messageID: MessageID }),
+  Schema.Struct({
+    estado: Schema.Literal("nota"),
+    motivo: Schema.Literals(["detenido", "turno_borrado"]),
+    messageID: MessageID,
+  }),
+  Schema.Struct({ estado: Schema.Literal("repetido") }),
+  Schema.Struct({
+    estado: Schema.Literal("espera"),
+    motivo: Schema.Literals(["revertida", "ocupada", "parcial"]),
+    repetidos: Schema.optional(Schema.Array(Schema.String)),
+  }),
+]).annotate({ identifier: "AvisoRespuesta" })
+export type AvisoRespuesta = Schema.Schema.Type<typeof AvisoRespuesta>
+
+/** El turno de origen no es de esta conversación ni de sus ayudantes. */
+export class AvisoAjenoError extends Schema.TaggedErrorClass<AvisoAjenoError>()("AvisoAjenoError", {
+  sessionID: SessionID,
+  origen: SessionID,
+}) {}
 
 export class LoopInput extends Schema.Class<LoopInput>("SessionPrompt.LoopInput")({
   sessionID: SessionID,

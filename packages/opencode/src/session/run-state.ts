@@ -3,14 +3,19 @@ import { InstanceState } from "@/effect/instance-state"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
-import { Effect, Latch, Layer, Scope, Context } from "effect"
+import { Effect, Fiber, Latch, Layer, Scope, Context } from "effect"
 import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionStatus } from "./status"
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
-  readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
+  /** `alDetener` se llama en el mismo instante en que la parada empieza a contar. Lo que devuelve corre a la vez que la interrupción. */
+  readonly cancel: (sessionID: SessionID, alDetener?: () => Effect.Effect<void>) => Effect.Effect<void>
+  /** Lo que está en marcha, para detener eso y no lo que venga después. */
+  readonly current: (sessionID: SessionID) => Effect.Effect<Runner.Runner<SessionV1.WithParts>["current"]>
+  /** Interrumpe solo si sigue en marcha ese mismo trabajo. Los pedidos que no se nombran conservan su vuelta. */
+  readonly cancelIf: (sessionID: SessionID, target: Runner.Target) => Effect.Effect<boolean>
   readonly interruptRetry: (sessionID: SessionID) => Effect.Effect<void>
   readonly ensureRunning: (
     sessionID: SessionID,
@@ -86,17 +91,39 @@ const layer = Layer.effect(
       if (existing?.busy) yield* busyError(sessionID)
     })
 
-    const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID) {
+    const cancel = Effect.fn("SessionRunState.cancel")(function* (
+      sessionID: SessionID,
+      alDetener?: () => Effect.Effect<void>,
+    ) {
       const data = yield* InstanceState.get(state)
       // Primero la marca: lo pedido hasta aquí queda detenido aunque cancelar los trabajos de fondo tarde.
-      data.runners.get(sessionID)?.stop()
-      yield* cancelBackgroundJobs(background, sessionID)
-      const existing = data.runners.get(sessionID)
-      if (!existing?.busy) {
-        yield* status.set(sessionID, { type: "idle" })
-        return
-      }
-      yield* existing.cancelStopped
+      const previo = data.runners.get(sessionID)
+      previo?.stop()
+      const anotar = alDetener?.()
+      // La orden de parar sale ya: ni la base ocupada ni un ayudante que tarda en cerrar la retrasan.
+      const corte = previo?.busy
+        ? yield* previo.cancelStopped.pipe(Effect.forkIn(data.scope, { startImmediately: true }))
+        : undefined
+      const cierre = Effect.gen(function* () {
+        yield* cancelBackgroundJobs(background, sessionID)
+        if (corte) return yield* Fiber.join(corte)
+        const existing = data.runners.get(sessionID)
+        if (!existing?.busy) return yield* status.set(sessionID, { type: "idle" })
+        yield* existing.cancelStopped
+      })
+      yield* Effect.all([anotar ?? Effect.void, cierre], { concurrency: "unbounded", discard: true })
+    })
+
+    const cancelIf = Effect.fn("SessionRunState.cancelIf")(function* (
+      sessionID: SessionID,
+      target: Runner.Target,
+    ) {
+      const data = yield* InstanceState.get(state)
+      return yield* data.runners.get(sessionID)?.cancelIf(target) ?? Effect.succeed(false)
+    })
+
+    const current = Effect.fnUntraced(function* (sessionID: SessionID) {
+      return (yield* InstanceState.get(state)).runners.get(sessionID)?.current
     })
 
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
@@ -148,7 +175,19 @@ const layer = Layer.effect(
         .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
     })
 
-    return Service.of({ assertNotBusy, cancel, interruptRetry, ensureRunning, stops, seen, register, pending, startShell })
+    return Service.of({
+      assertNotBusy,
+      cancel,
+      current,
+      cancelIf,
+      interruptRetry,
+      ensureRunning,
+      stops,
+      seen,
+      register,
+      pending,
+      startShell,
+    })
   }),
 )
 

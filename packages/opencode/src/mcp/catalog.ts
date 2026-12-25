@@ -40,7 +40,28 @@ export function defs(client: Client, timeout?: number) {
   return listTools(client, timeout ?? DEFAULT_TIMEOUT).pipe(Effect.catch(() => Effect.void))
 }
 
-export function convertTool(mcpTool: MCPToolDef, client: Client, timeout?: number, onProgress?: () => void): Tool {
+/** Turno al que pertenece una llamada. `turno` es el mensaje de usuario que lo abrió. */
+export interface Turno {
+  readonly sessionID: string
+  readonly turno: string
+  readonly messageID: string
+  readonly callID: string
+}
+
+/** Extensión del protocolo: el servidor la declara en `capabilities.experimental` y recibe el turno en `_meta` con la misma clave. */
+export const TURNO = "lazunox/turno"
+
+/** Solo se envía a quien lo pide. Un conector ajeno no tiene por qué conocer los identificadores de la conversación. */
+export const metaTurno = (client: Client, turno?: Turno) =>
+  turno && client.getServerCapabilities()?.experimental?.[TURNO] ? { _meta: { [TURNO]: turno } } : {}
+
+export function convertTool(
+  mcpTool: MCPToolDef,
+  client: Client,
+  timeout?: number,
+  onProgress?: () => void,
+  turno?: Turno,
+): Tool {
   const inputSchema: JSONSchema7 = {
     ...(mcpTool.inputSchema as JSONSchema7),
     type: "object",
@@ -56,6 +77,7 @@ export function convertTool(mcpTool: MCPToolDef, client: Client, timeout?: numbe
         {
           name: mcpTool.name,
           arguments: (args || {}) as Record<string, unknown>,
+          ...metaTurno(client, turno),
         },
         CallToolResultSchema,
         {

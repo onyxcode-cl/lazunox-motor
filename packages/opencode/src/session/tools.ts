@@ -140,6 +140,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       model: input.model,
       bypassAgentCheck: input.bypassAgentCheck,
       promptOps: input.promptOps,
+      turno: input.processor.message.parentID,
       // Lazunox (2C): en modo plan (agente plan o ayudante lanzado desde él) el shell solo puede leer.
       // Lazunox (3C): el `revisor` también, siempre (no depende de LAZUNOX_PLAN): su shell solo lee, sin redirecciones ni opciones que escriban.
       soloLectura:
@@ -574,6 +575,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           opts,
           ctx: context(args as Record<string, unknown>, opts),
           messageID: input.processor.message.id,
+          turno: input.processor.message.parentID,
           plugin,
           truncate,
           agent: input.agent,
@@ -693,6 +695,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               opts: options,
               ctx: context(callArgs as Record<string, unknown>, options),
               messageID: input.processor.message.id,
+              turno: input.processor.message.parentID,
               plugin,
               truncate,
               agent: input.agent,

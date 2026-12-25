@@ -13,6 +13,10 @@ export interface Runner<A, E = never> {
   readonly stop: () => void
   /** Like `cancel`, but leaves alone the work that started after the last `stop`. */
   readonly cancelStopped: Effect.Effect<void>
+  /** Like `cancel`, but only while `target.work` is the current work, and its requests do not get another run. */
+  readonly cancelIf: (target: Target) => Effect.Effect<boolean>
+  /** Identifies the current work for `cancelIf`. */
+  readonly current: { readonly work: number; readonly shell: boolean } | undefined
   /** The current run has read these requests, so it does not owe them another run. */
   readonly seen: (ids: Iterable<string>) => void
   /** Counts a saved request as pending before it asks for its run, which can take a moment. */
@@ -27,11 +31,25 @@ export interface Request {
   readonly stops: number
 }
 
+export interface Target {
+  readonly work: number
+  /** Stopped along with the work. The rest of the pending requests keep their run. */
+  readonly requests: readonly string[]
+  /** Runs in the same step that stops the work. It cannot fail, so nothing is left half stopped. */
+  readonly onStop: () => void
+}
+
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
 export class Busy extends Schema.TaggedErrorClass<Busy>()("RunnerBusy", {}) {}
 
+/** Interrupted work ends first: until then the next one only waits. Whoever stops it and whoever starts it decide in a single step. */
+interface Gate {
+  phase: "waiting" | "started" | "discarded"
+}
+
 interface RunHandle<A, E> {
   id: number
+  gate: Gate
   done: Deferred.Deferred<A, E | Cancelled>
   fiber: Fiber.Fiber<A, E>
   work: Effect.Effect<A, E>
@@ -43,6 +61,7 @@ interface RunHandle<A, E> {
 
 interface ShellHandle<A, E> {
   id: number
+  gate: Gate
   stops: number
   cancelled: Deferred.Deferred<void>
   ready?: Latch.Latch
@@ -82,6 +101,9 @@ export const make = <A, E = never>(
   const replaced = new Set<number>()
   /** Interrupted work that is still cleaning up. Nothing new starts until it ends, even if the runner already looks idle. */
   const cleaning = new Set<Fiber.Fiber<unknown, unknown>>()
+
+  const identify = (st: State<A, E>) =>
+    st._tag === "Idle" ? undefined : st._tag === "Running" ? st.run.id : st.shell.id
 
   const state = () => SynchronizedRef.getUnsafe(ref)
   const next = () => {
@@ -157,18 +179,35 @@ export const make = <A, E = never>(
   // Interruptible: cancelling who waits does not free the others, because the work they wait for stays in `cleaning`.
   const cleaned = Effect.suspend(() => Effect.forEach([...cleaning], (fiber) => Fiber.await(fiber), { discard: true }))
 
+  const enter = (gate: Gate, work: Effect.Effect<A, E>) =>
+    cleaned.pipe(
+      Effect.andThen(
+        Effect.suspend(() => {
+          if (gate.phase === "discarded") return Effect.interrupt
+          gate.phase = "started"
+          return work
+        }),
+      ),
+    )
+
+  /** `false`: it was still waiting and will never start. */
+  const started = (gate: Gate) => {
+    if (gate.phase === "waiting") gate.phase = "discarded"
+    return gate.phase === "started"
+  }
+
   const startRun = (
     work: Effect.Effect<A, E>,
     done: Deferred.Deferred<A, E | Cancelled>,
   ): Effect.Effect<RunHandle<A, E>> =>
     Effect.gen(function* () {
       const id = next()
-      const fiber = yield* cleaned.pipe(
-        Effect.andThen(work),
+      const gate: Gate = { phase: "waiting" }
+      const fiber = yield* enter(gate, work).pipe(
         Effect.onExit((exit) => finishRun(id, done, exit)),
         Effect.forkIn(scope),
       )
-      return { id, done, fiber, work, stops, seen: new Set<string>() } satisfies RunHandle<A, E>
+      return { id, gate, done, fiber, work, stops, seen: new Set<string>() } satisfies RunHandle<A, E>
     })
 
   const finishShell = (id: number) =>
@@ -186,9 +225,10 @@ export const make = <A, E = never>(
       }),
     ).pipe(Effect.flatten)
 
-  const stopShell = (shell: ShellHandle<A, E>) =>
+  const stopShell = (shell: ShellHandle<A, E>, began: boolean) =>
     Effect.gen(function* () {
-      if (shell.ready) yield* shell.ready.await.pipe(Effect.exit, Effect.asVoid)
+      // Once started, it opens `ready` when there is something to clean up.
+      if (began && shell.ready) yield* shell.ready.await.pipe(Effect.exit, Effect.asVoid)
       yield* Deferred.succeed(shell.cancelled, undefined).pipe(Effect.asVoid)
       yield* Fiber.interrupt(shell.fiber)
     })
@@ -247,8 +287,9 @@ export const make = <A, E = never>(
         yield* onBusy
         const id = next()
         const cancelled = yield* Deferred.make<void>()
-        const fiber = yield* cleaned.pipe(Effect.andThen(work), Effect.ensuring(finishShell(id)), Effect.forkChild)
-        const shell = { id, stops, cancelled, ready, fiber } satisfies ShellHandle<A, E>
+        const gate: Gate = { phase: "waiting" }
+        const fiber = yield* enter(gate, work).pipe(Effect.ensuring(finishShell(id)), Effect.forkChild)
+        const shell = { id, gate, stops, cancelled, ready, fiber } satisfies ShellHandle<A, E>
         return [
           Effect.gen(function* () {
             const exit = yield* Fiber.await(fiber)
@@ -274,14 +315,13 @@ export const make = <A, E = never>(
     return { _tag: "Running", run: yield* startRun(late.work, late.done) } as const
   })
 
-  const interrupt = (onlyStopped: boolean) =>
+  const interrupt = (allowed: (st: Exclude<State<A, E>, { readonly _tag: "Idle" }>) => Effect.Effect<boolean>) =>
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
-        if (st._tag === "Idle") return [Effect.void, st] as const
-        if (onlyStopped && (st._tag === "Running" ? st.run : st.shell).stops === stops)
-          return [Effect.void, st] as const
+        if (st._tag === "Idle" || !(yield* allowed(st))) return [Effect.succeed(false), st] as const
         if (st._tag === "Running") {
+          started(st.run.gate)
           // Whoever sent a request that this run was serving, and that nobody stopped, waits for the next one.
           const served =
             st.run.stops === stops && owing().some((id) => !st.run.next?.requests.has(id) || st.run.seen.has(id))
@@ -302,18 +342,21 @@ export const make = <A, E = never>(
               if (!served) yield* Deferred.fail(st.run.done, new Cancelled())
               if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
               yield* idleIfCurrent()
+              return true
             }),
             following,
           ] as const
         }
+        const began = started(st.shell.gate)
         const late = st._tag === "ShellThenRun" ? st.run : undefined
         const following = yield* relay(late, st.shell.fiber)
         return [
           Effect.gen(function* () {
-            yield* stopShell(st.shell)
+            yield* stopShell(st.shell, began)
             yield* cleaned
             if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
             yield* idleIfCurrent()
+            return true
           }),
           following,
         ] as const
@@ -344,8 +387,33 @@ export const make = <A, E = never>(
     },
     ensureRunning,
     startShell,
-    cancel: interrupt(false),
-    cancelStopped: interrupt(true),
+    cancel: interrupt(() => Effect.succeed(true)).pipe(Effect.asVoid),
+    cancelStopped: interrupt((st) =>
+      Effect.sync(() => (st._tag === "Running" ? st.run : st.shell).stops !== stops),
+    ).pipe(Effect.asVoid),
+    cancelIf: (target) =>
+      interrupt(
+        Effect.fnUntraced(function* (st) {
+          if (identify(st) !== target.work) return false
+          // Still waiting behind the current run, which serves someone else.
+          if (
+            st._tag === "Running" &&
+            target.requests.some((id) => st.run.next?.requests.has(id) && !st.run.seen.has(id))
+          )
+            return false
+          for (const id of target.requests) {
+            owed.delete(id)
+            if (st._tag === "Running") st.run.next?.requests.delete(id)
+          }
+          target.onStop()
+          return true
+        }),
+      ),
+    get current() {
+      const st = state()
+      const work = identify(st)
+      return work === undefined ? undefined : { work, shell: st._tag !== "Running" }
+    },
   }
 }
 

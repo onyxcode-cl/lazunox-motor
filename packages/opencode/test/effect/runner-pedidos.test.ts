@@ -315,3 +315,96 @@ describe("Runner requests", () => {
     }),
   )
 })
+
+/** A is stopped and its closure is held back until `release`. */
+const closing = Effect.gen(function* () {
+  const s = yield* setup
+  const began = yield* Deferred.make<void>()
+  const cleaning = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  const first = yield* s.runner
+    .ensureRunning(
+      Deferred.succeed(began, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.onInterrupt(() => Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release)))),
+      ),
+      { id: "a", stops: 0 },
+    )
+    .pipe(Effect.forkChild)
+  yield* Deferred.await(began)
+  s.runner.stop()
+  const stopping = yield* s.runner.cancelStopped.pipe(Effect.forkChild)
+  yield* Deferred.await(cleaning)
+  return { ...s, first, stopping, free: Deferred.succeed(release, undefined) }
+})
+
+describe("Runner work that waits for the previous one to clean up", () => {
+  for (const kind of ["shell", "run"] as const)
+    it.live(
+      `a stopped ${kind} never starts, whatever the moment, and the next request runs once`,
+      Effect.gen(function* () {
+        for (let i = 0; i < 20; i++) {
+          const s = yield* closing
+          const steps: string[] = []
+          const ready = yield* Latch.make()
+          const work = Effect.uninterruptible(
+            Effect.sync(() => {
+              steps.push("B")
+              return "B"
+            }).pipe(Effect.ensuring(ready.open)),
+          )
+          const second = yield* (
+            kind === "shell"
+              ? s.runner.startShell(work, ready)
+              : s.runner.ensureRunning(work, { id: "b", stops: s.runner.stops })
+          ).pipe(Effect.forkChild)
+          yield* yields(1 + i)
+          expect(s.runner.busy).toBe(true)
+          s.runner.stop()
+          const stopping = yield* s.runner.cancelStopped.pipe(Effect.forkChild)
+          yield* yields(i % 5)
+          const third = yield* s.runner
+            .ensureRunning(
+              Effect.sync(() => {
+                steps.push("C")
+                return "C"
+              }),
+              { id: "c", stops: s.runner.stops },
+            )
+            .pipe(Effect.forkChild)
+          yield* yields(20 - i)
+          expect(steps).toEqual([])
+          yield* s.free
+          expect(yield* Fiber.join(second)).toBe("interrupted")
+          expect(yield* Fiber.join(third)).toBe("C")
+          yield* Effect.forEach([s.stopping, stopping, s.first], (f) => Fiber.await(f as Fiber.Fiber<unknown, unknown>))
+          expect(steps).toEqual(["C"])
+        }
+      }),
+    )
+
+  it.live(
+    "cancelIf stops only its own work and forgets its requests",
+    Effect.gen(function* () {
+      const s = yield* setup
+      const first = yield* s.request("a").pipe(Effect.forkChild)
+      yield* Deferred.await(s.settling)
+      const later = yield* s.request("b").pipe(Effect.forkChild)
+      yield* yields(20)
+      const { work } = s.runner.current!
+      const stopped: string[] = []
+      const target = (id: string, at = work) => ({ work: at, requests: [id], onStop: () => void stopped.push(id) })
+      // Another work, and a request that still waits behind this one.
+      expect(yield* s.runner.cancelIf(target("a", work + 1))).toBe(false)
+      expect(yield* s.runner.cancelIf(target("b"))).toBe(false)
+      expect(s.runner.pending).toEqual(["a", "b"])
+      expect(yield* s.runner.cancelIf(target("a"))).toBe(true)
+      yield* Deferred.succeed(s.release, undefined)
+      expect(stopped).toEqual(["a"])
+      expect(yield* Fiber.join(later)).toBe("run 2")
+      yield* Fiber.join(first)
+      expect(s.runner.pending).toEqual([])
+      expect(s.runner.current).toBeUndefined()
+    }),
+  )
+})

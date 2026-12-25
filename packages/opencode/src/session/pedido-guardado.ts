@@ -12,6 +12,8 @@ import { Continuidad } from "./continuidad"
 export interface Admitido<E = never> {
   readonly mensaje: SessionV1.WithParts
   readonly turno: Effect.Effect<SessionV1.WithParts, E>
+  /** Para quien no vaya a esperar `turno` hasta el final. */
+  readonly soltar?: Effect.Effect<void>
 }
 
 /** Leer los adjuntos no puede retener la confirmación más que esto. El pedido incompleto no se guarda. */
@@ -77,7 +79,7 @@ export function cola(plazo = PLAZO_ANTERIOR, filas = new Map<string, Deferred.De
 
 /** Mensaje que acompaña a la salida de una orden que lanzó la persona. No abre un turno del modelo. */
 export const ORDEN = "The following tool was executed by the user"
-const orden = (m: SessionV1.WithParts) =>
+export const orden = (m: SessionV1.WithParts) =>
   m.parts.some((p) => p.type === "text" && p.synthetic === true && p.text === ORDEN)
 
 /**
