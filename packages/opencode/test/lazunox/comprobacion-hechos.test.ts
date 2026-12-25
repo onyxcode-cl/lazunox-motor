@@ -620,4 +620,42 @@ describe("un fallo con objetos solo se da por superado si se repite de verdad", 
     expect(con(repite("assert.equal(turno([1], [1]), 0);"))).toBe(true)
     expect(con(repite("const y = [1]; assert.equal(turno(y, y), 0);"))).toBe(false)
   })
+
+  // Sigue mal tras el cambio: solo pasa porque la primera llamada ya vació la lista de otra forma.
+  const barre = "for (let i = 0; i < 40; i++) for (const j of [1, 2, 5, 9]) assert.equal(turno(i, j), i * j)"
+  test.each<[string, string, string]>([
+    [
+      "las mismas líneas en otro orden",
+      "const a = [2, 1]\nassert.equal(turno(a, 1), true)\nassert.equal(turno(a, 2), true)",
+      "const a = [2, 1]\nassert.equal(turno(a, 2), true)\nassert.equal(turno(a, 1), true)",
+    ],
+  ])("un objeto que la función vacía, sigue pendiente: %s", (_, viejo, nuevo) => {
+    const con = (codigo: string) =>
+      estado(
+        [cambia("a.shift() === b / 3")],
+        [corre(programa(`${viejo}\n${barre}`), 1)],
+        [cambia("a.shift() === b / 2")],
+        [corre(programa(`${codigo}\n${barre}`))],
+      )
+    expect(con(nuevo)).toMatchObject({ fallo: true })
+    expect(con(viejo)).toMatchObject({ fallo: false })
+  })
+
+  test("lo mismo en Python", () => {
+    const cuerpo = (lineas: string) =>
+      `from turno import turno\na = [2, 1]\n${lineas}\nfor i in range(40):\n    for j in [1, 2, 5, 9]:\n        assert turno(i, j) == i * j`
+    const lanza = (lineas: string, exit = 0) =>
+      orden(`python3 - <<'EOF'\n${cuerpo(lineas)}\nEOF`, { exit }, exit ? "AssertionError" : "bien")
+    const cambio = (cuenta: string): Hecho => ({
+      tool: "edit",
+      input: { filePath: "/p/turno.py" },
+      metadata: { diff: `@@ -1,2 +1,2 @@\n def turno(a, b):\n-    return a\n+    return ${cuenta}\n` },
+    })
+    const con = (viejo: string, nuevo: string) =>
+      estado([cambio("a.pop(0) == b / 3")], [lanza(viejo, 1)], [cambio("a.pop(0) == b / 2")], [lanza(nuevo)]).fallo
+    const [uno, dos] = ["assert turno(a, 1) == True", "assert turno(a, 2) == True"]
+    expect(con(`${uno}\n${dos}`, `${dos}\n${uno}`)).toBe(true)
+    expect(con(`${dos}\n${dos}`, dos)).toBe(true)
+    expect(con(`${dos}\n${uno}`, `${dos}\n${uno}`)).toBe(false)
+  })
 })
