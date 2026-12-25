@@ -3,7 +3,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit, Layer } from "effect"
 import { Config } from "@/config/config"
 import { ShellTool, ShellWaitTool } from "../../src/tool/shell"
-import { ShellBackground } from "../../src/tool/shell/background"
+import { ShellBackground, type Job } from "../../src/tool/shell/background"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
 import { Agent } from "../../src/agent/agent"
 import { Truncate } from "@/tool/truncate"
@@ -250,4 +250,140 @@ describe.skipIf(!posix)("shell en segundo plano", () => {
       }),
     ),
   )
+})
+
+// Lazunox: lectura por posición del archivo de salida, en bytes y sin partir caracteres.
+describe("shell en segundo plano: lectura en UTF-8", () => {
+  const trabajo = Effect.acquireRelease(
+    Effect.sync((): Job => {
+      const id = ShellBackground.newId()
+      return {
+        id,
+        sessionID: "ses_utf8",
+        directory: "",
+        command: "",
+        startedAt: 0,
+        file: ShellBackground.fileFor(id),
+        written: 0,
+        capped: false,
+        readOffset: 0,
+        running: true,
+        code: null,
+        finished: Promise.resolve(),
+        kill: Effect.void,
+      }
+    }),
+    (job) => Effect.sync(() => ShellBackground.removeFile(job)),
+  )
+  const bytes = (texto: string) => Buffer.from(texto, "utf-8").length
+  const conTope = <A, E, R>(max: number, self: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const prev = process.env.LAZUNOX_SHELL_BG_MAX_OUTPUT
+        process.env.LAZUNOX_SHELL_BG_MAX_OUTPUT = String(max)
+        return prev
+      }),
+      () => self,
+      (prev) =>
+        Effect.sync(() => {
+          if (prev === undefined) delete process.env.LAZUNOX_SHELL_BG_MAX_OUTPUT
+          else process.env.LAZUNOX_SHELL_BG_MAX_OUTPUT = prev
+        }),
+    )
+
+  it.live("un corte dentro de un carácter lo omite entero, lo cuenta y no pasa del tope", () =>
+    Effect.gen(function* () {
+      const job = yield* trabajo
+      ShellBackground.append(job, "🙂".repeat(100))
+      for (const [max, texto] of [
+        [3, ""],
+        [4, "🙂"],
+        [10, "🙂🙂"],
+        [399, "🙂".repeat(99)],
+        [400, "🙂".repeat(100)],
+      ] as const) {
+        expect(ShellBackground.peekTail(job, max)).toBe(texto)
+        job.readOffset = 0
+        expect(ShellBackground.readNew(job, max)).toEqual({ text: texto, skipped: 400 - bytes(texto) })
+        expect(ShellBackground.readNew(job, max)).toEqual({ text: "", skipped: 0 })
+      }
+    }),
+  )
+
+  it.live("entre lecturas no se pierde ni se repite ningún byte: contraste al azar", () =>
+    Effect.gen(function* () {
+      let semilla = 1224
+      const azar = (n: number) => {
+        semilla = (Math.imul(semilla, 1664525) + 1013904223) >>> 0
+        return Math.floor((semilla / 2 ** 32) * n)
+      }
+      const piezas = ["a", "\n", "ñ", "界", "🙂", "\ufeff", "palabra"]
+      for (let vuelta = 0; vuelta < 60; vuelta++) {
+        const job = yield* trabajo
+        const max = 1 + azar(40)
+        let completa = ""
+        let leido = 0
+        for (let paso = 0; paso < 12; paso++) {
+          const trozo = Array.from({ length: azar(12) }, () => piezas[azar(piezas.length)]).join("")
+          ShellBackground.append(job, trozo)
+          completa += trozo
+          if (azar(2)) continue
+          const nuevo = ShellBackground.readNew(job, max)
+          const pendiente = Buffer.from(completa, "utf-8").subarray(leido)
+          leido += nuevo.skipped + bytes(nuevo.text)
+          expect(leido).toBe(bytes(completa))
+          expect(bytes(nuevo.text)).toBeLessThanOrEqual(max)
+          expect(pendiente.subarray(nuevo.skipped).toString("utf-8")).toBe(nuevo.text)
+          // Solo se omite lo que no cabe: como mucho sobran los bytes del carácter que cruza el corte.
+          if (nuevo.skipped > 0) expect(bytes(nuevo.text)).toBeGreaterThan(max - 4)
+        }
+      }
+    }),
+  )
+
+  it.live("el tope de salida tampoco deja medio carácter al final del archivo", () =>
+    conTope(
+      10,
+      Effect.gen(function* () {
+        const job = yield* trabajo
+        ShellBackground.append(job, "ab")
+        ShellBackground.append(job, "🙂🙂🙂")
+        ShellBackground.append(job, "no entra")
+        expect(job.capped).toBe(true)
+        expect(job.written).toBe(10)
+        expect(ShellBackground.readNew(job, 100)).toEqual({ text: "ab🙂🙂", skipped: 0 })
+        const otro = yield* trabajo
+        ShellBackground.append(otro, "🙂🙂🙂")
+        expect(otro.capped).toBe(true)
+        expect(otro.written).toBe(8)
+        expect(yield* Effect.promise(() => Bun.file(otro.file).text())).toBe("🙂🙂")
+      }),
+    ),
+  )
+
+  if (posix)
+    it.live(
+      "con un comando real: lo nuevo llega acotado, legible y sin repetirse",
+      () =>
+        Effect.gen(function* () {
+          const dir = yield* tmpdirScoped({ config: { tool_output: { max_bytes: 100 } } })
+          yield* Effect.gen(function* () {
+            const { shell, wait } = yield* tools
+            const uno = yield* shell.execute(
+              {
+                command: "for i in $(seq 1 50); do printf '%s' '界🙂'; done; sleep 2; printf 'fin 界'",
+                background: true,
+                yield_ms: 1000,
+              },
+              A,
+            )
+            expect(uno.metadata.output).toBe("界🙂".repeat(14))
+            expect(uno.output).toContain("...252 bytes de salida nueva omitidos")
+            const dos = yield* wait.execute({ shell_id: idOf(uno.output)!, yield_ms: 8000 }, A)
+            expect(dos.metadata.output).toBe("fin 界")
+            expect(dos.metadata.truncated).toBe(false)
+          }).pipe(Effect.ensuring(cleanup), provideInstance(dir))
+        }),
+      20_000,
+    )
 })

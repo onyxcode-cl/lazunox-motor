@@ -2,6 +2,7 @@ import { Effect } from "effect"
 import fs from "node:fs"
 import path from "node:path"
 import { Global } from "@opencode-ai/core/global"
+import { principioUtf8, splitCharacter } from "@/util/recorte-utf8"
 import { TrabajosDisco } from "./trabajos-disco"
 import type { Compiled } from "./regex-seguro"
 
@@ -154,11 +155,10 @@ export const quota = (sessionID: string) => {
 export const append = (job: Job, chunk: string) => {
   if (job.capped) return
   const max = bgMaxOutput()
-  let buf = Buffer.from(chunk, "utf-8")
-  if (job.written + buf.length > max) {
-    buf = buf.subarray(0, Math.max(0, max - job.written))
-    job.capped = true
-  }
+  // El archivo siempre acaba en un carácter entero: así `readOffset`, que avanza hasta `written`, nunca parte ninguno.
+  const cabe = principioUtf8(chunk, max - job.written)
+  if (cabe.length < chunk.length) job.capped = true
+  const buf = Buffer.from(cabe, "utf-8")
   if (buf.length === 0) return
   try {
     fs.appendFileSync(job.file, buf)
@@ -168,41 +168,41 @@ export const append = (job: Job, chunk: string) => {
   }
 }
 
-/** Lee lo escrito desde la última lectura. Si es más que `maxBytes` entrega la cola e indica cuánto se omitió. */
+/**
+ * Lee lo escrito desde la última lectura. Si es más que `maxBytes` entrega la cola e indica cuánto se omitió; un carácter
+ * que cruza el corte se omite entero y también cuenta.
+ */
 export const readNew = (job: Job, maxBytes: number) => {
   const total = job.written - job.readOffset
   if (total <= 0) return { text: "", skipped: 0 }
-  const take = Math.min(total, maxBytes)
-  const start = job.written - take
-  const buf = Buffer.alloc(take)
-  let fd: number | undefined
-  try {
-    fd = fs.openSync(job.file, "r")
-    fs.readSync(fd, buf, 0, take, start)
-  } catch {
-    return { text: "", skipped: total }
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd)
-  }
+  const bytes = leerFinal(job, job.readOffset, maxBytes)
+  if (!bytes) return { text: "", skipped: total }
   job.readOffset = job.written
-  return { text: buf.toString("utf-8"), skipped: total - take }
+  return { text: bytes.toString("utf-8"), skipped: total - bytes.length }
 }
 
 /** Cola de la salida sin mover el desplazamiento de lectura (para el aviso de fin). */
-export const peekTail = (job: Job, maxBytes: number) => {
-  const take = Math.min(job.written, maxBytes)
-  if (take <= 0) return ""
-  const buf = Buffer.alloc(take)
+export const peekTail = (job: Job, maxBytes: number) => leerFinal(job, 0, maxBytes)?.toString("utf-8") ?? ""
+
+/**
+ * El final de lo escrito a partir de `desde`: como mucho `maxBytes` bytes y sin empezar a mitad de un carácter.
+ * Lectura de la ventana adaptada de OpenCode v2.6.7, packages/core/src/shell.ts (MIT).
+ */
+const leerFinal = (job: Job, desde: number, maxBytes: number) => {
+  const corte = Math.max(desde, job.written - maxBytes)
+  // El carácter que cruza el corte puede empezar hasta tres bytes antes.
+  const inicio = Math.max(desde, corte - 3)
+  const buf = Buffer.alloc(job.written - inicio)
   let fd: number | undefined
   try {
     fd = fs.openSync(job.file, "r")
-    fs.readSync(fd, buf, 0, take, job.written - take)
+    fs.readSync(fd, buf, 0, buf.length, inicio)
   } catch {
-    return ""
+    return
   } finally {
     if (fd !== undefined) fs.closeSync(fd)
   }
-  return buf.toString("utf-8")
+  return buf.subarray(splitCharacter(buf, corte - inicio, false)?.end ?? corte - inicio)
 }
 
 export const removeFile = (job: Job) => {
