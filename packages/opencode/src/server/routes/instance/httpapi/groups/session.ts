@@ -116,6 +116,7 @@ export const SummarizePayload = Schema.Struct({
   modelID: Schema.optional(ModelV2.ID),
   auto: Schema.optional(Schema.Boolean),
   upTo: Schema.optional(MessageID),
+  freeOnly: Schema.optional(Schema.Boolean),
 })
 export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput.fields, ["sessionID"]))
 export const PromptAsyncPayload = Schema.Struct({

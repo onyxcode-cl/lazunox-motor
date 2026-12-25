@@ -350,6 +350,8 @@ export interface Interface {
     overflow?: boolean
     /** Lazunox: «compactar hasta aquí»; ya validado con `validateUpTo`. */
     tail?: MessageID
+    /** La elección actual exige tarifa cero. Sin ella se conserva la del último pedido. */
+    freeOnly?: boolean
   }) => Effect.Effect<void>
   /** Lazunox: comprueba un `upTo` antes de crear la compactación (mensaje de la persona visible y cola que cabe). */
   readonly validateUpTo: (input: {
@@ -1384,7 +1386,9 @@ const layer = Layer.effect(
       auto: boolean
       overflow?: boolean
       tail?: MessageID
+      freeOnly?: boolean
     }) {
+      const gratis = input.freeOnly || (yield* SoloGratis.enSesion(session, input.sessionID))
       const msg = yield* session.updateMessage({
         id: MessageID.ascending(),
         role: "user",
@@ -1402,6 +1406,8 @@ const layer = Layer.effect(
         overflow: input.overflow,
         ...(input.tail ? { tail_start_id: input.tail, manual_tail: true } : {}),
       })
+      // La marca viaja con el resumen: al compactar, el pedido que la llevaba puede salir del historial.
+      if (gratis) yield* session.updatePart({ id: PartID.ascending(), messageID: msg.id, sessionID: msg.sessionID, ...SoloGratis.marcador() })
     })
 
     return Service.of({

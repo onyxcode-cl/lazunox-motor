@@ -376,6 +376,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         model,
         auto: ctx.payload.auto ?? false,
         tail: ctx.payload.upTo,
+        freeOnly: ctx.payload.freeOnly,
       })
       yield* promptSvc.loop({ sessionID })
       return true

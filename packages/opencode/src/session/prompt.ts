@@ -1673,6 +1673,7 @@ const layer = Layer.effect(
       text: string,
       metadata: Record<string, unknown>,
     ) {
+      const gratis = yield* SoloGratis.enSesion(sessions, sessionID)
       const info = yield* sessions.updateMessage({
         id: MessageID.ascending(),
         role: "user",
@@ -1689,7 +1690,7 @@ const layer = Layer.effect(
         type: "text",
         text,
         synthetic: true,
-        metadata,
+        metadata: gratis ? { ...metadata, ...SoloGratis.marca } : metadata,
       })
     })
 
@@ -2899,13 +2900,14 @@ const layer = Layer.effect(
       template = template.trim()
 
       const base = input.model ? Provider.parseModel(input.model) : yield* currentModel(input.sessionID)
-      // Los comandos no llevan partes de texto del cliente. La plantilla y el agente no pueden
-      // retirar el límite del último pedido cuando se conserva el modelo de la conversación.
+      // Los comandos no llevan partes de texto del cliente: la elección llega en `freeOnly`. Sin ella, la plantilla y el
+      // agente tampoco pueden retirar el límite del último pedido cuando se conserva el modelo de la conversación.
       const previous = input.model ? yield* storedModel(input.sessionID) : base
       const freeOnly =
-        previous?.providerID === base.providerID &&
-        previous.modelID === base.modelID &&
-        (yield* SoloGratis.enSesion(sessions, input.sessionID))
+        input.freeOnly === true ||
+        (previous?.providerID === base.providerID &&
+          previous.modelID === base.modelID &&
+          (yield* SoloGratis.enSesion(sessions, input.sessionID)))
       const preferido = cmd.model ? Provider.parseModel(cmd.model) : cmd.agent ? (yield* agents.get(cmd.agent))?.model : undefined
       const taskModel = freeOnly ? base : yield* modeloConfigurado(base, preferido)
 
@@ -3081,6 +3083,9 @@ export const CommandInput = Schema.Struct({
   arguments: Schema.String,
   command: Schema.String,
   variant: Schema.optional(Schema.String),
+  freeOnly: Schema.optional(Schema.Boolean).annotate({
+    description: "Only use models with a verified zero price for this command and everything that follows from it",
+  }),
   // Inlined (no identifier annotation) to keep the original SDK output — the
   // PromptInput call site below references FilePartInput by ref via the
   // Schema export in message-v2.ts.

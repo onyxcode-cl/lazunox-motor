@@ -11715,6 +11715,7 @@ export type SessionSummarizeData = {
     modelID?: string
     auto?: boolean
     upTo?: string
+    freeOnly?: boolean
   }
   path: {
     sessionID: string
@@ -11826,6 +11827,7 @@ export type SessionCommandData = {
       url: string
       source?: FilePartSource
     }>
+    freeOnly?: boolean
   }
   path: {
     sessionID: string

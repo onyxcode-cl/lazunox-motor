@@ -11,6 +11,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { PlanEvent } from "@opencode-ai/schema/plan-event"
 import { MessageID, PartID, type SessionID } from "../session/schema"
+import { SoloGratis } from "../session/solo-gratis"
 import { aprobado, acotarTexto, ENTRAR_OPCIONES, PLAN_EVENTO_MAX_BYTES, PLAN_OPCIONES } from "../session/plan-modo"
 import EXIT_DESCRIPTION from "./plan-exit.txt"
 import ENTER_DESCRIPTION from "./plan-enter.txt"
@@ -31,6 +32,7 @@ export const cambiarDeAgente = Effect.fn("Plan.cambiarDeAgente")(function* (
     elegido ??
     (lastUser?.info.role === "user" && lastUser.info.model ? lastUser.info.model : yield* provider.defaultModel())
 
+  const gratis = yield* SoloGratis.enSesion(session, sessionID)
   const msg: SessionV1.User = {
     id: MessageID.ascending(),
     sessionID,
@@ -47,6 +49,7 @@ export const cambiarDeAgente = Effect.fn("Plan.cambiarDeAgente")(function* (
     type: "text",
     text,
     synthetic: true,
+    ...(gratis ? { metadata: { ...SoloGratis.marca } } : {}),
   } satisfies SessionV1.TextPart)
 })
 

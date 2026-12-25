@@ -9623,6 +9623,9 @@
                   "upTo": {
                     "type": "string",
                     "pattern": "^msg"
+                  },
+                  "freeOnly": {
+                    "type": "boolean"
                   }
                 },
                 "additionalProperties": false
@@ -9922,6 +9925,9 @@
                   },
                   "variant": {
                     "type": "string"
+                  },
+                  "freeOnly": {
+                    "type": "boolean"
                   },
                   "parts": {
                     "type": "array",

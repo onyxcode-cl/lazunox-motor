@@ -4996,6 +4996,7 @@ export class Session2 extends HeyApiClient {
       modelID?: string
       auto?: boolean
       upTo?: string
+      freeOnly?: boolean
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -5011,6 +5012,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "modelID" },
             { in: "body", key: "auto" },
             { in: "body", key: "upTo" },
+            { in: "body", key: "freeOnly" },
           ],
         },
       ],
@@ -5113,6 +5115,7 @@ export class Session2 extends HeyApiClient {
         url: string
         source?: FilePartSource
       }>
+      freeOnly?: boolean
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -5131,6 +5134,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "command" },
             { in: "body", key: "variant" },
             { in: "body", key: "parts" },
+            { in: "body", key: "freeOnly" },
           ],
         },
       ],
