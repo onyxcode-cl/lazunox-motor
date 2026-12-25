@@ -4,7 +4,7 @@ export * as Watcher from "./watcher"
 import { createWrapper } from "@parcel/watcher/wrapper"
 import type ParcelWatcher from "@parcel/watcher"
 import { makeLocationNode } from "../effect/app-node"
-import { Cause, Context, Effect, Layer } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Scope } from "effect"
 import { FileSystemWatcher } from "@opencode-ai/schema/filesystem-watcher"
 import path from "path"
 import { Config } from "../config"
@@ -50,6 +50,9 @@ function protecteds(dir: string) {
 
 export const hasNativeBinding = () => !!watcher()
 
+/** Lazunox: de dónde sale el módulo nativo. Las pruebas lo sustituyen para su servicio sin tocar el módulo global. */
+export const Native = Context.Reference("@opencode/v2/FileWatcher/Native", { defaultValue: () => watcher })
+
 export interface Interface {}
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/FileWatcher") {}
@@ -69,7 +72,8 @@ const layer = Layer.effect(
       return Service.of({})
     }
 
-    const w = watcher()
+    const native = yield* Native
+    const w = native()
     if (!w) return Service.of({})
 
     yield* Effect.logInfo("watcher backend", { directory: location.directory, platform: process.platform, backend })
@@ -78,10 +82,7 @@ const layer = Layer.effect(
     const git = yield* Git.Service
     const context = yield* Effect.context()
     const runFork = Effect.runForkWith(context)
-    const subscriptions: ParcelWatcher.AsyncSubscription[] = []
-    yield* Effect.addFinalizer(() =>
-      Effect.promise(() => Promise.allSettled(subscriptions.map((subscription) => subscription.unsubscribe()))),
-    )
+    const scope = yield* Effect.scope
 
     const callback: ParcelWatcher.SubscribeCallback = (_error, updates) => {
       for (const update of updates) {
@@ -91,27 +92,39 @@ const layer = Layer.effect(
       }
     }
 
-    const subscribe = (directory: string, ignore: string[]) => {
-      const pending = w.subscribe(directory, callback, { ignore, backend })
-      // Lazunox: puede fallar antes de que alguien la espere, o con el servicio ya cerrado, si la carpeta desaparece. El fallo se anota abajo.
-      pending.catch(() => {})
-      return Effect.promise(() => pending).pipe(
-        Effect.tap((subscription) => Effect.sync(() => subscriptions.push(subscription))),
-        Effect.timeout(SUBSCRIBE_TIMEOUT_MS),
-        Effect.catchCause((cause) => {
-          pending.then((subscription) => subscription.unsubscribe()).catch(() => {})
-          return Effect.logError("failed to subscribe", { directory, cause: Cause.pretty(cause) })
-        }),
+    // Lazunox: cada suscripción tiene su propio scope, que se cierra con el servicio o al vencer el plazo.
+    // Se libera como finalizador de ese scope; si llega con el scope ya cerrado, Effect lo ejecuta en el acto.
+    // La entrega se atiende fuera de la fibra que espera, porque esa puede interrumpirse antes de empezar.
+    const subscribe = Effect.fnUntraced(function* (directory: string, ignore: string[]) {
+      const owned = yield* Scope.fork(scope)
+      const report = (message: string, error: unknown) =>
+        Effect.logError(message, { directory, cause: Cause.pretty(Cause.fail(error)) })
+      const arrival = w.subscribe(directory, callback, { ignore, backend }).then(
+        (subscription) =>
+          runFork(
+            Scope.addFinalizer(
+              owned,
+              Effect.tryPromise(() => subscription.unsubscribe()).pipe(
+                Effect.catch((error) => report("failed to unsubscribe", error)),
+              ),
+            ),
+          ),
+        (error) => runFork(report("failed to subscribe", error)),
       )
-    }
+      yield* Effect.promise(() => arrival).pipe(
+        Effect.timeout(SUBSCRIBE_TIMEOUT_MS),
+        Effect.catchTag("TimeoutError", (error) =>
+          Scope.close(owned, Exit.void).pipe(Effect.andThen(report("failed to subscribe", error))),
+        ),
+        Effect.forkScoped,
+      )
+    })
 
     const config = (yield* (yield* Config.Service).entries())
       .filter((entry): entry is Config.Document => entry.type === "document")
       .flatMap((item) => item.info.watcher?.ignore ?? [])
     if (location.vcs && (yield* Flag.OPENCODE_EXPERIMENTAL_FILEWATCHER)) {
-      yield* Effect.forkScoped(
-        subscribe(location.directory, [...Ignore.PATTERNS, ...config, ...protecteds(location.directory)]),
-      )
+      yield* subscribe(location.directory, [...Ignore.PATTERNS, ...config, ...protecteds(location.directory)])
     }
 
     if (location.vcs?.type === "git") {
@@ -121,7 +134,7 @@ const layer = Layer.effect(
         const ignore = (yield* fs.readDirectoryEntries(vcs).pipe(Effect.catch(() => Effect.succeed([])))).flatMap(
           (entry) => (entry.name === "HEAD" ? [] : [entry.name]),
         )
-        yield* Effect.forkScoped(subscribe(vcs, ignore))
+        yield* subscribe(vcs, ignore)
       }
     }
 
