@@ -709,7 +709,6 @@ export const ShellTool = Tool.define(
       ctx: Tool.Context,
     ) {
       const limits = yield* trunc.limits(ShellID.ToolID)
-      const keep = limits.maxBytes * 2
       let full = ""
       const maxVista = Math.min(limits.maxBytes, MAX_METADATA_BYTES)
       // Final de la salida sin la marca: con ella dentro, el siguiente recorte podría contarla como salida.
@@ -762,13 +761,17 @@ export const ShellTool = Tool.define(
 
           const reader = yield* Effect.forkScoped(
             Stream.runForEach(decodeOutput(handle), (chunk) => {
-              const size = Buffer.byteLength(chunk, "utf-8")
-              list.push({ text: chunk, size })
+              // Lo que queda siempre supera el tope: así `tail` da lo mismo que con la salida completa, lleguen como lleguen
+              // los trozos (con el tope justo, una primera línea incompleta cabría y pasaría por entera). Un trozo puede traer
+              // megabytes: se guarda su final, con 4 bytes de más por si el corte cae en un carácter. En memoria quedan como
+              // mucho 2 * maxBytes + 4 bytes.
+              const text = finalUtf8(chunk, limits.maxBytes + 4)
+              const size = Buffer.byteLength(text, "utf-8")
+              list.push({ text, size })
               used += size
-              while (used > keep && list.length > 1) {
-                const item = list.shift()
-                if (!item) break
-                used -= item.size
+              while (used - list[0].size > limits.maxBytes) {
+                used -= list[0].size
+                list.shift()
                 cut = true
               }
 

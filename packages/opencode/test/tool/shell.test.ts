@@ -2,7 +2,8 @@ import fsSync from "node:fs"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Cause, Effect, Exit, Layer } from "effect"
+import { Cause, Effect, Exit, Layer, Sink, Stream } from "effect"
+import { ChildProcessSpawner } from "effect/unstable/process"
 import type * as Scope from "effect/Scope"
 import os from "os"
 import path from "path"
@@ -38,6 +39,55 @@ const shellLayer = Layer.mergeAll(
   testInstanceStoreLayer,
 )
 const it = testEffect(shellLayer)
+
+/** Trozos exactos que entrega el proceso falso: decide la prueba, no el sistema. */
+type Trozo = { canal: "stdout" | "stderr"; bytes: Uint8Array }
+const guion: { trozos: Trozo[] } = { trozos: [] }
+const itTrozos = testEffect(
+  Layer.mergeAll(
+    LayerNode.compile(
+      LayerNode.group([
+        CrossSpawnSpawner.node,
+        FSUtil.node,
+        Plugin.node,
+        Truncate.node,
+        Config.node,
+        Agent.node,
+        RuntimeFlags.node,
+      ]),
+      [
+        [
+          CrossSpawnSpawner.node,
+          Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.sync(() => {
+                const canal = (nombre: Trozo["canal"]) =>
+                  Stream.fromIterable(
+                    guion.trozos.filter((trozo) => trozo.canal === nombre).map((trozo) => trozo.bytes),
+                  )
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(1),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
+                  stdin: Sink.drain,
+                  stdout: canal("stdout"),
+                  stderr: canal("stderr"),
+                  all: Stream.empty,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                  unref: Effect.succeed(Effect.void),
+                })
+              }),
+            ),
+          ),
+        ],
+      ],
+    ),
+    testInstanceStoreLayer,
+  ),
+)
 type ShellTestServices =
   | (typeof shellLayer extends Layer.Layer<infer ROut, infer _E, infer _RIn> ? ROut : never)
   | InstanceStore.Service
@@ -1495,6 +1545,125 @@ describe("tool.shell vista previa en UTF-8", () => {
         ),
       ),
     15_000,
+  )
+})
+
+// Lazunox: el modelo recibe el final que permite el tope, sin depender de cómo lleguen los trozos. Antes se descartaba un
+// bloque grande aunque lo siguiente fuese mínimo: de 65.539 bytes le llegaban 3.
+describe("tool.shell final completo", () => {
+  const ruta = bash ?? Bun.which("bash")
+  if (!ruta) throw new Error("estas pruebas necesitan bash")
+  const conBash = <A, E, R>(self: Effect.Effect<A, E, R>) => withShell({ label: "bash", shell: ruta }, self)
+  const bytes = (texto: string) => Buffer.from(texto, "utf-8").length
+
+  const ejecutar = Effect.fn("ShellToolTest.final")(function* (command: string) {
+    const result = yield* run({ command })
+    const file = result.metadata.outputPath
+    const archivo = file ? yield* (yield* FSUtil.Service).readFileString(file) : undefined
+    const aviso = `...output truncated...\n\nFull output saved to: ${file}\n\n`
+    expect(result.output.startsWith(aviso)).toBe(file !== undefined)
+    return { archivo, cuerpo: file ? result.output.slice(aviso.length) : result.output }
+  })
+
+  // Referencia aparte de la implementación: las últimas líneas enteras que caben o, si no cabe ninguna, el final de la última.
+  const recorte = (texto: string, maxLines: number, maxBytes: number) => {
+    const lineas = texto.split("\n")
+    const desde = lineas.findIndex(
+      (_, i) => lineas.length - i <= maxLines && bytes(lineas.slice(i).join("\n")) <= maxBytes,
+    )
+    if (desde !== -1) return lineas.slice(desde).join("\n")
+    const puntos = Array.from(lineas.at(-1)!)
+    return puntos.slice(puntos.findIndex((_, i) => bytes(puntos.slice(i).join("")) <= maxBytes)).join("")
+  }
+
+  for (const [nombre, command, completa, cuerpo] of [
+    [
+      "un bloque de 65.536 bytes, una pausa y «fin»",
+      "printf '%065536d' 0; sleep 0.4; printf fin",
+      "0".repeat(65_536) + "fin",
+      "0".repeat(29_997) + "fin",
+    ],
+    [
+      "varios bloques grandes con pausas",
+      "for n in 1 2 3; do printf '%0100000d\\n' $n; sleep 0.2; done; printf fin",
+      [1, 2, 3].map((n) => String(n).padStart(100_000, "0") + "\n").join("") + "fin",
+      "fin",
+    ],
+    [
+      "líneas cortas después de una salida larga",
+      "seq 1 60000; sleep 0.4; echo penúltima; sleep 0.2; echo última",
+      Array.from({ length: 60_000 }, (_, i) => `${i + 1}\n`).join("") + "penúltima\núltima\n",
+      undefined,
+    ],
+    [
+      "caracteres de 3 bytes con el final aparte",
+      "for ((i=0;i<30000;i++)); do printf '%s' '界'; done; sleep 0.4; printf fin",
+      "界".repeat(30_000) + "fin",
+      "界".repeat(9_999) + "fin",
+    ],
+    [
+      "stderr tras un bloque grande de stdout",
+      "printf '%070000d' 0; sleep 0.4; printf 'aviso 界' >&2; sleep 0.4; printf fin",
+      "0".repeat(70_000) + "aviso 界fin",
+      "0".repeat(29_988) + "aviso 界fin",
+    ],
+  ] as const)
+    it.live(`${nombre}: llega el final entero`, () =>
+      conBash(
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const salida = yield* ejecutar(command)
+            expect(salida.archivo).toBe(completa)
+            expect(salida.cuerpo).toBe(cuerpo ?? completa.split("\n").slice(-Truncate.MAX_LINES).join("\n"))
+          }),
+        ),
+      ),
+    )
+
+  itTrozos.live(
+    "el resultado no depende de la partición: contraste al azar con trozos controlados",
+    () =>
+      Effect.gen(function* () {
+        const maxLines = 6
+        const maxBytes = 60
+        const tmp = yield* tmpdirScoped({ config: { tool_output: { max_lines: maxLines, max_bytes: maxBytes } } })
+        yield* runIn(
+          tmp,
+          Effect.gen(function* () {
+            // Generador con semilla: si falla, se repite.
+            let semilla = 65539
+            const azar = (n: number) => {
+              semilla = (Math.imul(semilla, 1664525) + 1013904223) >>> 0
+              return Math.floor((semilla / 2 ** 32) * n)
+            }
+            const piezas = ["a", "0", "\n", "ñ", "界", "🙂", "palabra", "x".repeat(25), "x".repeat(70)]
+            for (let vuelta = 0; vuelta < 150; vuelta++) {
+              const texto = Array.from({ length: 1 + azar(40) }, () => piezas[azar(piezas.length)]).join("")
+              const buf = Buffer.from(texto, "utf-8")
+              const esperado = recorte(texto, maxLines, maxBytes)
+              const cabe = buf.length <= maxBytes && texto.split("\n").length <= maxLines
+              // Entero, byte a byte, un bloque y el último byte, y dos particiones al azar (también a mitad de carácter).
+              for (const cortes of [
+                [],
+                Array.from({ length: buf.length - 1 }, (_, i) => i + 1),
+                [buf.length - 1],
+                [azar(buf.length), azar(buf.length)],
+                Array.from({ length: 6 }, () => azar(buf.length)),
+              ]) {
+                const limites = [0, ...cortes.toSorted((a, b) => a - b), buf.length]
+                guion.trozos = limites
+                  .slice(1)
+                  .map((fin, i) => ({ canal: "stdout" as const, bytes: buf.subarray(limites[i], fin) }))
+                const salida = yield* ejecutar("trozos")
+                expect(salida.cuerpo).toBe(esperado || "(no output)")
+                expect(salida.archivo).toBe(cabe ? undefined : texto)
+              }
+            }
+          }),
+        )
+      }),
+    60_000,
   )
 })
 
