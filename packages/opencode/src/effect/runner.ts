@@ -80,6 +80,8 @@ export const make = <A, E = never>(
   const owed = new Map<string, number>()
   /** Interrupted runs whose callers wait for the run that replaces them. */
   const replaced = new Set<number>()
+  /** Interrupted work that is still cleaning up. Nothing new starts until it ends, even if the runner already looks idle. */
+  const cleaning = new Set<Fiber.Fiber<unknown, unknown>>()
 
   const state = () => SynchronizedRef.getUnsafe(ref)
   const next = () => {
@@ -146,13 +148,23 @@ export const make = <A, E = never>(
       }),
     ).pipe(Effect.flatten)
 
+  /** Called while holding the lock, in the same step that stops serving the work. */
+  const release = (fiber: Fiber.Fiber<unknown, unknown>) => {
+    cleaning.add(fiber)
+    fiber.addObserver(() => cleaning.delete(fiber))
+  }
+
+  // Interruptible: cancelling who waits does not free the others, because the work they wait for stays in `cleaning`.
+  const cleaned = Effect.suspend(() => Effect.forEach([...cleaning], (fiber) => Fiber.await(fiber), { discard: true }))
+
   const startRun = (
     work: Effect.Effect<A, E>,
     done: Deferred.Deferred<A, E | Cancelled>,
   ): Effect.Effect<RunHandle<A, E>> =>
     Effect.gen(function* () {
       const id = next()
-      const fiber = yield* work.pipe(
+      const fiber = yield* cleaned.pipe(
+        Effect.andThen(work),
         Effect.onExit((exit) => finishRun(id, done, exit)),
         Effect.forkIn(scope),
       )
@@ -235,7 +247,7 @@ export const make = <A, E = never>(
         yield* onBusy
         const id = next()
         const cancelled = yield* Deferred.make<void>()
-        const fiber = yield* work.pipe(Effect.ensuring(finishShell(id)), Effect.forkChild)
+        const fiber = yield* cleaned.pipe(Effect.andThen(work), Effect.ensuring(finishShell(id)), Effect.forkChild)
         const shell = { id, stops, cancelled, ready, fiber } satisfies ShellHandle<A, E>
         return [
           Effect.gen(function* () {
@@ -257,13 +269,9 @@ export const make = <A, E = never>(
 
   /** The requests that survive a cancellation run once the interrupted work has finished cleaning up. */
   const relay = Effect.fnUntraced(function* (late: PendingHandle<A, E> | undefined, previous: Fiber.Fiber<A, E>) {
+    release(previous)
     if (!late || owing().length === 0) return { _tag: "Idle" } as const
-    // Not interruptible: another cancellation must not let a third run start while the first one is still cleaning up.
-    const run = yield* startRun(
-      Fiber.await(previous).pipe(Effect.uninterruptible, Effect.andThen(late.work)),
-      late.done,
-    )
-    return { _tag: "Running", run } as const
+    return { _tag: "Running", run: yield* startRun(late.work, late.done) } as const
   })
 
   const interrupt = (onlyStopped: boolean) =>
@@ -290,6 +298,7 @@ export const make = <A, E = never>(
           return [
             Effect.gen(function* () {
               yield* Fiber.interrupt(st.run.fiber)
+              yield* cleaned
               if (!served) yield* Deferred.fail(st.run.done, new Cancelled())
               if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
               yield* idleIfCurrent()
@@ -302,6 +311,7 @@ export const make = <A, E = never>(
         return [
           Effect.gen(function* () {
             yield* stopShell(st.shell)
+            yield* cleaned
             if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
             yield* idleIfCurrent()
           }),
