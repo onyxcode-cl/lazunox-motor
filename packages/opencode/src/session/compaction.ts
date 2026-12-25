@@ -841,7 +841,9 @@ const layer = Layer.effect(
         }
         const original = pedido.info
         const copia = yield* session.updateMessage({
-          id: MessageID.ascending(),
+          // A igual instante decide el identificador. Este va justo detrás del marcador: un pedido llegado en ese mismo
+          // milisegundo tiene uno mayor, y con uno recién creado la copia quedaría como lo último que pidió la persona.
+          id: hayNuevos ? MessageID.make(userMessage.id + "0") : MessageID.ascending(),
           role: "user",
           sessionID: input.sessionID,
           time: { created: hayNuevos ? userMessage.time.created : Date.now() },
