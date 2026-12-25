@@ -8,7 +8,9 @@ const COMUN = 8
 /** Pedidos con la misma plantilla a partir de los cuales son una serie. */
 const SERIE = 3
 /** Palabras de un pedido tan corto que puede no decir de qué habla: «mejor tres», «no, en azul». */
-const BREVE = 4
+const BREVE = 5
+/** Con tan pocas, compartir una palabra con otro pedido puede ser casualidad: va igual con el que tiene delante. */
+const MINIMO = 3
 /** Más mensajes breves seguidos que estos son una lista de encargos cortos, no respuestas al primero. */
 const CADENA = 8
 /** De un mensaje largo la plantilla está en su comienzo. */
@@ -33,7 +35,10 @@ const palabras = (texto: string) =>
     .slice(0, COMIENZO)
     .map((p) => (/\p{N}/u.test(p) ? "0" : p))
 
-const largoDe = (palabras: string[]) => palabras.reduce((n, p) => n + (SIGNO.test(p) ? 0.5 : 1), 0)
+// Un signo chino o japonés es media palabra. En tailandés, lao, jemer o birmano cada signo es una letra.
+const LETRA = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u
+const largoDe = (palabras: string[]) =>
+  palabras.reduce((n, p) => n + (LETRA.test(p) ? 0.25 : SIGNO.test(p) ? 0.5 : 1), 0)
 /** Tan corto que lo que dice depende de lo que tiene delante. */
 export const breve = (texto: string) => largoDe(palabras(texto)) <= BREVE
 
@@ -127,13 +132,19 @@ export function analizar(
     return van < 2 || (van < CADENA && largo[i] <= largo[i - 1])
   }
   for (const i of pedidos.keys()) {
-    cuelga.push(i > 0 && sigue(i) && !huecos[i] && corto(i) && ![...asuntos[i]].some((x) => primera.has(x)))
+    cuelga.push(
+      i > 0 &&
+        sigue(i) &&
+        !huecos[i] &&
+        corto(i) &&
+        (largo[i] <= MINIMO || ![...asuntos[i]].some((x) => primera.has(x))),
+    )
     if (!cuelga[i]) for (const x of asuntos[i]) primera.set(x, i)
   }
-  // Las respuestas breves seguidas van con el pedido al que contesta la primera: es él quien las exige, y cada una exige la anterior.
+  // Las respuestas breves seguidas van con el pedido al que contesta la primera, y cada una exige la anterior. Una de ellas puede ser a su vez
+  // una regla corta: lleva detrás las que no son más largas que ella.
   const colgados = pedidos.map((_, i) => {
-    if (cuelga[i]) return []
-    const fin = cuelga.indexOf(false, i + 1)
+    const fin = cuelga.findIndex((c, j) => j > i && (!c || (cuelga[i] && largo[j] > largo[i])))
     return Array.from({ length: (fin < 0 ? pedidos.length : fin) - i - 1 }, (_, k) => i + 1 + k)
   })
   // Entre la regla y la respuesta puede haber rutina. No se sabe a cuál contesta: si caben, van las dos en su orden.

@@ -61,6 +61,11 @@ export const temas = (texto: string) =>
       .flatMap((p) => {
         if (/^\p{Script=Han}/u.test(p)) return seguidos(p, 2)
         if (/^[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(p)) return seguidos(p, 4)
+        // En árabe y hebreo las vocales no se escriben: la raíz son tres letras, detrás del artículo.
+        if (/^[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(p)) {
+          const raiz = p.replace(/^(?:[وفبك]?ال|لل|ה)(?=.{3})/u, "")
+          return raiz.length >= 3 ? [raiz.slice(0, 3)] : []
+        }
         return p.length >= 4 ? [p.slice(0, 4)] : []
       })
       .filter((p) => !VACIAS.has(p)),
