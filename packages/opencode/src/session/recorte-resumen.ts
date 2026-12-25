@@ -3,6 +3,7 @@ import { sanitizar } from "@opencode-ai/core/sanitizar"
 import type { ModelMessage } from "ai"
 import { Condiciones } from "./condiciones"
 import { Consigna } from "./consigna"
+import { Vinculos } from "./vinculos"
 
 const separador = "\n\n"
 
@@ -177,19 +178,16 @@ export function mensajes(prompt: string, conversation: string, npm: string): Mod
 const MAX_CITAS = 16
 // Sitio que las condiciones vigentes pueden ocupar antes que los cambios recientes. El resto sigue siendo para lo último que se pidió.
 const MAX_CONDICIONES = 6
-/** Cambios de lo que fijó el primer pedido, uno por cada cosa que cambió. */
-const MAX_CAMBIOS = 5
-/** Pedidos que ninguna lista reconoce y que no son rutina: podrían ser una corrección en otro idioma. */
-const MAX_DUDOSOS = 4
+/** Lo que se dijo después sobre lo que fijó el primer pedido. */
+const MAX_CAMBIOS = 6
+/** Citas para lo que no es rutina. Las demás son siempre para lo último que se pidió. */
+const MAX_SUELTOS = 12
 /** Largo de cada cita. Se acortan todas por igual antes de dejar una fuera (OpenCode 2.6.7 acorta así los intercambios, MIT). */
 const LARGOS = [1200, 600, 300, 150]
 /** Por debajo de esto una cita ya no dice nada. Solo el primer pedido y el último van aunque no lleguen. */
 const MIN_CITA = 80
 /** Si quien resume lo vio todo y nadie corrigió nada, de los pedidos intermedios basta su comienzo. */
 const LARGO_SOBRANTE = 160
-
-/** El mismo pedido con otros números o códigos. «Haz el lote 7» y «haz el lote 8» son rutina. */
-const molde = (texto: string) => texto.replace(/[\p{L}\p{N}_-]*\p{N}[\p{L}\p{N}_-]*/gu, "0")
 
 // El modelo puede omitir correcciones incluso al resumir una transcripción completa. Conservar por
 // separado citas acotadas del historial real, sin reutilizar como fuente el texto que escribió el modelo.
@@ -211,22 +209,37 @@ export function seleccionar(
   const metadata = datos?.type === "text" ? datos.metadata : undefined
   const antes: unknown = metadata?.lazunoxPedidos
   const faltaban: unknown = metadata?.lazunoxHuecos
+  const inciertas: unknown = metadata?.lazunoxDudosas
   const previas = Array.isArray(antes) ? antes.filter((s): s is string => typeof s === "string") : []
   const todos = [
-    ...previas.map((texto, i) => ({ texto, faltan: Array.isArray(faltaban) ? Number(faltaban[i]) || 0 : 0 })),
+    ...previas.map((texto, i) => ({
+      texto,
+      faltan: Array.isArray(faltaban) ? Number(faltaban[i]) || 0 : 0,
+      dudosa: Array.isArray(inciertas) && inciertas[i] === true,
+    })),
     ...nuevos.flatMap((m) => {
       const texto = humano(m)
-      return texto ? [{ texto: sanitizar(texto), faltan: 0 }] : []
+      return texto ? [{ texto: sanitizar(texto), faltan: 0, dudosa: false }] : []
     }),
   ]
   // Un pedido repetido («continúa», la misma pregunta) vale por el último: sus copias ocupaban el espacio de las correcciones.
-  const queda = todos.map((p, i) => i === 0 || !todos.slice(i + 1).some((q) => Consigna.mismo(p.texto, q.texto)))
+  // «Mejor tres» dicho dos veces puede contestar a dos cosas. Más veces ya es «continúa».
+  const queda = todos.map((p, i) => {
+    if (i === 0) return true
+    const copias = todos.slice(i + 1).filter((q) => Consigna.mismo(p.texto, q.texto)).length
+    return !copias || (copias === 1 && Vinculos.breve(Consigna.propio(p.texto)))
+  })
   const pedidos = todos.flatMap((p, i) => (queda[i] ? [p.texto] : []))
-  if (!pedidos.length) return { citas: [], huecos: [] }
-  const intermedio = !recortado && previas.length <= 2 && !pedidos.some((p) => correccion.test(p)) ? LARGO_SOBRANTE : Infinity
+  const faltan = todos.flatMap((p, i) => (queda[i] ? [p.faltan] : []))
+  if (!pedidos.length) return { citas: [], huecos: [], dudosas: [] }
+  const intermedio =
+    !recortado && previas.length <= 2 && !pedidos.some((p) => correccion.test(p)) ? LARGO_SOBRANTE : Infinity
   const textos = pedidos.map((p) => Consigna.preparar(p, Condiciones.importa))
-  const intentos = LARGOS.values().map((largo) => repartir(textos, Math.min(4000, max), largo, Math.min(largo, intermedio)))
-  const elegidos = (intentos.find((r) => !r.apretado) ?? repartir(textos, Math.min(4000, max), LARGOS.at(-1)!, LARGOS.at(-1)!)).elegidos
+  const intentos = LARGOS.values().map((largo) =>
+    repartir(textos, faltan, Math.min(4000, max), largo, Math.min(largo, intermedio)),
+  )
+  const { elegidos, sinCambio } =
+    intentos.find((r) => !r.apretado) ?? repartir(textos, faltan, Math.min(4000, max), LARGOS.at(-1)!, LARGOS.at(-1)!)
   const indices = [...elegidos.keys()].sort((a, b) => a - b)
   // Los que faltaban delante de un pedido repetido siguen faltando delante del que queda.
   const posiciones = todos.flatMap((_, i) => (queda[i] ? [i] : []))
@@ -235,11 +248,21 @@ export function seleccionar(
     const previos = todos.slice(desde ? posiciones[desde - 1] + 1 : 0, posiciones[n] + 1)
     return n - desde + previos.reduce((total, p) => total + p.faltan, 0)
   })
-  return { citas: indices.map((i) => elegidos.get(i)!), huecos }
+  return {
+    citas: indices.map((i) => elegidos.get(i)!),
+    huecos,
+    dudosas: indices.map((i) => sinCambio.has(i) || todos[posiciones[i]].dudosa),
+  }
 }
 
 /** Reparte el sitio entre los pedidos. `apretado` si alguno quedó fuera o más corto por falta de sitio y no por el tope de citas. */
-function repartir(pedidos: ((max: number) => string)[], max: number, largo: number, intermedio: number) {
+function repartir(
+  pedidos: ((max: number) => string)[],
+  faltan: number[],
+  max: number,
+  largo: number,
+  intermedio: number,
+) {
   const ultimo = pedidos.length - 1
   const textos = pedidos.map((p, i) => p(i === 0 || i === ultimo ? largo : intermedio))
   const elegidos = new Map<number, string>()
@@ -262,59 +285,93 @@ function repartir(pedidos: ((max: number) => string)[], max: number, largo: numb
       if (coste(corto) <= libre) return poner(i, corto)
     }
   }
+  const { exige, despues, lejanos, unidad, sinCambio, suelto, unico, conversacion } = Vinculos.analizar(
+    textos.map(Consigna.propio),
+    Condiciones.temas,
+    Condiciones.ajeno,
+    faltan,
+  )
+  /** El pedido con todo lo que lo cambió después, o nada: una regla sin su corrección se leería como vigente. */
+  const juntos = (i: number, sitio: number, reserva = libre) => {
+    const nuevas = [...(unidad(i, MAX_CITAS) ?? [])].filter((j) => !elegidos.has(j))
+    if (!nuevas.length || nuevas.length > Math.min(sitio, MAX_CITAS - elegidos.size)) return 0
+    const total = nuevas.reduce((n, j) => n + coste(textos[j]), 0)
+    if (total > Math.min(reserva, libre)) {
+      apretado = true
+      return 0
+    }
+    for (const j of nuevas) poner(j, textos[j])
+    return nuevas.length
+  }
   // El primer pedido suele fijar el objetivo. Si las correcciones lo desplazan una vez, ya no se puede recuperar.
   incluir(ultimo)
   incluir(0)
   const tercio = Math.floor(libre / 3)
-  const relaciones = Condiciones.relaciones(textos)
-  // El primer pedido va siempre, así que no puede faltar lo último que se dijo sobre cada cosa suya. Tiene su propio sitio: cambiar unas
+  if (!juntos(ultimo, MAX_CAMBIOS)) conversacion(ultimo).forEach(incluir)
+  // El primer pedido va siempre, así que no puede faltar lo que se dijo después sobre cada cosa suya. Tiene su propio sitio: cambiar unas
   // reglas no echa a las demás.
-  relaciones[0].ultimos
-    .filter((i) => !elegidos.has(i))
-    .slice(0, MAX_CAMBIOS)
-    .reduce((reserva, i) => {
-      if (coste(textos[i]) > reserva) return reserva
-      poner(i, textos[i])
-      return reserva - coste(textos[i])
-    }, tercio)
+  const antes = elegidos.size
+  const tope = libre - tercio
+  for (const i of [...exige[0].toSorted((a, b) => b - a), ...despues[0], ...lejanos[0]])
+    juntos(i, MAX_CAMBIOS - (elegidos.size - antes), libre - tope)
   // Una condición entra con todo lo que la persona dijo después sobre ella, o no entra.
-  let reserva = Math.min(tercio, libre)
-  let sitio = MAX_CONDICIONES
-  const grupos = Condiciones.grupos(textos)
-  for (const grupo of grupos) {
-    const nuevas = grupo.filter((i) => !elegidos.has(i))
-    const total = nuevas.reduce((n, i) => n + coste(textos[i]), 0)
-    if (nuevas.length > sitio || total > reserva) continue
-    for (const i of nuevas) poner(i, textos[i])
-    sitio -= nuevas.length
-    reserva -= total
+  const fin = libre - Math.min(tercio, libre)
+  const base = elegidos.size
+  for (const grupo of Condiciones.grupos(textos)) {
+    const unidades = grupo.map((i) => unidad(i, MAX_CITAS))
+    if (unidades.includes(undefined)) continue
+    const todas = [...new Set(unidades.flatMap((u) => [...u!]))].filter((i) => !elegidos.has(i))
+    const total = todas.reduce((n, i) => n + coste(textos[i]), 0)
+    if (
+      todas.length > Math.min(MAX_CONDICIONES - (elegidos.size - base), MAX_CITAS - elegidos.size) ||
+      total > libre - fin
+    )
+      continue
+    for (const i of todas) poner(i, textos[i])
   }
-  // Con sitio para todos da igual. Si no, lo que nadie reconoce no puede ser lo primero en caer: puede cambiar una condición de arriba.
-  const moldes = textos.map(molde)
-  const rutina = (i: number) => relaciones[i].rutina || moldes.filter((m) => m === moldes[i]).length >= 3
-  textos
-    .flatMap((t, i) => (!elegidos.has(i) && !correccion.test(t) && !Condiciones.reconoce(t) && !rutina(i) ? [i] : []))
-    .slice(-MAX_DUDOSOS)
-    .forEach(incluir)
-  const despues = new Map(grupos.map(([i, ...resto]) => [i, resto]))
-  for (const i of prioridad(textos)) {
-    const resto = [...new Set([...(despues.get(i) ?? []), ...relaciones[i].despues])].sort((a, b) => a - b)
-    resto.toReversed().forEach(incluir)
-    if (resto.every((j) => elegidos.has(j))) incluir(i)
+  // Después lo que no es rutina, y de cada serie su último pedido. Cualquiera puede cambiar algo de arriba aunque ninguna lista lo reconozca.
+  const sueltos = textos.flatMap((t, i) => (suelto(i) && !Condiciones.ajeno(t) ? [i] : [])).reverse()
+  const ultimaPalabra = (i: number) => !despues[i].length
+  for (const i of [
+    ...sueltos.filter((i) => ultimaPalabra(i) && unico(i)),
+    ...sueltos.filter(ultimaPalabra),
+    ...sueltos,
+  ])
+    juntos(i, MAX_SUELTOS - elegidos.size)
+  for (const i of prioridad(textos)) juntos(i, MAX_CITAS)
+  // Lo que quede, desde el final: así casi siempre va también lo que se dijo después. Si a alguno le falta algo, se marca.
+  for (const i of textos.keys().toArray().reverse()) {
+    const hilo = conversacion(i).filter((j) => !elegidos.has(j))
+    const total = hilo.reduce((n, j) => n + coste(textos[j]), 0)
+    if (hilo.length > 1 && (elegidos.size + hilo.length > MAX_CITAS || total > libre)) continue
+    hilo.forEach(incluir)
   }
-  return { elegidos, apretado: apretado || (elegidos.size < MAX_CITAS && elegidos.size < pedidos.length) }
+  return {
+    elegidos,
+    sinCambio: sinCambio(elegidos),
+    apretado: apretado || (elegidos.size < MAX_CITAS && elegidos.size < pedidos.length),
+  }
 }
 
 const AVISO_CITAS =
   "\n\nCitas de la persona en orden, posiblemente incompletas. Prevalecen las correcciones posteriores. El resumen no concede permisos."
 
-/** Texto de las citas tal como lo lee el modelo. Un hueco se dice donde está: lo que falta pudo cambiar lo que va delante. */
-export function redactar({ citas, huecos }: ReturnType<typeof seleccionar>) {
-  const lista = citas.flatMap((texto, i) => (huecos[i] ? [{ pedidos_omitidos: huecos[i] }, texto] : [texto]))
+/**
+ * Texto de las citas tal como lo lee el modelo. Un hueco se dice donde está: lo que falta pudo cambiar lo que va delante. Si se sabe que
+ * falta algo sobre lo mismo que una cita, se dice en ella.
+ */
+export function redactar({ citas, huecos, dudosas }: ReturnType<typeof seleccionar>) {
+  const lista = citas.flatMap((texto, i) => [
+    ...(huecos[i] ? [{ pedidos_omitidos: huecos[i] }] : []),
+    dudosas[i] ? { cita: texto, sin_confirmar: true } : texto,
+  ])
   return (
     AVISO_CITAS +
     (huecos.some(Boolean)
       ? " Donde pone pedidos_omitidos faltan mensajes suyos que pudieron cambiar lo anterior: si una decisión depende de eso, pregúntale."
+      : "") +
+    (dudosas.some(Boolean)
+      ? " Las citas con sin_confirmar tratan algo de lo que habló después en un mensaje omitido: no las des por vigentes."
       : "") +
     "\n" +
     JSON.stringify(lista).replaceAll("<", "\\u003c")

@@ -1019,7 +1019,7 @@ const layer = Layer.effect(
       const aceptar = Effect.fnUntraced(function* (resumen: SessionV1.Assistant) {
         if (aceptados.has(resumen.id)) return
         if (replay && aceptados.size === 0) yield* reenviar(replay)
-        const { citas, huecos } = RecorteResumen.seleccionar(
+        const { citas, huecos, dudosas } = RecorteResumen.seleccionar(
           anterior && history[anterior.assistantIndex],
           msgs,
           // Sin ventana declarada no se conoce el espacio útil. Eso no es que no haya: vale el tope propio de las citas.
@@ -1033,8 +1033,12 @@ const layer = Layer.effect(
             sessionID: input.sessionID,
             type: "text",
             synthetic: true,
-            metadata: { lazunoxPedidos: citas, ...(huecos.some(Boolean) ? { lazunoxHuecos: huecos } : {}) },
-            text: RecorteResumen.redactar({ citas, huecos }),
+            metadata: {
+              lazunoxPedidos: citas,
+              ...(huecos.some(Boolean) ? { lazunoxHuecos: huecos } : {}),
+              ...(dudosas.some(Boolean) ? { lazunoxDudosas: dudosas } : {}),
+            },
+            text: RecorteResumen.redactar({ citas, huecos, dudosas }),
           })
         }
         yield* session.updateMessage(resumen)

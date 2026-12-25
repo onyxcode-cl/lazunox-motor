@@ -100,6 +100,17 @@ function unir(partes: string[], elegidos: Set<number>) {
     .trim()
 }
 
+/** Una fila corta de datos: cifras y códigos, sin ninguna palabra entera. */
+const fila = (tramo: string) => /\p{N}/u.test(tramo) && !/\p{Lo}|(?<![\p{L}\p{N}])\p{L}{2,}(?![\p{L}\p{N}])/u.test(tramo)
+
+/** Solo las palabras de la persona: sin las filas de los datos pegados, que se parecen entre sí y no dicen de qué trata el pedido. */
+export function propio(texto: string) {
+  const { partes, candidatos } = analizar(texto, () => false)
+  const suyos = new Set(candidatos.map((c) => c.i).filter((i) => !fila(partes[i])))
+  const quedan = suyos.size ? partes.filter((_, i) => suyos.has(i)).join("") : texto
+  return quedan.replaceAll(CORTE.trim(), " ").trim()
+}
+
 /** El mismo texto, o una copia que un resumen anterior recortó: todos sus trozos están en `posterior` y en el mismo orden. */
 export function mismo(previo: string, posterior: string) {
   const a = previo.trim()
