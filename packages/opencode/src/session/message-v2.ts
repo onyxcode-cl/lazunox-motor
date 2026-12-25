@@ -36,6 +36,7 @@ import { generaCuadros, REVISION_SIN_VISION } from "@/mcp/video"
 import { iife } from "@/util/iife"
 import { errorMessage } from "@/util/error"
 import { isMedia } from "@/util/media"
+import { principioUtf8 } from "@/util/recorte-utf8"
 import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
@@ -55,8 +56,65 @@ export { isMedia }
 
 function truncateToolOutput(text: string, maxChars?: number) {
   if (!maxChars || text.length <= maxChars) return text
-  const omitted = text.length - maxChars
-  return `${text.slice(0, maxChars)}\n[Tool output truncated for compaction: omitted ${omitted} chars]`
+  // Puntos de código, para no partir un emoji. Adaptado de OpenCode v2.6.7, packages/core/src/session/recent-text.ts (MIT).
+  let end = 0
+  let kept = 0
+  for (const char of text) {
+    if (kept === maxChars) break
+    end += char.length
+    kept++
+  }
+  if (end === text.length) return text
+  return `${text.slice(0, end)}\n[Tool output truncated for compaction: omitted ${text.length - end} chars]`
+}
+
+const SALIDA_ANTIGUA = "[Old tool result content cleared]"
+/** Los topes en bytes de `Truncate`. Importarlo desde aquí cierra un ciclo de módulos y el motor no arranca. */
+export const topeSalida = (tool: string) => (tool === "bash" ? 30_000 : 50 * 1024)
+const CORTE_PARCIAL = "\n[Partial tool output truncated]"
+
+/** Lo que imprimió una herramienta interrumpida, que no pasó por el recorte de `Truncate`: lleva aquí los mismos topes que una terminada. */
+function salidaParcial(part: SessionV1.ToolPart, antigua: boolean, maxChars?: number) {
+  if (part.state.status !== "running" && part.state.status !== "error") return
+  const output = part.state.metadata?.output
+  if (typeof output !== "string") return
+  if (antigua && output) return SALIDA_ANTIGUA
+  const tope = topeSalida(part.tool)
+  const entera = principioUtf8(output, tope)
+  return truncateToolOutput(
+    entera.length === output.length ? entera : principioUtf8(output, tope - CORTE_PARCIAL.length) + CORTE_PARCIAL,
+    maxChars,
+  )
+}
+
+/** Partes anteriores a la última salida que la poda ya retiró: su salida también es antigua. */
+function anterioresALaPoda(input: WithParts[]) {
+  const partes = input.flatMap((msg) => msg.parts)
+  return new Set(
+    partes.slice(
+      0,
+      Math.max(
+        0,
+        partes.findLastIndex(
+          (part) => part.type === "tool" && part.state.status === "completed" && !!part.state.time.compacted,
+        ),
+      ),
+    ),
+  )
+}
+
+/**
+ * Una llamada guardada en marcha solo queda así si el motor se cerró de golpe. El comando pudo terminar igualmente después: sin decirlo, el
+ * modelo lo da por no hecho y lo repite. Una llamada pendiente no llegó a ejecutarse.
+ */
+function avisoInterrumpida(state: SessionV1.ToolPart["state"], output?: string) {
+  const aviso = "[Tool execution was interrupted]"
+  if (state.status !== "running") return aviso
+  return [
+    aviso,
+    "The engine stopped while this tool was running, so its final result is unknown. Its effects may be missing, partial, complete or still in progress. Check the current state before running it again.",
+    ...(output?.trim() ? ["Output received before the interruption:\n" + output] : []),
+  ].join("\n")
 }
 
 function tieneCuadros(part: Part) {
@@ -243,6 +301,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     return { type: "json", value: output as never }
   }
 
+  const antiguas = anterioresALaPoda(input)
+
   for (const msg of input) {
     if (msg.parts.length === 0) continue
 
@@ -340,7 +400,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             // adjuntos sintéticos del usuario, cuando aún conocemos la herramienta que los generó.
             const sinCuadros = !options?.stripMedia && model.capabilities?.input?.image === false && tieneCuadros(part)
             const text = part.state.time.compacted
-              ? "[Old tool result content cleared]"
+              ? SALIDA_ANTIGUA
               : truncateToolOutput(part.state.output, options?.toolOutputMaxChars)
             const recorte = omitidas?.get(part)
             const outputText =
@@ -383,8 +443,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             })
           }
           if (part.state.status === "error") {
-            const output = part.state.metadata?.interrupted === true ? part.state.metadata.output : undefined
-            if (typeof output === "string") {
+            const output =
+              part.state.metadata?.interrupted === true
+                ? salidaParcial(part, antiguas.has(part), options?.toolOutputMaxChars)
+                : undefined
+            if (output !== undefined) {
               assistantMessage.parts.push({
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-available",
@@ -414,7 +477,10 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               state: "output-error",
               toolCallId: part.callID,
               input: modelToolInput(part.tool, part.state.input),
-              errorText: "[Tool execution was interrupted]",
+              errorText: avisoInterrumpida(
+                part.state,
+                salidaParcial(part, antiguas.has(part), options?.toolOutputMaxChars),
+              ),
               ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
               ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
             })

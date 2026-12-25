@@ -3,6 +3,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
 import { APICallError, generateText } from "ai"
 import { Effect } from "effect"
+import { Truncate } from "../../src/tool/truncate"
 import { MessageV2 } from "../../src/session/message-v2"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
@@ -1692,11 +1693,106 @@ describe("session.message-v2.toModelMessage", () => {
             type: "tool-result",
             toolCallId: "call-running",
             toolName: "read",
-            output: { type: "error-text", value: "[Tool execution was interrupted]" },
+            output: {
+              type: "error-text",
+              value:
+                "[Tool execution was interrupted]\nThe engine stopped while this tool was running, so its final result is unknown. Its effects may be missing, partial, complete or still in progress. Check the current state before running it again.",
+            },
           },
         ],
       },
     ])
+  })
+
+  describe("output of a tool interrupted by a crash or by Stop", () => {
+    const parcial = (id: string, state: object) => ({
+      ...basePart("m-assistant", id),
+      type: "tool",
+      callID: `call-${id}`,
+      tool: "bash",
+      state: { input: { command: "./migrar.sh" }, ...state },
+    })
+    const caida = (output: string) => ({ status: "running", metadata: { output }, time: { start: 0 } })
+    const detenida = (output: string) => ({
+      status: "error",
+      error: "Tool execution aborted",
+      metadata: { interrupted: true, output },
+      time: { start: 0, end: 1 },
+    })
+    const terminada = (compacted?: number) => ({
+      status: "completed",
+      output: "terminada",
+      title: "",
+      metadata: {},
+      time: { start: 0, end: 1, compacted },
+    })
+    const enviar = async (partes: object[], toolOutputMaxChars?: number) => {
+      const result = await MessageV2.toModelMessages(
+        [{ info: assistantInfo("m-assistant", "m-user"), parts: partes as SessionV1.Part[] }],
+        model,
+        { toolOutputMaxChars },
+      )
+      return result.flatMap((msg) =>
+        msg.role === "tool"
+          ? msg.content.map((part) => String("output" in part && "value" in part.output && part.output.value))
+          : [],
+      )
+    }
+
+    test("a crash keeps what was printed and says the effects are unknown", async () => {
+      const [texto] = await enviar([parcial("a1", caida("tabla clientes lista\n"))])
+      expect(texto).toContain("Its effects may be missing, partial, complete or still in progress")
+      expect(texto).toContain("Output received before the interruption:\ntabla clientes lista")
+    })
+
+    test("uses the same byte limits as a finished output", () => {
+      for (const tool of ["bash", "webfetch", "read"])
+        expect(MessageV2.topeSalida(tool)).toBe(Truncate.TOPES_HERRAMIENTA[tool]?.maxBytes ?? Truncate.MAX_BYTES)
+      expect(Object.keys(Truncate.TOPES_HERRAMIENTA)).toEqual(["bash", "webfetch"])
+    })
+
+    for (const [nombre, estado] of [
+      ["crash", caida],
+      ["Stop", detenida],
+    ] as const) {
+      test(`${nombre}: respects toolOutputMaxChars like a finished output`, async () => {
+        const [texto] = await enviar([parcial("a1", estado("x".repeat(5000)))], 100)
+        expect(texto!.match(/x+/g)?.at(-1)).toHaveLength(100)
+        expect(texto).toContain("omitted 4900 chars")
+      })
+
+      test(`${nombre}: a huge partial output never exceeds the limit of a finished one`, async () => {
+        for (const letra of ["x", "界", "😀"]) {
+          const [texto] = await enviar([parcial("a1", estado("a" + letra.repeat(1_000_000)))])
+          const salida = texto!.split("Output received before the interruption:\n").at(-1)!
+          expect(Buffer.from(salida).length).toBeLessThanOrEqual(Truncate.TOPES_HERRAMIENTA.bash!.maxBytes)
+          expect(Buffer.from(salida).length).toBeGreaterThan(Truncate.TOPES_HERRAMIENTA.bash!.maxBytes - 40)
+          expect(salida.isWellFormed()).toBe(true)
+        }
+      })
+
+      test(`${nombre}: never sends half an emoji`, async () => {
+        const [porTope] = await enviar([parcial("a1", estado("z".repeat(99) + "😀" + "z".repeat(50)))], 100)
+        expect(porTope).toContain("z😀\n[Tool output truncated")
+        // La vista previa guardada ya podía venir partida.
+        const [yaRota] = await enviar([parcial("a1", estado("\uDE00 hola"))])
+        expect(yaRota!.isWellFormed()).toBe(true)
+        expect(yaRota).toContain("hola")
+      })
+
+      test(`${nombre}: is cleared once pruning has passed it, and only then`, async () => {
+        const [vieja, , nueva] = await enviar([
+          parcial("a1", estado("PARCIAL-VIEJA")),
+          parcial("a2", terminada(5)),
+          parcial("a3", estado("PARCIAL-NUEVA")),
+        ])
+        expect(vieja).toContain("[Old tool result content cleared]")
+        expect(vieja).not.toContain("PARCIAL-VIEJA")
+        expect(nueva).toContain("PARCIAL-NUEVA")
+        const [sinPodar] = await enviar([parcial("a1", estado("PARCIAL-VIEJA")), parcial("a2", terminada())])
+        expect(sinPodar).toContain("PARCIAL-VIEJA")
+      })
+    }
   })
 
   test("substitutes space for empty text between signed reasoning blocks", async () => {
