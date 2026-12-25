@@ -6,6 +6,7 @@ import type { Agent } from "../agent/agent"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { evaluate } from "@/permission/evaluate"
 import { Config } from "@/config/config"
+import { finalUtf8, principioUtf8 } from "@/util/recorte-utf8"
 import { ToolID } from "./schema"
 import { TRUNCATION_DIR } from "./truncation-dir"
 
@@ -153,9 +154,8 @@ const layer = Layer.effect(
       // Lazunox: si la primera línea sola ya pasa el tope (JSON en una línea, archivos minificados), antes la vista previa
       // quedaba vacía; ahora se muestra el principio (o el final) de esa línea cortado en un límite de carácter.
       if (out.length === 0 && lines.length > 0 && maxBytes > 0) {
-        const buf = Buffer.from(direction === "head" ? lines[0] : lines[lines.length - 1], "utf-8")
-        const trozo = direction === "head" ? buf.subarray(0, maxBytes) : buf.subarray(buf.length - maxBytes)
-        const texto = trozo.toString("utf-8").replaceAll("\uFFFD", "")
+        const texto =
+          direction === "head" ? principioUtf8(lines[0], maxBytes) : finalUtf8(lines[lines.length - 1], maxBytes)
         out.push(texto)
         bytes = Buffer.byteLength(texto, "utf-8")
       }

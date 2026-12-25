@@ -1330,6 +1330,155 @@ describe("tool.shell truncation", () => {
 })
 
 // Replay the real server/curl/kill command through the tool, stopping at permission before any process starts.
+// Lazunox: la vista previa se acota en bytes UTF-8 y no parte caracteres. Siempre con bash de verdad.
+describe("tool.shell vista previa en UTF-8", () => {
+  // `bash` queda sin valor si la shell de la persona es otra (zsh en macOS).
+  const ruta = bash ?? Bun.which("bash")
+  if (!ruta) throw new Error("estas pruebas necesitan bash")
+  const TOPE = 30_000
+  const MARCA = "...\n\n"
+  // Sin `String.raw` en las órdenes: Bun 1.3.14 deja `\\u754c` literal en lugar del carácter.
+  const bytes = (texto: string) => Buffer.from(texto, "utf-8").length
+  const conBash = <A, E, R>(self: Effect.Effect<A, E, R>) => withShell({ label: "bash", shell: ruta }, self)
+
+  const ejecutar = Effect.fn("ShellToolTest.vistas")(function* (command: string, next: Partial<Tool.Context> = {}) {
+    const vistas: string[] = []
+    const result = yield* run(
+      { command },
+      {
+        ...ctx,
+        ...next,
+        metadata: (input) =>
+          Effect.sync(() => void vistas.push((input.metadata as { output: string }).output)).pipe(
+            Effect.andThen(next.metadata?.(input) ?? Effect.void),
+          ),
+      },
+    )
+    const file = result.metadata.outputPath
+    const archivo = file ? yield* (yield* FSUtil.Service).readFileString(file) : undefined
+    return { result, archivo, final: result.metadata.output, vistas: [...vistas, result.metadata.output] }
+  })
+
+  const sana = (vistas: string[], tope = TOPE) => {
+    expect(vistas.every((vista) => vista.isWellFormed() && !vista.includes("\ufffd"))).toBe(true)
+    const tamanos = vistas.map((vista) => bytes(vista.startsWith(MARCA) ? vista.slice(MARCA.length) : vista))
+    expect(Math.max(...tamanos)).toBeLessThanOrEqual(tope)
+  }
+
+  it.live("30.000 caracteres de 3 bytes: la vista ocupa 30.000 bytes y el archivo guarda los 90.000", () =>
+    conBash(
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const salida = yield* ejecutar("for ((i=0;i<30000;i++)); do printf '%s' '界'; done")
+          sana(salida.vistas)
+          expect(salida.final).toBe(MARCA + "界".repeat(10_000))
+          expect(salida.archivo).toBe("界".repeat(30_000))
+        }),
+      ),
+    ),
+  )
+
+  it.live("un emoji en el borde del corte sale entero o no sale", () =>
+    conBash(
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const fuera = yield* ejecutar("printf '%s' '🙂'; printf '%029999d' 0")
+          sana(fuera.vistas)
+          expect(fuera.final).toBe(MARCA + "0".repeat(29_999))
+          expect(fuera.archivo).toBe("🙂" + "0".repeat(29_999))
+          const justo = yield* ejecutar("printf '%s' '🙂'; printf '%029996d' 0")
+          sana(justo.vistas)
+          expect(justo.final).toBe("🙂" + "0".repeat(29_996))
+          expect(justo.result.metadata.truncated).toBe(false)
+        }),
+      ),
+    ),
+  )
+
+  it.live("una salida larga mixta desviada a archivo conserva el final legible y el archivo completo", () =>
+    conBash(
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const salida = yield* ejecutar(`for ((i=0;i<8000;i++)); do echo "$i 界🙂ñ é 👩‍💻 fin"; done`)
+          const completa = Array.from({ length: 8000 }, (_, i) => `${i} 界🙂ñ é 👩‍💻 fin\n`).join("")
+          sana(salida.vistas)
+          expect(salida.vistas.length).toBeGreaterThan(2)
+          expect(salida.final.startsWith(MARCA)).toBe(true)
+          expect(completa.endsWith(salida.final.slice(MARCA.length))).toBe(true)
+          // No desperdicia hueco: solo falta lo que ocupa el carácter que no cabía.
+          expect(bytes(salida.final)).toBeGreaterThan(TOPE + MARCA.length - 4)
+          expect(salida.archivo).toBe(completa)
+        }),
+      ),
+    ),
+  )
+
+  it.live("con ASCII la vista sigue siendo la marca y los últimos 30.000 caracteres", () =>
+    conBash(
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          const completa = Array.from({ length: 60_000 }, (_, i) => `${i + 1}\n`).join("")
+          const larga = yield* ejecutar("seq 1 60000")
+          expect(larga.final).toBe(MARCA + completa.slice(-TOPE))
+          expect(larga.archivo).toBe(completa)
+          expect((yield* ejecutar("printf '%030000d' 7")).final).toBe("7".padStart(TOPE, "0"))
+          expect((yield* ejecutar("printf '%030001d' 7")).final).toBe(MARCA + "7".padStart(TOPE, "0"))
+        }),
+      ),
+    ),
+  )
+
+  it.live("un `tool_output.max_bytes` menor también acota la vista", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped({ config: { tool_output: { max_bytes: 100 } } })
+      yield* conBash(
+        runIn(
+          tmp,
+          Effect.gen(function* () {
+            const salida = yield* ejecutar("for ((i=0;i<300;i++)); do printf '%s' '界🙂'; done")
+            sana(salida.vistas, 100)
+            expect(salida.final).toBe(MARCA + "界🙂".repeat(14))
+          }),
+        ),
+      )
+    }),
+  )
+
+  it.live(
+    "cancelar a medias deja una vista acotada y sin caracteres rotos",
+    () =>
+      conBash(
+        runIn(
+          projectRoot,
+          Effect.gen(function* () {
+            const controller = new AbortController()
+            const salida = yield* ejecutar(
+              // Termina a mitad de un emoji y se queda esperando.
+              "printf '%s' '🙂'; for ((i=0;i<20000;i++)); do printf '%s' '界'; done; printf 'listo\\xf0\\x9f'; sleep 30",
+              {
+                abort: controller.signal,
+                metadata: (input) =>
+                  Effect.sync(() => {
+                    if ((input.metadata as { output: string }).output.includes("listo")) controller.abort()
+                  }),
+              },
+            )
+            sana(salida.vistas)
+            expect(salida.final).toBe(MARCA + "界".repeat(9_998) + "listo")
+            expect(salida.result.output).toContain("User aborted the command")
+            expect(salida.result.output.isWellFormed()).toBe(true)
+            expect(salida.archivo).toBe("🙂" + "界".repeat(20_000) + "listo")
+          }),
+        ),
+      ),
+    15_000,
+  )
+})
+
 it.live("V29 real replay emits exactly one bash request", () => Effect.gen(function* () {
   const tmp = yield* tmpdirScoped()
   yield* runIn(tmp, Effect.gen(function* () {

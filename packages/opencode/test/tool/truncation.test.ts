@@ -173,6 +173,33 @@ describe("Truncate", () => {
       }),
     )
 
+    // Adaptado de OpenCode v2.6.7, packages/core/test/tool-output.test.ts (MIT): aquí se ve un solo extremo, no los dos.
+    it.live("cuts a single long line on UTF-8 character boundaries", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        for (const [letra, caben, omitidos] of [
+          ["a", 1000, 2000],
+          ["✓", 333, 8001],
+          ["😀", 250, 11_000],
+        ] as const) {
+          const linea = letra.repeat(3000)
+          const inicio = yield* svc.output(linea, { maxBytes: 1000 })
+          expect(inicio.content.startsWith(`${letra.repeat(caben)}\n\n...${omitidos} bytes truncated...`)).toBe(true)
+          const final = yield* svc.output(linea, { maxBytes: 1000, direction: "tail" })
+          expect(final.content.startsWith(`...${omitidos} bytes truncated...`)).toBe(true)
+          expect(final.content.endsWith(`\n\n${letra.repeat(caben)}`)).toBe(true)
+          expect(inicio.content.isWellFormed() && final.content.isWellFormed()).toBe(true)
+        }
+      }),
+    )
+
+    it.live("conserva los U+FFFD que ya traía el texto", () =>
+      Effect.gen(function* () {
+        const result = yield* (yield* Truncate.Service).output("a\ufffdb".repeat(100), { maxBytes: 11 })
+        expect(result.content.startsWith("a\ufffdba\ufffdba\n\n...489 bytes truncated...")).toBe(true)
+      }),
+    )
+
     it.live("writes full output to file when truncated", () =>
       Effect.gen(function* () {
         const svc = yield* Truncate.Service
