@@ -177,6 +177,8 @@ export function mensajes(prompt: string, conversation: string, npm: string): Mod
 const MAX_CITAS = 16
 // Sitio que las condiciones vigentes pueden ocupar antes que los cambios recientes. El resto sigue siendo para lo último que se pidió.
 const MAX_CONDICIONES = 6
+/** Cambios de lo que fijó el primer pedido, uno por cada cosa que cambió. */
+const MAX_CAMBIOS = 5
 /** Pedidos que ninguna lista reconoce y que no son rutina: podrían ser una corrección en otro idioma. */
 const MAX_DUDOSOS = 4
 /** Largo de cada cita. Se acortan todas por igual antes de dejar una fuera (OpenCode 2.6.7 acorta así los intercambios, MIT). */
@@ -263,8 +265,20 @@ function repartir(pedidos: ((max: number) => string)[], max: number, largo: numb
   // El primer pedido suele fijar el objetivo. Si las correcciones lo desplazan una vez, ya no se puede recuperar.
   incluir(ultimo)
   incluir(0)
+  const tercio = Math.floor(libre / 3)
+  const relaciones = Condiciones.relaciones(textos)
+  // El primer pedido va siempre, así que no puede faltar lo último que se dijo sobre cada cosa suya. Tiene su propio sitio: cambiar unas
+  // reglas no echa a las demás.
+  relaciones[0].ultimos
+    .filter((i) => !elegidos.has(i))
+    .slice(0, MAX_CAMBIOS)
+    .reduce((reserva, i) => {
+      if (coste(textos[i]) > reserva) return reserva
+      poner(i, textos[i])
+      return reserva - coste(textos[i])
+    }, tercio)
   // Una condición entra con todo lo que la persona dijo después sobre ella, o no entra.
-  let reserva = Math.floor(libre / 3)
+  let reserva = Math.min(tercio, libre)
   let sitio = MAX_CONDICIONES
   const grupos = Condiciones.grupos(textos)
   for (const grupo of grupos) {
@@ -277,14 +291,14 @@ function repartir(pedidos: ((max: number) => string)[], max: number, largo: numb
   }
   // Con sitio para todos da igual. Si no, lo que nadie reconoce no puede ser lo primero en caer: puede cambiar una condición de arriba.
   const moldes = textos.map(molde)
-  const rutina = (i: number) => moldes.filter((m) => m === moldes[i]).length >= 3
+  const rutina = (i: number) => relaciones[i].rutina || moldes.filter((m) => m === moldes[i]).length >= 3
   textos
     .flatMap((t, i) => (!elegidos.has(i) && !correccion.test(t) && !Condiciones.reconoce(t) && !rutina(i) ? [i] : []))
     .slice(-MAX_DUDOSOS)
     .forEach(incluir)
   const despues = new Map(grupos.map(([i, ...resto]) => [i, resto]))
   for (const i of prioridad(textos)) {
-    const resto = despues.get(i) ?? []
+    const resto = [...new Set([...(despues.get(i) ?? []), ...relaciones[i].despues])].sort((a, b) => a - b)
     resto.toReversed().forEach(incluir)
     if (resto.every((j) => elegidos.has(j))) incluir(i)
   }

@@ -119,6 +119,46 @@ describe("lo que no cabe en las citas", () => {
     expect(citas).toContain("拠点を BETA-2 に変更してください。")
   })
 
+  // Más pedidos que citas, y ninguna de estas reglas lleva «siempre», «nunca» ni nada parecido.
+  const LUGARES = ["cerámica", "textiles", "metales", "patio", "tienda", "biblioteca", "auditorio", "jardín", "taller", "archivo"]
+  const pasar = (dichos: Record<number, string>, turnos: number) =>
+    Array.from({ length: turnos / 5 }, (_, v) => v).reduce<ReturnType<typeof RecorteResumen.seleccionar>[]>((hechas, v) => {
+      const nuevos = Array.from({ length: 5 }, (_, k) => v * 5 + k + 1).map((i) =>
+        user(`${dichos[i] ?? `Redacta la sala de ${LUGARES[i % 10]} (${i}).`}\n\nNo cambies estos datos del lote ${i}:\n${filas(60, i)}`),
+      )
+      return [...hechas, RecorteResumen.seleccionar(hechas.length ? resumen(hechas.at(-1)!) : undefined, nuevos, 4000, true)]
+    }, [])
+
+  test("la regla del primer pedido nunca se queda sin su cambio, aunque pasen cien pedidos", () => {
+    const cambio = "Cambia el formato de las fechas: desde ahora escribe 1 de marzo de 2026."
+    for (const { citas } of pasar({ 1: "Vamos a preparar la guía. Escribe las fechas como 2026-03-01.", 7: cambio }, 100).slice(1)) {
+      expect(citas[0]).toContain("Escribe las fechas como 2026-03-01.")
+      expect(citas.findIndex((c) => c.includes(cambio))).toBeGreaterThan(0)
+    }
+  })
+
+  test("de un tema corregido muchas veces queda siempre la última", () => {
+    const dichos = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [1 + i * 4, `Manda las cajas a la sede ${"ABCDEFGH"[i]}-${i}.`]))
+    for (const [v, { citas }] of pasar(dichos, 80).entries()) {
+      const vigente = dichos[Math.min(29, 1 + Math.floor((v * 5 + 4) / 4) * 4)]!
+      expect(citas.findLast((c) => c.includes("Manda las cajas"))).toContain(vigente)
+    }
+  })
+
+  test("varias reglas del primer pedido cambiadas una a una no quitan el sitio a las condiciones posteriores", () => {
+    const cambios = ["Márgenes de tres centímetros.", "Tipografía Bodoni.", "Encuadernación en espiral.", "Papel reciclado."]
+    const dichos: Record<number, string> = {
+      1: "Prepara la guía con márgenes de dos centímetros, tipografía Garamond, encuadernación cosida y papel satinado.",
+      2: "Nunca menciones los precios.",
+      3: "No incluyas teléfonos.",
+    }
+    for (const vuelta of [0, 1, 2]) cambios.forEach((c, i) => (dichos[5 + vuelta * 6 + i] = vuelta === 2 ? c : `${c.slice(0, -1)}, versión ${"xy"[vuelta]}.`))
+    for (const { citas } of pasar(dichos, 100).slice(4)) {
+      const texto = citas.join("\n")
+      for (const vigente of [...cambios, "Nunca menciones los precios.", "No incluyas teléfonos."]) expect(texto).toContain(vigente)
+    }
+  })
+
   test("un pedido intermedio sin palabras reconocidas también se cita", () => {
     const { citas } = RecorteResumen.seleccionar(undefined, [user("Entrega en ALFA."), user("Entregue em BETA."), user("Continúa.")], 4000, false)
     expect(citas).toEqual(["Entrega en ALFA.", "Entregue em BETA.", "Continúa."])
