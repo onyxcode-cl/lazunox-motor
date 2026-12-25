@@ -4979,7 +4979,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Send async message
    *
-   * Create and send a new message to a session asynchronously, starting the session if needed and returning immediately.
+   * Create and send a new message to a session asynchronously, starting the session if needed. Returns once the message is stored, without waiting for the reply. Any other status means that it was not stored; sending it again with the same messageID never duplicates it.
    */
   public promptAsync<ThrowOnError extends boolean = false>(
     parameters: {
