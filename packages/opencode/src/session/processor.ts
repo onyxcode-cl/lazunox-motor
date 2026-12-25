@@ -947,7 +947,8 @@ const layer = Layer.effect(
         herramientas = streamInput.tools
         for (const herramienta of Object.values(herramientas)) {
           const ejecutar = herramienta.execute
-          if (!ejecutar) continue
+          // Una bloqueada no hace nada y se reconoce por su propia función: envuelta, tres iguales pedirían un permiso que nadie espera.
+          if (!ejecutar || estaBloqueada(herramienta)) continue
           herramienta.execute = (args, opciones) => {
             ctx.ejecuto = true
             return ejecutar(args, opciones)

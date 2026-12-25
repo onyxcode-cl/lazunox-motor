@@ -60,7 +60,7 @@ const contadora = Effect.acquireRelease(
     const veces = { n: 0 }
     const callTool = async () => ({ content: [{ type: "text", text: `van ${++veces.n}` }] })
     const def = { name: "suma", description: "Suma", inputSchema: { type: "object", properties: {} } }
-    mcpHerramientas.todas = { conta_suma: { def, client: { callTool } } as unknown as MCP.McpTool }
+    mcpHerramientas.todas = { conta_suma: { def, client: { callTool, getServerCapabilities: () => ({ tools: {} }) } } as unknown as MCP.McpTool }
     return veces
   }),
   () => Effect.sync(() => void (mcpHerramientas.todas = {})),
