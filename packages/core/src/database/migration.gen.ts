@@ -42,5 +42,6 @@ export const migrations = (
     import("./migration/20260622202450_simplify_session_input"),
     import("./migration/20261026003436_todo_verificar"),
     import("./migration/20261026045424_todo_dependencias"),
+    import("./migration/20261225040228_session_parada"),
   ])
 ).map((module) => module.default) satisfies DatabaseMigration.Migration[]

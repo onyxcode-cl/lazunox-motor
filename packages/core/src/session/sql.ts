@@ -97,6 +97,33 @@ export const PartTable = sqliteTable(
   ],
 )
 
+// Lazunox: última vez que la persona detuvo la sesión. Vive aparte de los mensajes porque editar o deshacer borra el mensaje detenido.
+export const SessionParadaTable = sqliteTable("session_parada", {
+  session_id: text()
+    .$type<SessionSchema.ID>()
+    .primaryKey()
+    .references(() => SessionTable.id, { onDelete: "cascade" }),
+  /** Creación del último mensaje de usuario detenido: ese turno y los anteriores quedaron detenidos. */
+  corte: integer().notNull(),
+  /** Cuándo se detuvo. Alcanza a los ayudantes, que tienen su propio historial. */
+  hora: integer().notNull(),
+})
+
+// Lazunox: avisos de trabajos de fondo ya entregados. Repetir uno no hace nada aunque su mensaje se haya borrado.
+export const SessionAvisoTable = sqliteTable(
+  "session_aviso",
+  {
+    session_id: text()
+      .$type<SessionSchema.ID>()
+      .notNull()
+      .references(() => SessionTable.id, { onDelete: "cascade" }),
+    id: text().notNull(),
+    message_id: text().$type<MessageID>().notNull(),
+    time_created: integer().notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.session_id, table.id] })],
+)
+
 export const TodoTable = sqliteTable(
   "todo",
   {
