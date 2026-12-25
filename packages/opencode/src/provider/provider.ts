@@ -1281,6 +1281,8 @@ interface State {
   models: Map<string, LanguageModelV3>
   providers: Record<ProviderV2.ID, Info>
   catalog: Record<ProviderV2.ID, Info>
+  /** Catálogo publicado con el que se armó este estado. */
+  publicado: Record<string, ModelsDev.Provider>
   sdk: Map<string, BundledSDK>
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
@@ -1842,12 +1844,27 @@ const layer = Layer.effect(
           models: languages,
           providers,
           catalog,
+          publicado: modelsDev,
           sdk,
           modelLoaders,
           varsLoaders,
         }
       }),
     )
+
+    // El catálogo se vuelve a descargar con el motor en marcha, pero el estado de la carpeta conserva el del arranque.
+    // «Solo gratis» se decide con las dos tarifas: la guardada y la última publicada.
+    const recientes = new WeakMap<ModelsDev.Provider, Info>()
+    const sigueGratis = Effect.fnUntraced(function* (s: State, model: Model, current: Model | undefined) {
+      if (!destinoGratis(model, current, s.catalog[model.providerID]?.models)) return false
+      const publicado = yield* modelsDevSvc.get()
+      if (publicado === s.publicado) return true
+      const reciente = publicado[model.providerID]
+      if (!reciente) return !s.catalog[model.providerID]
+      const info = recientes.get(reciente) ?? fromModelsDevProvider(reciente)
+      recientes.set(reciente, info)
+      return destinoGratis(model, current, info.models)
+    })
 
     const list = Effect.fn("Provider.list")(() => InstanceState.use(state, (s) => s.providers))
 
@@ -1991,8 +2008,8 @@ const layer = Layer.effect(
         const current = s.providers[model.providerID]
         if (
           !current ||
-          !destinoGratis(model, current.models[model.id], s.catalog[model.providerID]?.models) ||
-          !validarRutaGratis(model, current)
+          !validarRutaGratis(model, current) ||
+          !(yield* sigueGratis(s, model, current.models[model.id]))
         )
           return yield* new CostNotFreeError()
       }

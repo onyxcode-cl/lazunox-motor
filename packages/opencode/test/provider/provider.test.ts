@@ -1354,6 +1354,73 @@ it.instance(
   { config: { provider: { openrouter: { options: { apiKey: "fixture" } } } } },
 )
 
+{
+  const tarifa = (cost: object | undefined) =>
+    ({
+      simulado: {
+        id: "simulado",
+        name: "Simulado",
+        env: ["SIMULADO_CLAVE"],
+        npm: "@ai-sdk/openai-compatible",
+        api: "https://simulado.invalid/v1",
+        models: Object.fromEntries(
+          Object.entries({ cambia: cost, fijo: { input: 0, output: 0 } }).map(([id, precio]) => [
+            id,
+            {
+              id,
+              name: id,
+              release_date: "2026-01-01",
+              attachment: false,
+              reasoning: false,
+              temperature: true,
+              tool_call: true,
+              limit: { context: 1000, output: 100 },
+              ...(precio ? { cost: precio } : {}),
+            },
+          ]),
+        ),
+      },
+    }) as unknown as Record<string, ModelsDev.Provider>
+  const cero = { input: 0, output: 0 }
+  const publicado = { actual: tarifa(cero) }
+  const cambiante = testEffect(
+    LayerNode.compile(LayerNode.group([Provider.node, Env.node, Plugin.node]), [
+      [
+        ModelsDev.node,
+        Layer.succeed(
+          ModelsDev.Service,
+          ModelsDev.Service.of({ get: () => Effect.sync(() => publicado.actual), refresh: () => Effect.void }),
+        ),
+      ],
+    ]),
+  )
+  for (const [caso, despues, sigue] of [
+    ["pasa a cobrar", tarifa({ input: 1, output: 2 }), false],
+    ["cobra solo la caché", tarifa({ ...cero, cache_read: 0.1 }), false],
+    ["deja de publicarse", tarifa(undefined), false],
+    ["pierde su proveedor", {} as ReturnType<typeof tarifa>, false],
+    ["se vuelve a descargar igual", tarifa(cero), true],
+  ] as const)
+    cambiante.instance(`solo gratis usa la última tarifa publicada sin reiniciar el motor: ${caso}`, () =>
+      Effect.gen(function* () {
+        publicado.actual = tarifa(cero)
+        yield* set("SIMULADO_CLAVE", "ficticia")
+        const provider = yield* Provider.Service
+        const models = (yield* provider.getProvider(ProviderV2.ID.make("simulado"))).models
+        const gratis = yield* provider.getLanguage(models["cambia"]!, true)
+        publicado.actual = despues
+        if (sigue) expect(yield* provider.getLanguage(models["cambia"]!, true)).toBe(gratis)
+        else {
+          const error = yield* provider.getLanguage(models["cambia"]!, true).pipe(Effect.flip)
+          expect(error._tag).toBe("ProviderCostNotFreeError")
+        }
+        if (despues["simulado"]) expect(yield* provider.getLanguage(models["fijo"]!, true)).toBeDefined()
+        // Quien no pidió «solo gratis» conserva su elección.
+        expect(yield* provider.getLanguage(models["cambia"]!)).toBe(gratis)
+      }),
+    )
+}
+
 it.instance(
   "solo gratis comprueba el catálogo antes de reutilizar un SDK de pago o un alias",
   Effect.gen(function* () {
