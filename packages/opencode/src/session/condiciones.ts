@@ -49,17 +49,25 @@ const VACIAS = new Set([
   "dont",
 ])
 
-/** Raíces de cuatro letras: «incluyas» e «incluye», «borres» y «borra» son el mismo tema. */
-const temas = (texto: string) =>
+// En las escrituras sin espacios una palabra no tiene bordes: valen los trozos de dos signos, o de cuatro donde son letras sueltas.
+const TROZOS =
+  /[\p{Script=Han}]+|[\p{Script=Katakana}ー]+|[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]+|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}])[\p{L}\p{N}])+/gu
+const seguidos = (texto: string, n: number) => Array.from({ length: Math.max(0, texto.length - n + 1) }, (_, i) => texto.slice(i, i + n))
+
+/** Raíces de cuatro letras: «incluyas» e «incluye», «borres» y «borra» son el mismo tema. `minimo` es la palabra más corta que cuenta. */
+export const temas = (texto: string, minimo = 4) =>
   new Set(
-    (
-      texto
-        .normalize("NFD")
-        .replace(/\p{M}/gu, "")
-        .toLowerCase()
-        .match(/[\p{L}\p{N}]{4,}/gu) ?? []
-    )
-      .map((p) => p.slice(0, 4))
+    (texto.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().match(TROZOS) ?? [])
+      .flatMap((p) => {
+        if (/^\p{Script=Han}/u.test(p)) return seguidos(p, 2)
+        if (/^[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(p)) return seguidos(p, 4)
+        // En árabe y hebreo las vocales no se escriben: la raíz son tres letras, detrás del artículo.
+        if (/^[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(p)) {
+          const raiz = p.replace(/^(?:[وفبك]?ال|لل|ה)(?=.{3})/u, "")
+          return raiz.length >= 3 ? [raiz.slice(0, 3)] : []
+        }
+        return p.length >= minimo ? [p.slice(0, 4)] : []
+      })
       .filter((p) => !VACIAS.has(p)),
   )
 
@@ -79,7 +87,7 @@ export function grupos(pedidos: string[]) {
       .join("\n"),
   )
   if (!condiciones.some(Boolean)) return []
-  const todos = pedidos.map(temas)
+  const todos = pedidos.map((p) => temas(p))
   const veces = new Map<string, number>()
   for (const t of todos) for (const x of t) veces.set(x, (veces.get(x) ?? 0) + 1)
   const propios = condiciones.map((c) => (c ? temas(c) : new Set<string>()))
@@ -94,26 +102,10 @@ export function grupos(pedidos: string[]) {
   })
 }
 
-/**
- * De cada pedido, los posteriores que hablan de algo suyo, lleve o no palabras de condición: «escribe las fechas así» se cambia con otra
- * frase sobre las fechas. `ultimos` son los que dicen la última palabra sobre alguno de sus temas. `rutina`, si casi todo lo que dice se
- * repite en los demás.
- */
-export function relaciones(pedidos: string[]) {
-  const todos = pedidos.map(temas)
-  const veces = new Map<string, number>()
-  for (const t of todos) for (const x of t) veces.set(x, (veces.get(x) ?? 0) + 1)
-  // Un tema corregido muchas veces sigue siendo un tema. Deja de señalar cuando está en la mitad de los pedidos.
-  const comun = (x: string) => veces.get(x)! > Math.max(COMUN + 1, pedidos.length / 2)
-  return todos.map((propios, i) => {
-    const senales = [...propios].filter((x) => !comun(x))
-    const ultimos = new Set(senales.map((x) => todos.findLastIndex((t) => t.has(x))))
-    return {
-      despues: todos.flatMap((t, j) => (j > i && senales.some((x) => t.has(x)) ? [j] : [])),
-      ultimos: [...ultimos].filter((j) => j > i).sort((a, b) => b - a),
-      rutina: propios.size > 0 && [...propios].filter((x) => veces.get(x)! > COMUN + 1).length * 3 >= propios.size * 2,
-    }
-  })
-}
+// «No» con un verbo que cuenta algo: «no aparece», «no puedes». Con una coma detrás puede ser una respuesta: «no, tres».
+const RELATO = /^[^,;:]*(?<!\p{L})no\s+(?:(?:me|te|se|les?|l[oa]s?|nos)\s+)*\p{L}+[^,;:]*$/iu
+
+/** Se sabe que no cambia ninguna regla anterior: cuenta un fallo o da un permiso. */
+export const ajeno = (texto: string) => PERMISO.test(texto) || (RELATO.test(texto) && !importa(texto))
 
 export * as Condiciones from "./condiciones"
