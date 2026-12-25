@@ -10,6 +10,7 @@ import { Continuidad } from "./continuidad"
 import { PedidoPendiente } from "./pedido-pendiente"
 import { Permission } from "@/permission"
 import { SoloGratis } from "./solo-gratis"
+import { Parada } from "./parada"
 import { PausaCompactacion } from "./pausa-compactacion"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
@@ -460,7 +461,8 @@ const layer = Layer.effect(
         break
       }
 
-      if (!keep || keep.start === 0) return { head: input.messages, tail_start_id: undefined }
+      if (!keep) return { head: input.messages, tail_start_id: undefined }
+      if (keep.start === 0) return { head: input.messages, tail_start_id: undefined, completo: true }
       return {
         head: input.messages.slice(0, keep.start),
         tail_start_id: keep.id,
@@ -539,7 +541,8 @@ const layer = Layer.effect(
         Effect.catchCause(() => Effect.succeed(undefined)),
       )
       const textoResumen = resumen ? (summaryText(resumen) ?? "") : ""
-      const cola = input.visible.slice(input.head.length)
+      const inicioCola = input.visible.findIndex((m) => m.info.id === input.tailStartID)
+      const cola = input.visible.slice(inicioCola < 0 ? input.head.length : inicioCola)
       const tokensCola = cola.length ? yield* estimate({ messages: cola, model: input.model }) : 0
       const sinBloque = Token.estimate(textoResumen) + tokensCola
 
@@ -763,6 +766,37 @@ const layer = Layer.effect(
       return { ...igual, selected: { head: visible.slice(0, inicio), tail_start_id: primero.info.id }, aviso }
     })
 
+    // Un pedido sin contestar no puede quedar solo dentro del resumen. La continuación automática lo cita, pero la cita dura lo que ella:
+    // si no llega a crearse (la persona pausa y envía otro, o compacta a mano), si el proveedor falla o si el motor se cierra, el pedido
+    // siguiente ocuparía su lugar y este se perdería. Lo que la persona detuvo no se recupera, y si configuró cuánto conservar, se respeta.
+    const conservarPedido = Effect.fn("SessionCompaction.conservarPedido")(function* (input: {
+      parent: SessionV1.User
+      visible: SessionV1.WithParts[]
+      tail: MessageID | undefined
+      model: Provider.Model
+    }) {
+      const { visible, tail, parent } = input
+      const pendientes: SessionV1.WithParts[] = []
+      for (const m of Continuidad.sinEmpezar(visible, parent.id)) {
+        const origen = { sessionID: parent.sessionID, turno: m.info.id }
+        if ((yield* Parada.situacion(database.db, parent.sessionID, origen)) !== "detenido") pendientes.push(m)
+      }
+      const primero = pendientes[0]?.info.id
+      const posicion = (id: MessageID) => visible.findIndex((m) => m.info.id === id)
+      if (!primero || (tail && posicion(tail) <= posicion(primero))) return { tail, citado: false }
+      return {
+        tail: primero,
+        // Solo se quita de la vista lo que la cita trae entero.
+        citado:
+          !tail &&
+          Continuidad.cabeLiteral(pendientes, input.model.limit.context) &&
+          pendientes.every(
+            ({ info }) =>
+              info.role === "user" && info.agent === parent.agent && info.model.providerID === parent.model.providerID,
+          ),
+      }
+    })
+
     // Un pedido largo que ya está en marcha se cita recortado tras el resumen. Dice cuánto mide y dónde leerlo entero.
     const pedidoCitado = Effect.fn("SessionCompaction.pedidoCitado")(function* (head: SessionV1.WithParts[], visible: SessionV1.WithParts[]) {
       const pedido = visible.findLast(Continuidad.pedidoReal)
@@ -875,8 +909,20 @@ const layer = Layer.effect(
         yield* session.removeMessage({ sessionID: input.sessionID, messageID: input.parentID })
         return "continue"
       }
+      const limitada = cfg.compaction?.tail_turns !== undefined || cfg.compaction?.preserve_recent_tokens !== undefined
+      const completo = "completo" in elegido && elegido.completo === true
+      // Un pedido que el proveedor rechazó por su tamaño no se repite, y donde cortar a mano lo eligió la persona.
+      const conservado =
+        input.overflow || manualIdx > 0 || (limitada && !completo)
+          ? { tail: selected.tail_start_id, citado: false }
+          : yield* conservarPedido({
+              parent: userMessage,
+              visible,
+              tail: selected.tail_start_id,
+              model: parentModel,
+            })
       // La cola se guarda antes que el resumen. Si el motor se cierra justo al terminarlo, no se pierde lo que quedó sin resumir.
-      const marcador = compactionPart && { ...compactionPart, tail_start_id: selected.tail_start_id }
+      const marcador = compactionPart && { ...compactionPart, tail_start_id: conservado.tail }
       if (marcador && compactionPart.tail_start_id !== marcador.tail_start_id) yield* session.updatePart(marcador)
       // Allow plugins to inject context or replace compaction prompt.
       const compacting = yield* plugin.trigger(
@@ -1317,6 +1363,7 @@ const layer = Layer.effect(
                 compaction_continue: true,
                 [MessageV2.DE_COMPACTACION]: userMessage.id,
                 ...(aviso ? { [PedidoPendiente.AVISO]: aviso } : {}),
+                ...(conservado.citado ? { [Continuidad.CITADO]: true } : {}),
                 ...(freeOnly ? SoloGratis.marca : {}),
               },
               synthetic: true,
@@ -1358,7 +1405,7 @@ const layer = Layer.effect(
           summaryID: processor.message.id,
           visible,
           head: selected.head,
-          tailStartID: selected.tail_start_id,
+          tailStartID: conservado.tail,
           history,
           model,
           cfg,

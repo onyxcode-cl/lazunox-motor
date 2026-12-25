@@ -2446,6 +2446,8 @@ const layer = Layer.effect(
             closeTodo &&
             Permission.disabled(["todowrite"], Permission.efectivo({ agent, session, directory: ctx.directory })).has("todowrite")
           ) break
+          const mostrados = msgs.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : []))
+          msgs = Continuidad.sinCitados(msgs, lastUser.id)
           const pedidoActual = msgs.findLast((m) => m.info.id === lastUser.id)
           const juntos =
             pedidoActual &&
@@ -2458,7 +2460,7 @@ const layer = Layer.effect(
               yield* sessions.updatePart({ id: PartID.ascending(), messageID: lastUser.id, sessionID, ...juntos }),
             )
           // Ya nada impide preguntar al modelo: antes de aquí, un pedido tardío que el turno no llegue a enviar conserva su vuelta.
-          yield* state.seen(sessionID, msgs.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : [])))
+          yield* state.seen(sessionID, mostrados)
           // Si el resumen dejó fuera el pedido, recuperarlo una vez por bucle. Nunca guardarlo en el resumen.
           const visible = msgs.findLast(Continuidad.pedidoReal)
           if (visible) origen = undefined

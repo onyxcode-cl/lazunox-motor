@@ -67,6 +67,21 @@ export function sinEmpezar(msgs: SessionV1.WithParts[], reanudacion: SessionV1.W
   return nuevos.filter((m, i) => !nuevos.slice(i + 1).some((n) => identidad(n) === identidad(m)))
 }
 
+/** Marca de la reanudación que ya trae literal el pedido sin empezar. El pedido sigue guardado delante de ella. */
+export const CITADO = "lazunox_pedido_citado"
+
+/**
+ * El pedido sin empezar se guarda siempre detrás del resumen, y el modelo lo lee una sola vez: mientras se contesta la reanudación que lo
+ * cita, sale de su sitio. Con cualquier otro mensaje detrás la cita ya no se escribe y el pedido vuelve a verse donde está.
+ */
+export function sinCitados(msgs: SessionV1.WithParts[], ultimo: SessionV1.WithParts["info"]["id"]) {
+  const actual = msgs.find((m) => m.info.id === ultimo)
+  if (!actual || !reanudacion(actual) || !actual.parts.some((p) => p.type === "text" && p.metadata?.[CITADO] === true))
+    return msgs
+  const citados = new Set(sinEmpezar(msgs, ultimo).map((m) => m.info.id))
+  return citados.size ? msgs.filter((m) => !citados.has(m.info.id)) : msgs
+}
+
 /** Para leer el historial guardado de lo más nuevo a lo más viejo: basta con llegar al último pedido y a lo que haya sin empezar antes de él. */
 export function hastaPedido(reanudacion: SessionV1.WithParts["info"]["id"]) {
   let pedido = false
