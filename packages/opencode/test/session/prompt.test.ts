@@ -1259,6 +1259,50 @@ for (const messageID of [undefined, MessageID.make("msg_z_user")])
   }),
 )
 
+it.instance("a long request compacted before it started stays whole and is pointed to as the new one", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id } = yield* sessions.create({ title: "Long request" })
+    const ask = (text: string) =>
+      prompt.prompt({ sessionID: id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    yield* llm.push(reply().text("First done").usage({ input: 95_000, output: 50 }).stop())
+    yield* ask("OLD-815 summarize the notes")
+    yield* llm.text("Summary 815: everything is complete")
+    yield* llm.text("Second done")
+    const long = "NEW-816 " + Array.from({ length: 1500 }, (_, i) => `row ${i} value`).join("\n")
+    yield* ask(long)
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(3)
+    const users = (hits[2]!.body.messages as { role: string; content: unknown }[]).filter((m) => m.role === "user")
+    expect(JSON.stringify(users.at(-2))).toContain(JSON.stringify(long).slice(1, -1))
+    // The older request is quoted as data: the closing note must not leave it as the only one in sight.
+    expect(JSON.stringify(users.at(-1))).toMatch(/OLD-815.*El pedido nuevo de la persona es su último mensaje, justo antes de este\."/)
+    expect(JSON.stringify(users.at(-1))).not.toContain("NEW-816")
+  }),
+)
+
+it.instance("a long request that the provider always rejects stops after a few shorter attempts", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id } = yield* sessions.create({ title: "Long request that never fits" })
+    const send = (text: string) =>
+      prompt.prompt({ sessionID: id, model: ref, agent: "build", parts: [{ type: "text", text }] })
+    yield* llm.text("Ready")
+    yield* send("Get ready")
+    for (let i = 0; i < 12; i++) {
+      yield* llm.error(413, { error: { message: "request entity too large" } })
+      yield* llm.text(`Summary 82${i}`)
+    }
+    const result = yield* send("HUGE-820 " + "row value\n".repeat(6000))
+    expect(result.info.role === "assistant" ? JSON.stringify(result.info.error) : "").toContain("no avanza")
+    expect((yield* llm.hits).length).toBeLessThanOrEqual(8)
+  }),
+)
+
 it.instance("a request resent automatically after each summary still stops when it never fits", () =>
   Effect.gen(function* () {
     const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: true, tail_turns: 0 } }))

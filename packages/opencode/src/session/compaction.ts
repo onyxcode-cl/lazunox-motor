@@ -713,6 +713,8 @@ const layer = Layer.effect(
       const pendientes = replay ? [replay] : Continuidad.sinEmpezar(visible, input.parentID)
       const primero = pendientes[0]
       if (!primero) return igual
+      // Uno corto llega entero en la cita que cierra el envío, donde un modelo pequeño no lo confunde con lo que cuenta el resumen.
+      if (!replay && Continuidad.cabeLiteral(pendientes, input.model.limit.context)) return igual
       const inicio = replay ? visible.length : visible.findIndex((m) => m.info.id === primero.info.id)
       const cola = visible.findIndex((m) => m.info.id === input.selected.tail_start_id)
       if (!replay && cola >= 0 && cola <= inicio) return igual

@@ -2069,6 +2069,7 @@ const layer = Layer.effect(
               model.limit.context,
               primeroOculto,
               reanudado?.pendiente,
+              !!visible,
             )
           }
           msgs = yield* SessionReminders.apply({

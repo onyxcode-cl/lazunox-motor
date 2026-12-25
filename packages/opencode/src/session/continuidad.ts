@@ -106,6 +106,15 @@ function recortar(s: string, max: number) {
   return s.length <= max ? s : s.slice(0, Math.floor(max / 2)) + " […] " + s.slice(-Math.ceil(max / 2))
 }
 
+/** Tope del pedido que `recordar` cita literal al final del turno sintético. */
+const topeLiteral = (ventana: number) => Math.min(12_000, Math.floor((ventana || 32_000) / 2))
+
+/** ¿Llegan enteros estos pedidos con la cita literal? Los adjuntos no se citan. */
+export function cabeLiteral(ms: SessionV1.WithParts[], ventana: number) {
+  if (ms.some((m) => m.parts.some((p) => p.type !== "text"))) return false
+  return (referencias(ms)?.texto.length ?? 0) <= topeLiteral(ventana)
+}
+
 /** Solo en la copia destinada al modelo, dentro del turno sintético y antes de los filtros de complementos. */
 export function recordar(
   m: SessionV1.WithParts,
@@ -116,6 +125,8 @@ export function recordar(
   inicial?: ReturnType<typeof referencia>,
   /** El último pedido no tenía trabajo propio al reanudar (`sinEmpezar`). */
   pendiente = false,
+  /** El pedido va entero en su propio mensaje, justo antes de la reanudación, y no hace falta citarlo. */
+  aLaVista = false,
 ) {
   if (m.info.role !== "user" || !reanudacion(m)) return m
   const provider = m.info.model.providerID
@@ -131,7 +142,6 @@ export function recordar(
   // pequeño lo da por hecho con lo que cuenta el resumen.
   const literal = pendiente && !!pedido
   const max = Math.min(2000, Math.floor((ventana || 32_000) / 10))
-  const maxLiteral = Math.min(12_000, Math.floor((ventana || 32_000) / 2))
   const datos = JSON.stringify({
     pedido_inicial: pedidoInicial ? recortar(pedidoInicial, max) : undefined,
     pedido: pedido && !literal ? recortar(pedido, max) : undefined,
@@ -149,8 +159,10 @@ export function recordar(
     (conDatos ? "\n" + datos : "") +
     (literal
       ? "\n\nLo que el resumen da por terminado es de pedidos anteriores. Este es el pedido nuevo de la persona:\n\n" +
-        recortar(pedido, maxLiteral)
-      : "")
+        recortar(pedido, topeLiteral(ventana))
+      : pendiente && aLaVista
+        ? "\n\nLo que el resumen da por terminado es de pedidos anteriores. El pedido nuevo de la persona es su último mensaje, justo antes de este."
+        : "")
   return {
     ...m,
     parts: m.parts.map((p) =>
