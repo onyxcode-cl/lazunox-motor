@@ -16,7 +16,15 @@ export interface Interface {
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
     work: Effect.Effect<SessionV1.WithParts>,
+    request?: Runner.Request,
   ) => Effect.Effect<SessionV1.WithParts>
+  /** Detenciones de la sesión hasta ahora. Se toma al recibir un pedido: si después cambia, la persona lo detuvo. */
+  readonly stops: (
+    sessionID: SessionID,
+    onInterrupt: Effect.Effect<SessionV1.WithParts>,
+  ) => Effect.Effect<Runner.Request["stops"]>
+  /** El turno en curso ya leyó estos pedidos. */
+  readonly seen: (sessionID: SessionID, ids: Iterable<string>) => Effect.Effect<void>
   readonly startShell: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -39,10 +47,11 @@ const layer = Layer.effect(
         const runners = new Map<SessionID, Runner.Runner<SessionV1.WithParts>>()
         yield* Effect.addFinalizer(
           Effect.fnUntraced(function* () {
-            yield* Effect.forEach(runners.values(), (runner) => runner.cancel, {
-              concurrency: "unbounded",
-              discard: true,
-            })
+            yield* Effect.forEach(
+              runners.values(),
+              (runner) => Effect.sync(runner.stop).pipe(Effect.andThen(runner.cancel)),
+              { concurrency: "unbounded", discard: true },
+            )
             runners.clear()
           }),
         )
@@ -58,10 +67,8 @@ const layer = Layer.effect(
       const existing = data.runners.get(sessionID)
       if (existing) return existing
       const next = Runner.make<SessionV1.WithParts>(data.scope, {
-        onIdle: Effect.gen(function* () {
-          data.runners.delete(sessionID)
-          yield* status.set(sessionID, { type: "idle" })
-        }),
+        // El corredor se conserva: recuerda las detenciones y evita que un pedido use uno ya retirado.
+        onIdle: status.set(sessionID, { type: "idle" }),
         onBusy: status.set(sessionID, { type: "busy" }),
         onInterrupt,
       })
@@ -76,22 +83,37 @@ const layer = Layer.effect(
     })
 
     const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID) {
-      yield* cancelBackgroundJobs(background, sessionID)
       const data = yield* InstanceState.get(state)
+      // Primero la marca: lo pedido hasta aquí queda detenido aunque cancelar los trabajos de fondo tarde.
+      data.runners.get(sessionID)?.stop()
+      yield* cancelBackgroundJobs(background, sessionID)
       const existing = data.runners.get(sessionID)
-      if (!existing) {
+      if (!existing?.busy) {
         yield* status.set(sessionID, { type: "idle" })
         return
       }
-      yield* existing.cancel
+      yield* existing.cancelStopped
     })
 
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
       work: Effect.Effect<SessionV1.WithParts>,
+      request?: Runner.Request,
     ) {
-      return yield* (yield* runner(sessionID, onInterrupt)).ensureRunning(work)
+      return yield* (yield* runner(sessionID, onInterrupt)).ensureRunning(work, request)
+    })
+
+    const stops = Effect.fn("SessionRunState.stops")(function* (
+      sessionID: SessionID,
+      onInterrupt: Effect.Effect<SessionV1.WithParts>,
+    ) {
+      return (yield* runner(sessionID, onInterrupt)).stops
+    })
+
+    const seen = Effect.fnUntraced(function* (sessionID: SessionID, ids: Iterable<string>) {
+      const data = yield* InstanceState.get(state)
+      data.runners.get(sessionID)?.seen(ids)
     })
 
     const interruptRetry = Effect.fn("SessionRunState.interruptRetry")(function* (sessionID: SessionID) {
@@ -113,7 +135,7 @@ const layer = Layer.effect(
         .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
     })
 
-    return Service.of({ assertNotBusy, cancel, interruptRetry, ensureRunning, startShell })
+    return Service.of({ assertNotBusy, cancel, interruptRetry, ensureRunning, stops, seen, startShell })
   }),
 )
 

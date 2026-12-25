@@ -1201,6 +1201,8 @@ const layer = Layer.effect(
     const prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
       "SessionPrompt.prompt",
     )(function* (input: PromptInput) {
+      // Lazunox: un Detener posterior a este punto también detiene este pedido, aunque aún se esté guardando.
+      const stops = yield* state.stops(input.sessionID, lastAssistant(input.sessionID))
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       // Lazunox (3A): si la persona escribe (algo que no sea texto sintético), el objetivo de la sesión se reevalúa desde cero.
       if (input.parts.some((p) => !(p.type === "text" && p.synthetic === true)))
@@ -1233,9 +1235,15 @@ const layer = Layer.effect(
       }
 
       if (input.noReply === true) return message
-      if (input.parts.some((part) => !(part.type === "text" && part.synthetic === true)))
-        yield* state.interruptRetry(input.sessionID)
-      return yield* loop({ sessionID: input.sessionID })
+      const real = input.parts.some((part) => !(part.type === "text" && part.synthetic === true))
+      if (real) yield* state.interruptRetry(input.sessionID)
+      return yield* state.ensureRunning(
+        input.sessionID,
+        lastAssistant(input.sessionID),
+        runLoop(input.sessionID),
+        // Lazunox: solo un pedido real obliga a otra vuelta si el turno en curso ya no llega a leerlo.
+        { id: real ? message.info.id : undefined, stops },
+      )
     })
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -1952,6 +1960,7 @@ const layer = Layer.effect(
               break
             }
           }
+          yield* state.seen(sessionID, msgs.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : [])))
           const freeOnly = SoloGratis.activo(msgs, lastUser.id)
           // Adaptado de OpenCode v2.6.7, packages/core/src/session/runner/llm.ts (MIT): lo que la persona pide a mitad del trabajo trae sus
           // propios pasos.
