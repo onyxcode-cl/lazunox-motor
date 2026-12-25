@@ -30,7 +30,7 @@ import { LazunoxWake } from "./lazunox-wake"
 import { tryCompile, type Compiled } from "./shell/regex-seguro"
 import { TrabajosDisco } from "./shell/trabajos-disco"
 import { utf8Command } from "./shell/utf8-windows"
-import { finalUtf8, recortarLineas } from "@/util/recorte-utf8"
+import { finalUtf8, MARCA_RECORTE, recortarLineas } from "@/util/recorte-utf8"
 import { AvisosCambios } from "@/session/avisos-cambios"
 import { comandoDeSoloLectura, MENSAJE_SOLO_LECTURA } from "@/session/plan-modo"
 
@@ -44,7 +44,6 @@ Background mode (Lazunox): for long-running commands (dev servers, watchers, lon
 
 /** Tope en bytes UTF-8 de la vista previa; la marca de recorte va aparte. Un `tool_output.max_bytes` menor lo baja. */
 const MAX_METADATA_BYTES = 30_000
-const MARCA_RECORTE = "...\n\n"
 const CWD = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"])
 const FILES = new Set([
   ...CWD,

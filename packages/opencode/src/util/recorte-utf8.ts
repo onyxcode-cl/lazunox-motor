@@ -10,6 +10,9 @@ import { isUtf8 } from "node:buffer"
  * Una unidad UTF-16 ocupa al menos un byte: fuera de las `maxBytes` unidades del extremo nada cabe y no se codifica.
  */
 
+/** Encabeza una vista previa a la que ya se le quitó el principio: lo que sigue es el FINAL de la salida, y es el extremo que hay que conservar. */
+export const MARCA_RECORTE = "...\n\n"
+
 /** El principio más largo de `texto` que ocupa como mucho `maxBytes` bytes en UTF-8. */
 export function principioUtf8(texto: string, maxBytes: number) {
   if (!(maxBytes > 0)) return ""
