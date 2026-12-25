@@ -75,6 +75,7 @@ import { SoloGratis } from "./solo-gratis"
 import { Afirmaciones } from "./afirmaciones"
 import { ComprobacionCambio } from "./comprobacion-cambio"
 import { Snapshot } from "@/snapshot"
+import { terminarGrupo } from "@/util/grupo-procesos"
 import { EvidenciaTurno } from "./evidencia-turno"
 import { Todo } from "./todo"
 import { finalTitle, tituloBreve } from "./title"
@@ -125,21 +126,10 @@ const MAX_PARCHES = 20
 const MAX_PARCHE_BYTES = 200_000
 /** Lo que espera quien pulsa Detener a que conste en la base. El turno ya está interrumpido y la escritura sigue intentándolo. */
 const PLAZO_PARADA = "2 seconds"
+const ANTES_DE_ANOTAR = "10 millis"
 
 /** Quién pidió detener. Lo automático (un límite, un relevo, un ayudante que se corta) no cuenta como decisión de la persona. */
 export type MotivoParada = "persona" | "automatico"
-
-/** Los descendientes que ignoran SIGTERM y soltaron la salida sobreviven a la shell. Se les da el mismo plazo y luego se cierra el grupo. */
-const terminarGrupo = (pid: number) =>
-  process.platform === "win32"
-    ? Effect.void
-    : Effect.gen(function* () {
-        const vivo = () => senal(pid, 0)
-        for (let i = 0; i < 60 && vivo(); i++) yield* Effect.sleep("50 millis")
-        if (vivo()) senal(pid, "SIGKILL")
-      })
-
-const senal = (pid: number, tipo: NodeJS.Signals | 0) => Option.isSome(Option.liftThrowable(process.kill)(-pid, tipo))
 
 const COMPACTACION_SIN_PROGRESO =
   "La compactación automática no avanza: después del resumen se repitieron las mismas acciones y el contexto volvió a llenarse. Se detuvo para no gastar cuota ni repetir herramientas. Reformula el pedido, divídelo o usa un modelo con más contexto."
@@ -268,9 +258,12 @@ const layer = Layer.effect(
       db
         .transaction(() => Parada.anotar(db, marca), { behavior: "immediate" })
         .pipe(
+          // Con la base bloqueada por otro proceso, SQLite para el motor entero hasta 5 s. Antes tiene que salir el corte hacia el proveedor.
+          Effect.delay(ANTES_DE_ANOTAR),
           Effect.sandbox,
           Effect.tapError((cause) => Effect.logError("no se pudo anotar la parada", { sessionID: marca.sessionID, cause })),
-          Effect.retry(Schedule.exponential("100 millis").pipe(Schedule.either(Schedule.spaced("5 seconds")))),
+          // Cada intento contra una base bloqueada vuelve a parar el motor, y la copia en disco ya vale: sin prisa.
+          Effect.retry(Schedule.exponential("500 millis", 3).pipe(Schedule.either(Schedule.spaced("30 seconds")))),
           // Solo si se logró: si el motor se cierra antes, la copia en disco la anota al volver a abrir.
           Effect.tap(() => Effect.sync(() => enCurso.anotada(marca))),
           Effect.forkIn(scope, { startImmediately: true }),
@@ -812,8 +805,9 @@ const layer = Layer.effect(
             aborted = true
           }
           // Pudo detenerse antes de que existiera su mensaje: la parada se anotó sin él.
-          if (aborted && pedido.detenido) yield* guardarParada(enCurso.marcar(input.sessionID, creado))
+          const parada = aborted && pedido.detenido ? yield* guardarParada(enCurso.marcar(input.sessionID, creado)) : undefined
           yield* finish
+          if (parada) yield* Fiber.await(parada).pipe(Effect.timeoutOption(PLAZO_PARADA))
 
           if (Exit.isFailure(exit) && !aborted && !Cause.hasInterruptsOnly(exit.cause)) {
             return yield* Effect.failCause(exit.cause)

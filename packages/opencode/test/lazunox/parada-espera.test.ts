@@ -7,6 +7,7 @@ import { existsSync, readdirSync } from "fs"
 import path from "path"
 import { MessageID, PartID, type SessionID } from "../../src/session/schema"
 import { Parada } from "../../src/session/parada"
+import { PedidoGuardado } from "../../src/session/pedido-guardado"
 import { ParadaDiario } from "../../src/session/parada-diario"
 import { SessionRunState } from "../../src/session/run-state"
 import { pollWithTimeout } from "../lib/effect"
@@ -390,6 +391,36 @@ describe("un aviso cuando la base falla", () => {
 })
 
 describe("la unión con los pedidos guardados", () => {
+  it.instance("un aviso no escribe mientras un pedido de la misma sesión consolida lo deshecho, y una nota no queda por contestar", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      const A = yield* x.detenido(id, "A")
+      const llegada = yield* Deferred.make<void>()
+      const paso = yield* Deferred.make<void>()
+      const original = x.revert.cleanup
+      const espia = spyOn(x.revert, "cleanup").mockImplementationOnce((session) =>
+        Deferred.succeed(llegada, undefined).pipe(Effect.andThen(Deferred.await(paso)), Effect.andThen(original(session))),
+      )
+      yield* Effect.addFinalizer(() => Effect.sync(() => espia.mockRestore()))
+      yield* x.llm.text("listo")
+      const b = yield* x.pide(id, "B").pipe(Effect.forkChild)
+      yield* Deferred.await(llegada)
+      const aviso = yield* x.avisa(id, A, ["exit:1"]).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* ceder(200)
+      expect(yield* x.escritos(id)).toEqual([])
+      yield* Deferred.succeed(paso, undefined)
+      yield* Fiber.join(b)
+      yield* Fiber.join(aviso)
+      yield* x.libre(id)
+      expect((yield* x.avisa(id, A, ["exit:1"])).estado).toMatch(/nota|repetido/)
+      const todos = yield* x.sessions.messages({ sessionID: id })
+      expect(todos.find((m) => JSON.stringify(m.parts).includes("NOTA"))!.info).toMatchObject({ noReply: true })
+      expect(PedidoGuardado.pendientes(todos).map((m) => m.info.id)).toEqual([])
+      expect(yield* x.llm.calls).toBe(2)
+    }),
+  )
+
   it.instance("reenviar tras un reinicio lo que se detuvo sin empezar no arranca nada", () =>
     Effect.gen(function* () {
       const x = yield* montar()
