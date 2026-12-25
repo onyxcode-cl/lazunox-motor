@@ -844,6 +844,11 @@ describe("un objeto que pasa por varias llamadas", () => {
       "v = [[2, 1], [3]]\nfor x in v: extrae(x, 1) => 1\nextrae(v, 1) => 1",
     ],
     [
+      "una llamada delante, en un bucle sobre la lista que la función alarga",
+      "a = [1]\nfor x in a:\n  extrae([8], a) => 1\n  extrae(a, x) => 1",
+      "a = [1]\nfor x in a:\n  extrae(a, x) => 1",
+    ],
+    [
       "un objeto que otra llamada unió al primero",
       a + "b = [3]\nextrae(a, b) => 1\nextrae(b, 1) => 1\nextrae(a, 1) => 1",
       a + "b = [3]\nextrae(a, b) => 1\nextrae(a, 1) => 1\nextrae(b, 1) => 1",

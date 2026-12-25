@@ -586,6 +586,8 @@ export function rastro(hechas: readonly Instruccion[], { python, nombra, puras, 
       if (sabida && !entera(v) && entero) return corta()
       vuelta((a) => reparte(quien, entera(v) && !v.claves ? parte : derivado(v, `#${k}`), a))
     }
+    // Si la cambió en la última vuelta, puede haber más de las que están escritas.
+    if (sabida && !entera(v)) return corta()
   }
   const cuenta = (v: Valor) => (typeof v === "string" && /^-?\d+(?:\.\d+)?$/.test(v) ? Number(v) : undefined)
   const rango = (n: readonly Nodo[], ambiente: Ambiente) => {
