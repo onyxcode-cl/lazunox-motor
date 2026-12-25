@@ -7,6 +7,8 @@ import { Provider } from "@/provider/provider"
 import { admiteAuxiliar, isFree } from "@/provider/free"
 import { MessageV2 } from "./message-v2"
 import { Continuidad } from "./continuidad"
+import { PedidoPendiente } from "./pedido-pendiente"
+import { Permission } from "@/permission"
 import { SoloGratis } from "./solo-gratis"
 import { PausaCompactacion } from "./pausa-compactacion"
 import { Token } from "@/util/token"
@@ -71,6 +73,8 @@ export const PRUNE_MINIMUM = 20_000
 export const PRUNE_PROTECT = 40_000
 const TOOL_OUTPUT_MAX_CHARS = 2_000
 const PRUNE_PROTECTED_TOOLS = ["skill"]
+/** Caracteres de un pedido que caben siempre en la cita de `Continuidad.recordar`. */
+const CITA_PEDIDO = 2_000
 const MIN_PRESERVE_RECENT_TOKENS = 2_000
 const MAX_PRESERVE_RECENT_TOKENS = 15_000
 type Turn = {
@@ -108,7 +112,7 @@ const serialize = (message: SessionV1.WithParts, max = TOOL_OUTPUT_MAX_CHARS) =>
         if (part.type === "file") return [`[Attached ${contenido(part.mime)}: ${contenido(part.filename ?? "file")}]`]
         if (part.type !== "text" || part.ignored || !part.text) return []
         if (part.synthetic && part.metadata?.compaction_continue === true) return []
-        return [`[${part.synthetic ? "Synthetic context" : "User"}]: ${contenido(part.text)}`]
+        return [`[${part.synthetic ? "Synthetic context" : "User"}]: ${contenido(PedidoPendiente.enviado(part))}`]
       })
       .join("\n")
   }
@@ -525,6 +529,7 @@ const layer = Layer.effect(
       base: { auto: boolean; parcial: boolean; mensajes: number; tokensAntes: number | undefined }
       /** Lazunox (6.4): mensajes antiguos que `ajustarConversacion` descartó del resumen. */
       descartados?: number
+      pedido?: { caracteres: number; ruta?: string }
     }) {
       const resumen = yield* MessageV2.get({ sessionID: input.sessionID, messageID: input.summaryID }).pipe(
         Effect.provideService(Database.Service, database),
@@ -594,6 +599,7 @@ const layer = Layer.effect(
       cfg: ConfigV1.Info
       ganchos: string[]
       descartados?: number
+      pedido?: { caracteres: number; ruta?: string }
     }) {
       const tareas = yield* todos.get(input.sessionID).pipe(Effect.orElseSucceed(() => []))
 
@@ -657,8 +663,99 @@ const layer = Layer.effect(
         ayudantes: [...vivos.values()].slice(0, 50),
         ganchos: input.ganchos,
         descartados: input.descartados,
+        pedido: input.pedido,
         presupuestoBytes: presupuestoBloque(usable({ cfg: input.cfg, model: input.model, outputTokenMax: flags.outputTokenMax })),
       })
+    })
+
+    // Copia íntegra de un texto que ya no viaja entero, solo si el agente del turno puede leerla sin permisos nuevos.
+    const copiaLegible = Effect.fn("SessionCompaction.copiaLegible")(function* (
+      user: SessionV1.User,
+      texto: string,
+    ) {
+      const ag = yield* agents.get(user.agent)
+      if (!ag) return
+      const ctx = yield* InstanceState.context
+      const actual = yield* session.get(user.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+      const reglas = Permission.efectivo({ agent: ag, session: actual, directory: ctx.directory })
+      const ruta = PedidoPendiente.nuevaRuta()
+      if (
+        user.tools?.read === false ||
+        Permission.disabled(["read"], reglas).has("read") ||
+        Permission.evaluate("read", path.relative(ctx.worktree, ruta), reglas.ruleset).action === "deny" ||
+        Permission.evaluate("external_directory", path.join(path.dirname(ruta), "*"), reglas.ruleset).action === "deny"
+      )
+        return
+      return yield* Effect.promise(() =>
+        PedidoPendiente.guardar(ruta, texto).then(
+          () => ruta,
+          () => undefined,
+        ),
+      )
+    })
+
+    // El pedido sin empezar no se resume: queda entero detrás del resumen y el sitio sale de lo antiguo. Solo si no cabe se acorta, con
+    // un aviso para el modelo y otro para la persona.
+    const reservarPedido = Effect.fn("SessionCompaction.reservarPedido")(function* (input: {
+      parentID: MessageID
+      visible: SessionV1.WithParts[]
+      selected: { head: SessionV1.WithParts[]; tail_start_id: MessageID | undefined }
+      /** Pedido que se reenvía con una copia nueva. Los demás se marcan donde están. */
+      replay?: { info: SessionV1.User; parts: SessionV1.Part[] }
+      overflow: boolean
+      /** Ya hay un resumen delante de lo visible. */
+      resumida: boolean
+      model: Provider.Model
+      cfg: ConfigV1.Info
+    }) {
+      const { visible, replay } = input
+      const igual = { selected: input.selected, replay, aviso: undefined as string | undefined, soloPedido: false }
+      const pendientes = replay ? [replay] : Continuidad.sinEmpezar(visible, input.parentID)
+      const primero = pendientes[0]
+      if (!primero) return igual
+      const inicio = replay ? visible.length : visible.findIndex((m) => m.info.id === primero.info.id)
+      const cola = visible.findIndex((m) => m.info.id === input.selected.tail_start_id)
+      if (!replay && cola >= 0 && cola <= inicio) return igual
+      // El proveedor ya rechazó este pedido con su imagen o documento. Repetirlo daría el mismo error.
+      if (!replay && input.overflow && pendientes.some((m) => m.parts.some((p) => p.type === "file" && MessageV2.isMedia(p.mime))))
+        return igual
+
+      const util = usable({ cfg: input.cfg, model: input.model, outputTokenMax: flags.outputTokenMax })
+      const ultimo = visible.findLastIndex((m) => m.info.role === "assistant" && m.info.finish && !m.info.summary && !m.info.error)
+      const medido = ultimo < 0 ? undefined : tokensReales(visible.slice(0, ultimo + 1))
+      // Sistema y herramientas: lo que midió el proveedor menos lo que pesa la conversación.
+      const fijo =
+        medido === undefined ? 0 : Math.max(0, medido - (yield* estimate({ messages: visible.slice(0, ultimo + 1), model: input.model })))
+      const hueco =
+        util === 0 ? Infinity : util - Math.min(fijo, Math.floor(util * 0.4)) - Math.min(12_000, Math.floor(util * 0.2))
+      const conjunto = { ...primero, parts: pendientes.flatMap((m) => m.parts) }
+      // Si no hay nada antiguo que quitar y aun así lo rechazaron, la estimación se quedó corta.
+      const rechazado = input.overflow && !replay
+      const marcas = PedidoPendiente.ajustar(
+        conjunto,
+        rechazado ? Math.min(hueco, Math.floor(PedidoPendiente.peso(pendientes) / 2)) : hueco,
+      )
+      const nuevas = new Map<string, SessionV1.TextPart>()
+      for (const { part, max } of marcas)
+        nuevas.set(part.id, PedidoPendiente.marcar(part, max, yield* copiaLegible(primero.info as SessionV1.User, part.text)))
+      const partes = conjunto.parts.map((p) => nuevas.get(p.id) ?? p)
+      const aviso = PedidoPendiente.avisoPersona(partes)
+      if (replay) return { ...igual, replay: { ...replay, parts: partes }, aviso }
+      if (inicio === 0 && !nuevas.size && !input.resumida) return igual
+      for (const part of nuevas.values()) yield* session.updatePart(part)
+      if (inicio === 0) return { ...igual, soloPedido: true }
+      const con = (m: SessionV1.WithParts) => ({ ...m, parts: m.parts.map((p) => nuevas.get(p.id) ?? p) })
+      visible.splice(0, visible.length, ...visible.map(con))
+      return { ...igual, selected: { head: visible.slice(0, inicio), tail_start_id: primero.info.id }, aviso }
+    })
+
+    // Un pedido largo que ya está en marcha se cita recortado tras el resumen. Dice cuánto mide y dónde leerlo entero.
+    const pedidoCitado = Effect.fn("SessionCompaction.pedidoCitado")(function* (head: SessionV1.WithParts[], visible: SessionV1.WithParts[]) {
+      const pedido = visible.findLast(Continuidad.pedidoReal)
+      if (!pedido || pedido.info.role !== "user" || !head.includes(pedido)) return
+      const texto = Continuidad.referencia(pedido)?.texto ?? ""
+      if (texto.length <= CITA_PEDIDO) return
+      return { caracteres: texto.length, ruta: yield* copiaLegible(pedido.info, texto) }
     })
 
     // Lazunox: valida «compactar hasta aquí» con lo que el modelo verá hoy (mensajes visibles, sin resúmenes ya hechos).
@@ -708,7 +805,7 @@ const layer = Layer.effect(
       const actions =
         input.overflow && active && before.slice(start).some((msg) => msg.parts.some((p) => p.type === "tool" || p.type === "subtask"))
       // Repetir solo una solicitud aún sin ejecutar. Una herramienta fallida también pudo tener efectos.
-      const replay =
+      const reenvio =
         input.overflow &&
         input.auto &&
         active &&
@@ -730,7 +827,7 @@ const layer = Layer.effect(
           )
         : parentModel
       const cfg = yield* config.get()
-      const history = replay ? before.slice(0, start) : compactionPart ? before : input.messages
+      const history = reenvio ? before.slice(0, start) : compactionPart ? before : input.messages
       const { prior, visible } = sinCompactadas(history)
       const anterior = prior.at(-1)
       const previousSummary = anterior?.summary
@@ -739,13 +836,31 @@ const layer = Layer.effect(
         compactionPart?.manual_tail && compactionPart.tail_start_id
           ? visible.findIndex((m) => m.info.id === compactionPart.tail_start_id)
           : -1
-      const selected =
+      const elegido =
         manualIdx > 0
           ? { head: visible.slice(0, manualIdx), tail_start_id: compactionPart!.tail_start_id }
           : input.overflow
             // Una cola llega hasta el marcador. Incluiría de nuevo el adjunto excesivo o la orden reintentada.
             ? { head: visible, tail_start_id: undefined }
             : yield* select({ messages: visible, cfg, model })
+      const { selected, replay, aviso, soloPedido } =
+        input.auto && manualIdx <= 0
+          ? yield* reservarPedido({
+              parentID: input.parentID,
+              visible,
+              selected: elegido,
+              replay: reenvio,
+              overflow: input.overflow === true,
+              resumida: anterior !== undefined,
+              model: parentModel,
+              cfg,
+            })
+          : { selected: elegido, replay: reenvio, aviso: undefined, soloPedido: false }
+      // Delante del pedido no hay nada que resumir. Ya acortado, se vuelve a enviar sin gastar una petición de resumen.
+      if (soloPedido) {
+        yield* session.removeMessage({ sessionID: input.sessionID, messageID: input.parentID })
+        return "continue"
+      }
       // La cola se guarda antes que el resumen. Si el motor se cierra justo al terminarlo, no se pierde lo que quedó sin resumir.
       const marcador = compactionPart && { ...compactionPart, tail_start_id: selected.tail_start_id }
       if (marcador && compactionPart.tail_start_id !== marcador.tail_start_id) yield* session.updatePart(marcador)
@@ -861,8 +976,18 @@ const layer = Layer.effect(
           sessionID: input.sessionID,
           messageID: copia.id,
         })
+        // El contenido de un archivo de texto adjunto viaja en las partes sintéticas que lo preceden. Sin ellas solo llegaría su nombre.
+        const adjuntos = new Set<string>()
+        pedido.parts.forEach((part, i) => {
+          if (part.type !== "file" || MessageV2.isMedia(part.mime)) return
+          for (let j = i - 1; j >= 0; j--) {
+            const previa = pedido.parts[j]!
+            if (previa.type !== "text" || !previa.synthetic) break
+            adjuntos.add(previa.id)
+          }
+        })
         for (const part of pedido.parts) {
-          if (part.type !== "file" && (part.type !== "text" || part.ignored || part.synthetic)) continue
+          if (part.type !== "file" && (part.type !== "text" || part.ignored || (part.synthetic && !adjuntos.has(part.id)))) continue
           const parte =
             part.type === "file" && MessageV2.isMedia(part.mime)
               ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
@@ -1171,7 +1296,12 @@ const layer = Layer.effect(
               // Internal marker for auto-compaction followups so provider plugins
               // can distinguish them from manual post-compaction user prompts.
               // This is not a stable plugin contract and may change or disappear.
-              metadata: { compaction_continue: true, [MessageV2.DE_COMPACTACION]: userMessage.id, ...(freeOnly ? SoloGratis.marca : {}) },
+              metadata: {
+                compaction_continue: true,
+                [MessageV2.DE_COMPACTACION]: userMessage.id,
+                ...(aviso ? { [PedidoPendiente.AVISO]: aviso } : {}),
+                ...(freeOnly ? SoloGratis.marca : {}),
+              },
               synthetic: true,
               text,
               time: {
@@ -1217,6 +1347,7 @@ const layer = Layer.effect(
           cfg,
           base,
           descartados: robusto ? ajuste.descartados : 0,
+          pedido: input.auto ? yield* pedidoCitado(selected.head, visible) : undefined,
         }).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("compaction finalize failed", { cause }).pipe(Effect.as({ reinyectado: [] as string[], tokensDespues: undefined as number | undefined })),

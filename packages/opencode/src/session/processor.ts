@@ -25,6 +25,7 @@ import type { PausaCompactacion } from "./pausa-compactacion"
 import * as SalidaCortada from "./salida-cortada"
 import * as Uso from "./uso"
 import { estaBloqueada } from "../agent/parcial"
+import { PedidoPendiente } from "./pedido-pendiente"
 import { entradaGuardada, metadatosGuardados, textoParaElModelo, textoGuardado } from "./sanitizar-partes"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
@@ -104,6 +105,8 @@ interface ProcessorContext extends Input {
   crudo: Record<string, { name: string; raw: string }>
   // Lazunox (7.6): llamadas del paso en curso que ya tienen resultado (para el gancho `PostToolBatch`).
   lote: { tool: string; callID: string; status: "completed" | "error" }[]
+  // El pedido no cupo entero. Se dice a la persona delante de lo primero que haga el modelo.
+  avisoPedido: { id: PartID; texto: string } | undefined
 }
 
 type StreamEvent = LLMEvent
@@ -151,6 +154,7 @@ const layer = Layer.effect(
         lote: [],
         textoPaso: "",
         crudo: {},
+        avisoPedido: undefined,
       }
       let aborted = false
       let herramientas: LLM.StreamInput["tools"] = {}
@@ -366,6 +370,43 @@ const layer = Layer.effect(
         })
       })
 
+      /** Aviso pendiente para la persona, solo en la primera respuesta a ese mensaje. El id se reserva ya para que salga delante. */
+      const leerAvisoPedido = Effect.fn("SessionProcessor.leerAvisoPedido")(function* (user: SessionV1.User) {
+        if (ctx.assistantMessage.summary) return undefined
+        const partes = yield* MessageV2.parts(user.id)
+        const texto =
+          PedidoPendiente.avisoPersona(partes) ??
+          partes
+            .map((p) => (p.type === "text" ? p.metadata?.[PedidoPendiente.AVISO] : undefined))
+            .find((a): a is string => typeof a === "string")
+        if (!texto) return undefined
+        const { items } = yield* MessageV2.page({ sessionID: ctx.sessionID, limit: 4 })
+        const respondido = items.some(
+          (m) =>
+            m.info.role === "assistant" &&
+            m.info.id !== ctx.assistantMessage.id &&
+            m.info.parentID === user.id &&
+            m.parts.some((p) => p.type === "tool" || (p.type === "text" && !!p.text)),
+        )
+        return respondido ? undefined : { id: PartID.ascending(), texto }
+      }, Effect.provideService(Database.Service, database), Effect.orElseSucceed(() => undefined))
+
+      const avisarPedido = Effect.fnUntraced(function* () {
+        const aviso = ctx.avisoPedido
+        if (!aviso) return
+        ctx.avisoPedido = undefined
+        const now = Date.now()
+        yield* session.updatePart({
+          id: aviso.id,
+          messageID: ctx.assistantMessage.id,
+          sessionID: ctx.assistantMessage.sessionID,
+          type: "text",
+          text: aviso.texto,
+          time: { start: now, end: now },
+          metadata: { [PedidoPendiente.AVISO]: true },
+        })
+      })
+
       /** Descuenta un paso del presupuesto. Solo se corta o se avisa si la ejecución iba a seguir (otro paso o continuación por longitud). */
       const contarPaso = Effect.fn("SessionProcessor.contarPaso")(function* (tokens: number, seguiria: boolean) {
         if (!ctx.presupuesto) return
@@ -495,6 +536,7 @@ const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            yield* avisarPedido()
             yield* ensureToolCall(value)
             const input = isRecord(value.input) ? value.input : { value: value.input }
             yield* updateToolCall(value.id, (match) => ({
@@ -715,6 +757,7 @@ const layer = Layer.effect(
 
           case "text-delta":
             if (!ctx.currentText) return
+            if (ctx.avisoPedido && value.text.trim()) yield* avisarPedido()
             ctx.currentText.text += value.text
             if (value.providerMetadata) ctx.currentText.metadata = value.providerMetadata
             yield* session.updatePartDelta({
@@ -905,6 +948,7 @@ const layer = Layer.effect(
         })
         ctx.needsCompaction = false
         herramientas = streamInput.tools
+        ctx.avisoPedido = yield* leerAvisoPedido(streamInput.user)
         // Lazunox (7.18): huella de herramientas y sistema de esta petición, para explicar fallos de caché (solo en memoria).
         Uso.registrarHuella(
           String(ctx.assistantMessage.id),

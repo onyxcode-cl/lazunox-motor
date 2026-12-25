@@ -31,6 +31,8 @@ export type EntradaBloque = {
   ganchos: ReadonlyArray<string>
   /** Lazunox (6.4): cuántos mensajes antiguos no entraron en el resumen (0 o ausente = ninguno). */
   descartados?: number
+  /** Pedido en curso que ya no viaja entero: su tamaño y, si el agente puede leerla, la ruta de una copia íntegra. */
+  pedido?: { caracteres: number; ruta?: string }
   /** Presupuesto en bytes; se limita a BLOQUE_MAX_BYTES. */
   presupuestoBytes: number
 }
@@ -72,7 +74,7 @@ export const construirBloque = (input: EntradaBloque): Bloque | undefined => {
   const ayudantes = input.ayudantes
   const ganchos = input.ganchos.map((g) => g.trim()).filter(Boolean)
   const descartados = Number.isFinite(input.descartados) ? Math.max(0, Math.floor(input.descartados ?? 0)) : 0
-  if (!descartados && !tareas.length && !input.habilidades.length && !input.instrucciones.length && !ayudantes.length && !ganchos.length) return undefined
+  if (!input.pedido && !descartados && !tareas.length && !input.habilidades.length && !input.instrucciones.length && !ayudantes.length && !ganchos.length) return undefined
 
   const secciones: string[] = []
   const etiquetas: string[] = []
@@ -80,6 +82,17 @@ export const construirBloque = (input: EntradaBloque): Bloque | undefined => {
 
   // Pequeñas y siempre presentes (recortadas si ni así caben).
   const fijas: Array<{ titulo: string; lineas: Array<string | { dato: string }>; etiqueta: string }> = []
+  if (input.pedido)
+    fijas.push({
+      titulo: "## Pedido en curso",
+      lineas: [
+        `- El pedido de la persona tiene ${input.pedido.caracteres} caracteres y a partir de aquí solo se cita en parte. ` +
+          (input.pedido.ruta
+            ? `El texto íntegro está en \`${input.pedido.ruta}\`. Léelo con read, por tramos (offset y limit), antes de dar por hecho lo que no veas.`
+            : "En este modo no puedes volver a abrirlo. Si te falta algún dato, pídeselo a la persona."),
+      ],
+      etiqueta: "pedido:1",
+    })
   if (tareas.length)
     fijas.push({
       titulo: "## Lista de tareas",
@@ -172,14 +185,14 @@ export const construirBloque = (input: EntradaBloque): Bloque | undefined => {
     if (ganchosTexto) etiquetas.push(`gancho:${ganchos.length}`)
   }
 
-  for (const clave of ["plan", "descartados", "habilidades", "instrucciones", "ayudantes"]) {
+  for (const clave of ["pedido", "plan", "descartados", "habilidades", "instrucciones", "ayudantes"]) {
     const t = seccion[clave]
     if (t) secciones.push(t)
   }
   if (ganchosTexto) secciones.push(ganchosTexto)
   if (!secciones.length) return undefined
   // El orden de `secciones` es el de lectura; `etiquetas` sigue el mismo orden lógico.
-  const orden = ["plan", "descartados", "habilidades", "instrucciones", "ayudantes", "gancho"]
+  const orden = ["pedido", "plan", "descartados", "habilidades", "instrucciones", "ayudantes", "gancho"]
   etiquetas.sort((a, b) => orden.indexOf(a.split(":")[0]!) - orden.indexOf(b.split(":")[0]!))
 
   const final = `${CABECERA}\n${secciones.join("\n\n")}\n${PIE}`

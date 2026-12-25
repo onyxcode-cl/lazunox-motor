@@ -41,6 +41,7 @@ import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
 import { ComprobacionCambio } from "./comprobacion-cambio"
+import { PedidoPendiente } from "./pedido-pendiente"
 import { inventaActividad } from "./resumen-robusto"
 import { imagenesOmitidas, limiteImagenes, type ImagenesOmitidas } from "./presupuesto-imagenes"
 
@@ -317,7 +318,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         if (part.type === "text" && !part.ignored && part.text !== "")
           userMessage.parts.push({
             type: "text",
-            text: part.text,
+            text: PedidoPendiente.enviado(part),
           })
         // text/plain and directory files are converted into text parts, ignore them
         if (part.type === "file" && part.mime !== "text/plain" && part.mime !== "application/x-directory") {

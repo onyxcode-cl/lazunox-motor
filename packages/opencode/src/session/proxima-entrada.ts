@@ -2,6 +2,7 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { Provider } from "@/provider/provider"
 import { Token } from "@/util/token"
 import { ComprobacionCambio } from "./comprobacion-cambio"
+import { PedidoPendiente } from "./pedido-pendiente"
 
 type Uso = SessionV1.Assistant["tokens"]
 
@@ -11,7 +12,7 @@ function peso(msg: SessionV1.WithParts, medido: boolean) {
   if (msg.info.role === "assistant" && msg.info.error && !msg.parts.some((p) => p.type === "tool")) return 0
   let n = 0
   for (const part of msg.parts) {
-    if (part.type === "text" && !medido && !part.ignored) n += Token.estimate(part.text)
+    if (part.type === "text" && !medido && !part.ignored) n += Token.estimate(msg.info.role === "user" ? PedidoPendiente.enviado(part) : part.text)
     if (part.type !== "tool") continue
     const state = part.state
     if (!medido) n += Token.estimate(JSON.stringify(state.input)) + Token.estimate(part.tool)
