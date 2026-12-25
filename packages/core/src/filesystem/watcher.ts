@@ -93,6 +93,8 @@ const layer = Layer.effect(
 
     const subscribe = (directory: string, ignore: string[]) => {
       const pending = w.subscribe(directory, callback, { ignore, backend })
+      // Lazunox: puede fallar antes de que alguien la espere, o con el servicio ya cerrado, si la carpeta desaparece. El fallo se anota abajo.
+      pending.catch(() => {})
       return Effect.promise(() => pending).pipe(
         Effect.tap((subscription) => Effect.sync(() => subscriptions.push(subscription))),
         Effect.timeout(SUBSCRIBE_TIMEOUT_MS),
