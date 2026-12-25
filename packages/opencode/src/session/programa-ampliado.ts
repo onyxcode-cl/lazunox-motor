@@ -3,6 +3,7 @@
  *
  * `contiene`: lo repite entero, instrucción a instrucción. Lo nuevo puede añadir comprobaciones, valores a una lista que recorre un `for` o
  * vueltas a un bucle. `incluye`: está escrito de otra forma, pero compara la función con todas las entradas que probaba el anterior.
+ * Si varias llamadas comparten un objeto, cada una tiene que encontrárselo con la misma historia: ver `rastro-programa`.
  * Cualquier otra diferencia (un caso menos, otra condición, otro valor esperado) deja la respuesta en no: ante la duda no se acredita nada.
  */
 
@@ -133,8 +134,8 @@ const inerte = (i: Instruccion) => {
   )
 }
 
-/** `nuevo` hace todo lo que hacía `viejo`, y quizá más. `puras` son las funciones de las que se sabe que no cambian lo que reciben. */
-export function contiene(nuevo: Texto, viejo: Texto, puras: ReadonlySet<string> = new Set()): boolean {
+/** `nuevo` hace todo lo que hacía `viejo`, y quizá más. */
+export function contiene(nuevo: Texto, viejo: Texto): boolean {
   if (nuevo.python !== viejo.python || Math.max(nuevo.codigo.length, viejo.codigo.length) > MAX_CODIGO) return false
   const [ahora, previo] = [leer(nuevo), leer(viejo)]
   if (!ahora || !previo?.hechas.length || !previo.carga.isSubsetOf(ahora.carga)) return false
@@ -320,21 +321,20 @@ export function contiene(nuevo: Texto, viejo: Texto, puras: ReadonlySet<string> 
   }
   if (!bloque(ahora.hechas, previo.hechas, true)) return false
   if (estricto) return true
+  estricto = true
+  if (bloque(ahora.hechas, previo.hechas, true)) return true
   // Tiene las mismas llamadas, y quizá otras en medio. Con valores sueltos da igual; un objeto que comparten puede llegar cambiado.
   const ids = new Map<string, number>()
   const sigue = (hechas: readonly Instruccion[], entero: boolean) =>
     RastroPrograma.rastro(hechas, {
       python: nuevo.python,
       nombra: (x, modulo) => (modulo ? `${modulo}.${x}` : x),
-      puras,
       entero,
       ids,
     })
   if ([previo, ahora].every((p) => RastroPrograma.independiente(sigue(p.hechas, false)))) return true
   const antes = sigue(previo.hechas, true)
-  if (antes.completo && antes.hechos.isSubsetOf(sigue(ahora.hechas, true).hechos)) return true
-  estricto = true
-  return bloque(ahora.hechas, previo.hechas, true)
+  return antes.completo && antes.hechos.isSubsetOf(sigue(ahora.hechas, true).hechos)
 }
 
 const MAX_VALORES = 5000
@@ -387,8 +387,6 @@ export interface Funcion {
   /** Cómo se llama en el programa y en su archivo. */
   local: string
   propio: string
-  /** Se ha visto entera y solo calcula: no cambia lo que recibe. */
-  pura?: boolean
 }
 const IGUALA = /^(?:equal|strictEqual|deepEqual|deepStrictEqual)$/
 
@@ -884,7 +882,6 @@ function pruebas(programa: Texto, funciones: readonly Funcion[], exige: boolean)
     opciones: {
       python: programa.python,
       nombra: (x) => propio.get(x) ?? vecinos.get(x),
-      puras: new Set(funciones.flatMap((f) => (f.pura ? [f.propio] : []))),
     },
   }
 }

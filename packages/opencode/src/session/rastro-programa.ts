@@ -74,8 +74,6 @@ export interface Opciones {
   python: boolean
   /** Con qué nombre se reconoce una función de fuera. Sin definir si no se sabe que dé siempre lo mismo. */
   nombra: (nombre: string, modulo?: string) => string | undefined
-  /** De fuera, pero se sabe que no cambian nada. */
-  puras: ReadonlySet<string>
   /** Todas las vueltas. Si no, dos de cada bucle: bastan para saber si algo se comparte. */
   entero: boolean
   /** Números de cada historia, comunes a los programas que se comparan. */
@@ -184,7 +182,7 @@ function calcula(
   })
 }
 
-export function rastro(hechas: readonly Instruccion[], { python, nombra, puras, entero, ids }: Opciones): Rastro {
+export function rastro(hechas: readonly Instruccion[], { python, nombra, entero, ids }: Opciones): Rastro {
   let cortado = false
   let gasto = 0
   let espera = 0
@@ -255,7 +253,7 @@ export function rastro(hechas: readonly Instruccion[], { python, nombra, puras, 
   const entera = (v: Valor | undefined): v is Objeto => esObjeto(v) && v.abre !== undefined && !v.historia
 
   /** Una función de fuera, o que cambia algo, recibe esto. */
-  const evento = (nombre: string | undefined, args: readonly Valor[], grupo: Grupo, pura = false): Valor => {
+  const evento = (nombre: string | undefined, args: readonly Valor[], grupo: Grupo): Valor => {
     const { texto, objetos, historias } = pinta(args)
     if (cortado) return ""
     if (objetos.length && huboPrueba && !dentroDePrueba) {
@@ -269,7 +267,7 @@ export function rastro(hechas: readonly Instruccion[], { python, nombra, puras, 
     const id = numero(`${espera ? "await " : ""}${nombre ?? "?"}(${texto})`)
     r.sitios.set(grupo, (r.sitios.get(grupo) ?? new Set()).add(id))
     eventos.push({ grupo, clave: `${frase}|${id}`, marca: texto.includes(ESTADO), objeto: objetos[0] })
-    if (objetos.length && !pura) {
+    if (objetos.length) {
       const nueva: Historia = {
         estado: id,
         miembros: [...historias.flatMap((h) => h.miembros), ...objetos.filter((o) => !o.historia)],
@@ -323,14 +321,12 @@ export function rastro(hechas: readonly Instruccion[], { python, nombra, puras, 
   }
   const conoce = (ambiente: Ambiente) => (nombre: string) => {
     const v = busca(nombre, ambiente)
-    if (v === undefined) return corriente(nombre) || puras.has(nombra(nombre) ?? "")
+    if (v === undefined) return corriente(nombre)
     return esObjeto(v) && v.funcion !== undefined && soloLee(v.funcion)
   }
   /** Una función que se pasa para que otra la llame. */
   const inocua = (v: Valor) =>
-    typeof v === "string"
-      ? !v.startsWith("?") || corriente(v.slice(1)) || puras.has(nombra(v.slice(1)) ?? "")
-      : !v.funcion || soloLee(v.funcion)
+    typeof v === "string" ? !v.startsWith("?") || corriente(v.slice(1)) : !v.funcion || soloLee(v.funcion)
 
   /** Una expresión que no se sabe evaluar, pero que se ve que solo calcula. */
   const opaca = (n: readonly Nodo[], ambiente: Ambiente): Valor => {
@@ -432,7 +428,6 @@ export function rastro(hechas: readonly Instruccion[], { python, nombra, puras, 
   }
   const ajena = (nombre: string, args: readonly Valor[], grupo: Grupo): Valor => {
     const suya = nombra(nombre)
-    if (suya !== undefined && puras.has(suya)) return evento(suya, args, grupo, true)
     if (corriente(nombre)) return calculado(nombre, args, grupo)
     return evento(suya ?? (hay(args) ? undefined : `?${nombre}`), args, grupo)
   }
@@ -446,12 +441,7 @@ export function rastro(hechas: readonly Instruccion[], { python, nombra, puras, 
     if (GLOBAL.test(raiz) && lee) return calculado(`${raiz}.${campo}`, args, grupo)
     if (raiz === "console") return "undefined"
     const suya = nombra(campo, raiz)
-    return evento(
-      suya ?? (hay(args) ? undefined : `?${raiz}.${campo}`),
-      args,
-      grupo,
-      suya !== undefined && puras.has(suya),
-    )
+    return evento(suya ?? (hay(args) ? undefined : `?${raiz}.${campo}`), args, grupo)
   }
   const lee = (v: Valor, campo: string): Valor => {
     if (entera(v)) {
