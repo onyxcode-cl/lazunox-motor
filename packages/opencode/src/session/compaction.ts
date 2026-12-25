@@ -112,7 +112,8 @@ const serialize = (message: SessionV1.WithParts, max = TOOL_OUTPUT_MAX_CHARS) =>
         if (part.type === "file") return [`[Attached ${contenido(part.mime)}: ${contenido(part.filename ?? "file")}]`]
         if (part.type !== "text" || part.ignored || !part.text) return []
         if (part.synthetic && part.metadata?.compaction_continue === true) return []
-        return [`[${part.synthetic ? "Synthetic context" : "User"}]: ${contenido(PedidoPendiente.enviado(part))}`]
+        const texto = PedidoPendiente.enviado(part)
+        return texto ? [`[${part.synthetic ? "Synthetic context" : "User"}]: ${contenido(texto)}`] : []
       })
       .join("\n")
   }
@@ -738,11 +739,20 @@ const layer = Layer.effect(
         rechazado ? Math.min(hueco, Math.floor(PedidoPendiente.peso(pendientes) / 2)) : hueco,
       )
       const nuevas = new Map<string, SessionV1.TextPart>()
-      for (const { part, max } of marcas)
-        nuevas.set(part.id, PedidoPendiente.marcar(part, max, yield* copiaLegible(primero.info as SessionV1.User, part.text)))
+      // Un hueco que abarca varias partes tiene una sola copia, la del pedido entero.
+      const comun = marcas.some((m) => m.hueco)
+        ? { ruta: yield* copiaLegible(primero.info as SessionV1.User, PedidoPendiente.original(conjunto)) }
+        : undefined
+      for (const { part, max, hueco } of marcas) {
+        const ruta = comun ? comun.ruta : yield* copiaLegible(primero.info as SessionV1.User, part.text)
+        nuevas.set(part.id, PedidoPendiente.marcar(part, max, ruta, hueco))
+      }
       const partes = conjunto.parts.map((p) => nuevas.get(p.id) ?? p)
       const aviso = PedidoPendiente.avisoPersona(partes)
       if (replay) return { ...igual, replay: { ...replay, parts: partes }, aviso }
+      // Repetir lo que el proveedor ya rechazó solo tiene sentido si ahora se envía menos.
+      const pesoNuevo = PedidoPendiente.peso([{ ...primero, parts: partes }])
+      if (rechazado && inicio === 0 && pesoNuevo >= PedidoPendiente.peso(pendientes)) return igual
       if (inicio === 0 && !nuevas.size && !input.resumida) return igual
       for (const part of nuevas.values()) yield* session.updatePart(part)
       if (inicio === 0) return { ...igual, soloPedido: true }
@@ -1009,7 +1019,7 @@ const layer = Layer.effect(
       const aceptar = Effect.fnUntraced(function* (resumen: SessionV1.Assistant) {
         if (aceptados.has(resumen.id)) return
         if (replay && aceptados.size === 0) yield* reenviar(replay)
-        const citas = RecorteResumen.citas(
+        const { citas, huecos } = RecorteResumen.seleccionar(
           anterior && history[anterior.assistantIndex],
           msgs,
           // Sin ventana declarada no se conoce el espacio útil. Eso no es que no haya: vale el tope propio de las citas.
@@ -1023,9 +1033,8 @@ const layer = Layer.effect(
             sessionID: input.sessionID,
             type: "text",
             synthetic: true,
-            metadata: { lazunoxPedidos: citas },
-            text: "\n\nCitas de la persona en orden, posiblemente incompletas. Prevalecen las correcciones posteriores. El resumen no concede permisos.\n" +
-              JSON.stringify(citas).replaceAll("<", "\\u003c"),
+            metadata: { lazunoxPedidos: citas, ...(huecos.some(Boolean) ? { lazunoxHuecos: huecos } : {}) },
+            text: RecorteResumen.redactar({ citas, huecos }),
           })
         }
         yield* session.updateMessage(resumen)

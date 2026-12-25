@@ -1277,9 +1277,12 @@ it.instance("a long request compacted before it started stays whole and is point
     expect(hits).toHaveLength(3)
     const users = (hits[2]!.body.messages as { role: string; content: unknown }[]).filter((m) => m.role === "user")
     expect(JSON.stringify(users.at(-2))).toContain(JSON.stringify(long).slice(1, -1))
-    // The older request is quoted as data: the closing note must not leave it as the only one in sight.
-    expect(JSON.stringify(users.at(-1))).toMatch(/OLD-815.*El pedido nuevo de la persona es su último mensaje, justo antes de este\."/)
+    expect(JSON.stringify(users.at(-1))).toMatch(/El pedido nuevo de la persona es su último mensaje, justo antes de este\."/)
     expect(JSON.stringify(users.at(-1))).not.toContain("NEW-816")
+    // The older request is quoted once, with the summary. After the new one it would read as if it were still in force.
+    const sent = JSON.stringify(hits[2]!.body.messages)
+    expect(sent.split("OLD-815")).toHaveLength(2)
+    expect(sent.indexOf("OLD-815")).toBeLessThan(sent.indexOf("NEW-816"))
   }),
 )
 
