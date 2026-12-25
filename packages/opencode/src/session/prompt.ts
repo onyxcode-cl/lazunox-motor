@@ -1554,6 +1554,7 @@ const layer = Layer.effect(
         const decision = yield* decidir
         if (decision.estado === "repetido" || decision.estado === "espera") return decision
         const nota = decision.estado === "nota"
+        const gratis = SoloGratis.marcado(input.parts) || (yield* SoloGratis.enSesion(sessions, sessionID))
         const previo = Option.getOrUndefined(yield* sessions.findMessage(sessionID, Continuidad.pedidoReal).pipe(Effect.orDie))
         const anterior = previo?.info.role === "user" ? previo.info : undefined
         const agente = input.agent ?? anterior?.agent ?? (yield* agents.defaultInfo()).name
@@ -1605,6 +1606,8 @@ const layer = Layer.effect(
         )
         yield* sessions.updateMessage(info)
         for (const part of parts) yield* sessions.updatePart(part)
+        // El aviso no es una elección nueva de la persona: si su último pedido era solo gratis, este turno y lo que siga también.
+        if (gratis) yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, ...SoloGratis.marcador() })
         yield* Parada.anotarEntrega(db, sessionID, aviso.ids, info.id)
         yield* sessions.touch(sessionID)
         enCurso.guardar(sessionID, propio, info.id)

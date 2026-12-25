@@ -8,6 +8,7 @@ import { Deferred, Effect, Exit, Fiber } from "effect"
 import path from "path"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
+import { SoloGratis } from "../../src/session/solo-gratis"
 import { SessionStatus } from "../../src/session/status"
 import { MessageID, type SessionID } from "../../src/session/schema"
 import { TestInstance } from "../fixture/fixture"
@@ -362,6 +363,43 @@ describe("un aviso tardío", () => {
       const A = yield* x.hecho(otra.id, "A")
       expect(Exit.isFailure(yield* x.avisa(una.id, A, ["exit:1"], otra.id).pipe(Effect.exit))).toBe(true)
       expect(yield* x.escritos(una.id)).toEqual([])
+    }),
+  )
+
+  it.instance("conserva el límite de solo gratis, también después de una nota, y no lo inventa", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const activo = (id: SessionID) => x.sessions.messages({ sessionID: id }).pipe(Effect.map((ms) => SoloGratis.activo(ms)))
+      for (const gratis of [true, false]) {
+        const { id } = yield* x.nueva()
+        const pedido = yield* x.prompt.prompt({
+          sessionID: id,
+          agent: "build",
+          model: modelo,
+          noReply: true,
+          parts: [...texto("A"), ...(gratis ? [SoloGratis.marcador()] : [])],
+        })
+        const A = MessageID.make(pedido.info.id)
+        expect(yield* x.avisa(id, null, ["exit:nota"])).toMatchObject({ estado: "nota" })
+        expect(yield* activo(id)).toBe(gratis)
+        const n = yield* x.llm.calls
+        yield* x.llm.text("visto")
+        expect(yield* x.avisa(id, A, ["exit:turno"])).toMatchObject({ estado: "turno" })
+        expect(yield* activo(id)).toBe(gratis)
+        yield* pollWithTimeout(
+          x.sessions
+            .messages({ sessionID: id })
+            .pipe(Effect.map((ms) => (ms.some((m) => m.info.role === "assistant" && m.info.time.completed) ? true : undefined))),
+          "el turno del aviso no terminó",
+          "10 seconds",
+        )
+        yield* x.libre(id)
+        // Lo que la persona elija después manda.
+        yield* x.prompt.prompt({ sessionID: id, agent: "build", model: modelo, noReply: true, parts: texto("B") })
+        expect(yield* x.avisa(id, null, ["exit:otra"])).toMatchObject({ estado: "nota" })
+        expect(yield* activo(id)).toBe(false)
+        expect(yield* x.llm.calls).toBe(n + 1)
+      }
     }),
   )
 
