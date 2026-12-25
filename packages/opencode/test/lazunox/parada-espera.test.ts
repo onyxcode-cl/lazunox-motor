@@ -265,6 +265,46 @@ const antesDeGuardar = Effect.fnUntraced(function* (x: X) {
   return { llegada: Deferred.await(llegada), soltar: Deferred.succeed(paso, undefined) }
 })
 
+describe("qué alcanza la parada", () => {
+  orden("una orden detenida mientras se prepara, cuando la parada ya constaba sin ella", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "A")
+      const llegada = yield* Deferred.make<void>()
+      const paso = yield* Deferred.make<void>()
+      const leer = x.sessions.get
+      const espia = spyOn(x.sessions, "get").mockImplementationOnce((sesion) =>
+        Deferred.succeed(llegada, undefined).pipe(Effect.andThen(Deferred.await(paso)), Effect.andThen(leer(sesion))),
+      )
+      yield* Effect.addFinalizer(() => Effect.sync(() => espia.mockRestore()))
+      const b = yield* manda(x, id, "touch marca")
+      yield* Deferred.await(llegada)
+      const parar = yield* x.prompt.cancel(id).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* pollWithTimeout(x.parada(id), "la parada no llegó a guardarse", "10 seconds")
+      yield* Deferred.succeed(paso, undefined)
+      yield* Fiber.join(parar)
+      yield* Fiber.await(b)
+      expect(existe(x, "marca")).toBe(false)
+      expect(yield* x.avisa(id, yield* x.ultimo(id), ["exit:1"])).toMatchObject({ estado: "nota", motivo: "detenido" })
+    }),
+  )
+
+  it.instance("lo que lanzó un ayudante durante el turno que se detiene", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      const hija = yield* x.nueva(id)
+      const nieta = yield* x.nueva(hija.id)
+      const a = yield* x.enMarcha(id, "A")
+      const T = yield* x.hecho(nieta.id, "tarea")
+      yield* x.prompt.cancel(id)
+      yield* Fiber.await(a.fibra)
+      expect(yield* x.avisa(id, T, ["exit:1"], nieta.id)).toMatchObject({ estado: "nota", motivo: "detenido" })
+    }),
+  )
+})
+
 describe("detener cuando no se puede guardar", () => {
   const casos = (["sesión", "turno"] as const).flatMap((modo) =>
     (
@@ -391,34 +431,39 @@ describe("un aviso cuando la base falla", () => {
 })
 
 describe("la unión con los pedidos guardados", () => {
-  it.instance("un aviso no escribe mientras un pedido de la misma sesión consolida lo deshecho, y una nota no queda por contestar", () =>
-    Effect.gen(function* () {
-      const x = yield* montar()
-      const { id } = yield* x.nueva()
-      const A = yield* x.detenido(id, "A")
-      const llegada = yield* Deferred.make<void>()
-      const paso = yield* Deferred.make<void>()
-      const original = x.revert.cleanup
-      const espia = spyOn(x.revert, "cleanup").mockImplementationOnce((session) =>
-        Deferred.succeed(llegada, undefined).pipe(Effect.andThen(Deferred.await(paso)), Effect.andThen(original(session))),
-      )
-      yield* Effect.addFinalizer(() => Effect.sync(() => espia.mockRestore()))
-      yield* x.llm.text("listo")
-      const b = yield* x.pide(id, "B").pipe(Effect.forkChild)
-      yield* Deferred.await(llegada)
-      const aviso = yield* x.avisa(id, A, ["exit:1"]).pipe(Effect.forkChild({ startImmediately: true }))
-      yield* ceder(200)
-      expect(yield* x.escritos(id)).toEqual([])
-      yield* Deferred.succeed(paso, undefined)
-      yield* Fiber.join(b)
-      yield* Fiber.join(aviso)
-      yield* x.libre(id)
-      expect((yield* x.avisa(id, A, ["exit:1"])).estado).toMatch(/nota|repetido/)
-      const todos = yield* x.sessions.messages({ sessionID: id })
-      expect(todos.find((m) => JSON.stringify(m.parts).includes("NOTA"))!.info).toMatchObject({ noReply: true })
-      expect(PedidoGuardado.pendientes(todos).map((m) => m.info.id)).toEqual([])
-      expect(yield* x.llm.calls).toBe(2)
-    }),
+  it.instance(
+    "un aviso no escribe mientras un pedido de la misma sesión consolida lo deshecho, y una nota no queda por contestar",
+    () =>
+      Effect.gen(function* () {
+        const x = yield* montar()
+        const { id } = yield* x.nueva()
+        const A = yield* x.detenido(id, "A")
+        const llegada = yield* Deferred.make<void>()
+        const paso = yield* Deferred.make<void>()
+        const original = x.revert.cleanup
+        const espia = spyOn(x.revert, "cleanup").mockImplementationOnce((session) =>
+          Deferred.succeed(llegada, undefined).pipe(
+            Effect.andThen(Deferred.await(paso)),
+            Effect.andThen(original(session)),
+          ),
+        )
+        yield* Effect.addFinalizer(() => Effect.sync(() => espia.mockRestore()))
+        yield* x.llm.text("listo")
+        const b = yield* x.pide(id, "B").pipe(Effect.forkChild)
+        yield* Deferred.await(llegada)
+        const aviso = yield* x.avisa(id, A, ["exit:1"]).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* ceder(200)
+        expect(yield* x.escritos(id)).toEqual([])
+        yield* Deferred.succeed(paso, undefined)
+        yield* Fiber.join(b)
+        yield* Fiber.join(aviso)
+        yield* x.libre(id)
+        expect((yield* x.avisa(id, A, ["exit:1"])).estado).toMatch(/nota|repetido/)
+        const todos = yield* x.sessions.messages({ sessionID: id })
+        expect(todos.find((m) => JSON.stringify(m.parts).includes("NOTA"))!.info).toMatchObject({ noReply: true })
+        expect(PedidoGuardado.pendientes(todos).map((m) => m.info.id)).toEqual([])
+        expect(yield* x.llm.calls).toBe(2)
+      }),
   )
 
   it.instance("reenviar tras un reinicio lo que se detuvo sin empezar no arranca nada", () =>
@@ -464,6 +509,9 @@ describe("la unión con los pedidos guardados", () => {
         "B no llegó",
         "10 seconds",
       )
+      expect(yield* x.prompt.cancelarTurno(id, yield* x.ultimo(id), "persona")).toBe(false)
+      // Tampoco cuando el turno en marcha ya leyó los dos.
+      yield* estado.seen(id, [yield* x.ultimo(id)])
       expect(yield* x.prompt.cancelarTurno(id, yield* x.ultimo(id), "persona")).toBe(false)
       expect(yield* estado.pending(id)).toHaveLength(2)
       expect(yield* x.parada(id)).toBeUndefined()
