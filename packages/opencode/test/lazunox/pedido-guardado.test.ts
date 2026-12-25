@@ -250,10 +250,10 @@ it.instance(
 )
 
 it.instance(
-  "Detener entre el guardado y el turno: no arranca, ni al reenviarlo; el pedido va con el siguiente",
+  "Detener entre el guardado y el turno: no arranca, ni al reenviarlo, ni llega con el siguiente",
   () =>
     Effect.gen(function* () {
-      const { llm, prompt, id, pedido, mensajes } = yield* preparar()
+      const { llm, prompt, id, pedido, mensajes, textos } = yield* preparar()
       const envio = pedido("DETENIDO", { messageID: MessageID.ascending() })
       const admitido = yield* prompt.admitir(envio)
       yield* prompt.cancel(id)
@@ -261,13 +261,16 @@ it.instance(
       yield* prompt.prompt(envio)
       yield* prompt.prompt(envio)
       expect(yield* llm.calls).toBe(0)
-      expect(PedidoGuardado.pendientes(yield* mensajes())).toHaveLength(1)
+      // Anulado: ya no es un pedido por contestar, pero la persona lo sigue viendo.
+      expect(PedidoGuardado.pendientes(yield* mensajes())).toEqual([])
+      expect(yield* textos).toEqual(["DETENIDO"])
 
       yield* llm.push(reply().text("Hecho").stop())
       yield* prompt.prompt(pedido("SIGUIENTE"))
       const enviado = JSON.stringify((yield* llm.inputs)[0]!.messages)
-      expect(enviado.indexOf("DETENIDO")).toBeGreaterThan(-1)
-      expect(enviado.indexOf("SIGUIENTE")).toBeGreaterThan(enviado.indexOf("DETENIDO"))
+      expect(enviado).not.toContain("DETENIDO")
+      expect(enviado).toContain("SIGUIENTE")
+      expect(yield* textos).toEqual(["DETENIDO", "SIGUIENTE"])
       expect(PedidoGuardado.pendientes(yield* mensajes())).toEqual([])
       yield* prompt.prompt(envio)
       expect(yield* llm.calls).toBe(1)

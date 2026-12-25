@@ -331,7 +331,7 @@ describe("bucle: costo del cierre", () => {
         const leidos = yield* espiar
         const vivos = () => leidos.filter((l) => l.deref()).length
         const cancelada = Effect.gen(function* () {
-          const { llm, bash, prompt, session } = yield* preparar()
+          const { llm, bash, prompt, session, sessions } = yield* preparar()
           const antes = yield* llm.calls
           yield* bash(escribir)
           yield* llm.text("Listo.")
@@ -340,7 +340,9 @@ describe("bucle: costo del cierre", () => {
           yield* llm.wait(antes + 3)
           yield* prompt.cancel(session.id)
           yield* Fiber.await(fibra)
-          expect(marcas((yield* todasLasPartes(session.id)).partes)).toEqual(["pedir"])
+          // El turno extra se pidió y queda guardado; como se detuvo, el modelo ya no lo recibe.
+          expect(marcas((yield* sessions.messages({ sessionID: session.id })).flatMap((m) => m.parts))).toEqual(["pedir"])
+          expect(marcas((yield* todasLasPartes(session.id)).partes)).toEqual([])
         })
         yield* Effect.replicateEffect(cancelada, 5)
         expect(leidos).toHaveLength(5)

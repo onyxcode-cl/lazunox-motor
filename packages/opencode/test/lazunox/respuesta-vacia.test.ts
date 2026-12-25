@@ -231,7 +231,7 @@ describe("respuesta vacía (bucle real)", () => {
   it.instance("tras Detener durante la segunda petición no se pide nada más", () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig()
-      const { prompt, session } = yield* sesionConPeticion("Confirma.")
+      const { prompt, session, sessions } = yield* sesionConPeticion("Confirma.")
       yield* llm.push(vacias.empty())
       yield* llm.hang
       const fibra = yield* prompt.loop({ sessionID: session.id }).pipe(Effect.forkChild)
@@ -241,7 +241,9 @@ describe("respuesta vacía (bucle real)", () => {
       if (Exit.isFailure(fin)) expect(Cause.hasInterruptsOnly(fin.cause)).toBe(true)
       yield* Effect.sleep("200 millis")
       expect(yield* llm.calls).toBe(2)
-      expect(avisos((yield* todasLasPartes(session.id)).msgs)).toBe(1)
+      // Un solo aviso guardado; como el turno se detuvo, el modelo ya no lo recibe.
+      expect(avisos(yield* sessions.messages({ sessionID: session.id }))).toBe(1)
+      expect(avisos((yield* todasLasPartes(session.id)).msgs)).toBe(0)
     }),
   )
 })
