@@ -18,7 +18,8 @@ import { iife } from "@/util/iife"
 import { Global } from "@opencode-ai/core/global"
 import path from "path"
 import { pathToFileURL } from "url"
-import { Effect, Layer, Context, Schema, Types } from "effect"
+import { isDeepStrictEqual } from "util"
+import { Cause, Effect, Exit, Layer, Context, Schema, Semaphore, Types } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { EffectPromise } from "@/effect/promise"
@@ -1122,6 +1123,8 @@ const ProviderCostTier = Schema.Struct({
 const ProviderCost = Schema.Struct({
   // Los ceros por defecto sirven para estimar el uso, pero no acreditan una tarifa gratuita.
   unverified: optional(Schema.Literal(true)),
+  // Solo al listar: el precio es cero, pero su tarifa publicada caducó y «solo gratis» no la da por buena sin renovarla.
+  stale: optional(Schema.Literal(true)),
   input: Schema.Finite,
   output: Schema.Finite,
   cache: ProviderCacheCost,
@@ -1200,6 +1203,28 @@ export function toPublicInfo(provider: Info): Info {
   )
 }
 
+/** Lista para un selector: solo figura gratis lo que «solo gratis» dejaría enviar. `unverified` si el catálogo no lo respalda (un plan que pone
+ * el coste a cero, un alias); `stale` si lo respalda, pero caducó. */
+export function toPublicList(
+  providers: Record<string, Info>,
+  published: Record<string, ModelsDev.Provider>,
+  verified: boolean,
+) {
+  return Object.values(providers).map((provider) => {
+    const info = toPublicInfo(provider)
+    // Un proveedor que solo existe en la configuración de la persona no tiene tarifa publicada que caduque.
+    const source = published[info.id]
+    const free = Object.values(info.models).filter((model) => isFree(model.cost))
+    if (!source || !free.length) return info
+    const catalog = fromModelsDevProvider(source).models
+    for (const model of free) {
+      if (!destinoGratis(model, model, catalog)) model.cost.unverified = true
+      else if (!verified) model.cost.stale = true
+    }
+    return info
+  })
+}
+
 export function defaultModelIDs<T extends { models: Record<string, { id: string }> }>(providers: Record<string, T>) {
   return mapValues(providers, (item) => sort(Object.values(item.models))[0].id)
 }
@@ -1273,7 +1298,10 @@ export interface Interface {
   readonly list: () => Effect.Effect<Record<ProviderV2.ID, Info>>
   readonly getProvider: (providerID: ProviderV2.ID) => Effect.Effect<Info>
   readonly getModel: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => Effect.Effect<Model, ModelNotFoundError>
-  readonly getLanguage: (model: Model, freeOnly?: boolean) => Effect.Effect<LanguageModelV3, ModelNotFoundError | CostNotFreeError>
+  readonly getLanguage: (
+    model: Model,
+    freeOnly?: boolean,
+  ) => Effect.Effect<LanguageModelV3, ModelNotFoundError | CostNotFreeError>
   readonly closest: (
     providerID: ProviderV2.ID,
     query: string[],
@@ -1286,9 +1314,46 @@ interface State {
   models: Map<string, LanguageModelV3>
   providers: Record<ProviderV2.ID, Info>
   catalog: Record<ProviderV2.ID, Info>
+  /** Lo que ofrecían los catálogos anteriores. Un pedido sin límite termina con su modelo aunque el catálogo lo retire. */
+  previos: Record<string, Info>
   sdk: Map<string, BundledSDK>
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
+}
+
+/** Proveedores de una carpeta y el catálogo del que salieron. */
+interface Vivo {
+  estado: State
+  fuente: Record<string, ModelsDev.Provider>
+  turno: Semaphore.Semaphore
+}
+
+function conservar(anterior: State, nuevo: State): State["previos"] {
+  const actuales: Record<string, Info> = nuevo.providers
+  const todos: Record<string, Info> = { ...anterior.previos, ...anterior.providers }
+  return mapValues(todos, (info, id) => ({
+    ...(actuales[id] ?? info),
+    models: { ...anterior.previos[id]?.models, ...info.models },
+  }))
+}
+
+/** La ruta forma parte de la clave: si el catálogo la cambia, un turno que siga con la anterior no la deja puesta para los demás. */
+function claveModelo(model: Model) {
+  return JSON.stringify([model.providerID, model.id, model.api, model.headers, model.options])
+}
+
+/** Las conexiones abiertas siguen valiendo si su proveedor se configura igual: un cambio de precio no obliga a rehacerlas. */
+function conexiones(anterior: State, nuevo: State): State["models"] {
+  const ajustes = (s: State, id: ProviderV2.ID) => {
+    const info = s.providers[id] ?? s.previos[id]
+    return info && { options: info.options, key: info.key }
+  }
+  return new Map(
+    [...anterior.models].filter(([clave]) => {
+      const id = ProviderV2.ID.make(JSON.parse(clave)[0])
+      return isDeepStrictEqual(ajustes(anterior, id), ajustes(nuevo, id))
+    }),
+  )
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
@@ -1513,11 +1578,10 @@ const layer = Layer.effect(
     const modelsDevSvc = yield* ModelsDev.Service
     const runtimeFlags = yield* RuntimeFlags.Service
 
-    const state = yield* InstanceState.make<State>(() =>
+    const cargar = (modelsDev: Record<string, ModelsDev.Provider>) =>
       Effect.gen(function* () {
         const bridge = yield* EffectBridge.make()
         const cfg = yield* config.get()
-        const modelsDev = yield* modelsDevSvc.get()
         const catalog = mapValues(modelsDev, fromModelsDevProvider)
         const database = mapValues(catalog, toPublicInfo)
 
@@ -1569,7 +1633,9 @@ const layer = Layer.effect(
             ...Object.keys(database),
             ...configProviders.map(([id]) => id),
             ...Object.keys(custom(dep)),
-            ...plugins.flatMap((hook) => [hook.provider?.id, hook.auth?.provider].filter((id): id is string => typeof id === "string")),
+            ...plugins.flatMap((hook) =>
+              [hook.provider?.id, hook.auth?.provider].filter((id): id is string => typeof id === "string"),
+            ),
           ])
           for (const id of candidatos) if (Politica.proveedorDenegado(id)) disabled.add(id)
         }
@@ -1843,24 +1909,54 @@ const layer = Layer.effect(
         }
 
         LatenciaMotor.acreditar(providers, catalog, cfg.provider)
-        return {
+        const estado: State = {
           models: languages,
           providers,
           catalog,
+          previos: {},
           sdk,
           modelLoaders,
           varsLoaders,
         }
+        return estado
+      })
+
+    const state = yield* InstanceState.make<Vivo>(() =>
+      Effect.gen(function* () {
+        const fuente = yield* modelsDevSvc.current()
+        return { estado: yield* cargar(fuente), fuente, turno: Semaphore.makeUnsafe(1) }
       }),
     )
 
-    // El catálogo se vuelve a descargar con el motor en marcha, pero el estado de la carpeta conserva el del arranque.
-    // «Solo gratis» se decide con las dos tarifas: la guardada y la última publicada, que además debe estar vigente.
+    // El catálogo cambia con el motor en marcha: se descarga de nuevo o lo escribe otro proceso. La lista se rehace entonces, una vez para
+    // todos los que esperan. Si no se puede (un complemento falla o no contesta), se sigue con la anterior hasta el próximo cambio.
+    const actual = Effect.fn("Provider.actual")(function* () {
+      const vivo = yield* InstanceState.get(state)
+      if (vivo.fuente === (yield* modelsDevSvc.current())) return vivo.estado
+      return yield* vivo.turno.withPermit(
+        Effect.gen(function* () {
+          const fuente = yield* modelsDevSvc.current()
+          if (vivo.fuente === fuente) return vivo.estado
+          const exit = yield* cargar(fuente).pipe(Effect.timeout("15 seconds"), Effect.exit)
+          if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt
+          vivo.fuente = fuente
+          if (Exit.isFailure(exit)) {
+            yield* Effect.logError("No se pudo rehacer la lista de proveedores", { cause: exit.cause })
+            return vivo.estado
+          }
+          const nuevo = { ...exit.value, previos: conservar(vivo.estado, exit.value) }
+          vivo.estado = { ...nuevo, models: conexiones(vivo.estado, nuevo) }
+          return vivo.estado
+        }),
+      )
+    })
+
+    // «Solo gratis» se decide con dos tarifas: la de la lista y la última publicada, que además debe estar vigente.
     const recientes = new WeakMap<ModelsDev.Provider, Info>()
     const exigirGratis = Effect.fnUntraced(function* (s: State, model: Model, current: Model | undefined) {
       if (!destinoGratis(model, current, s.catalog[model.providerID]?.models)) return yield* new CostNotFreeError({})
       // Un proveedor que solo existe en la configuración de la persona no tiene tarifa publicada que caduque.
-      if (!s.catalog[model.providerID] && !(yield* modelsDevSvc.get())[model.providerID]) return
+      if (!s.catalog[model.providerID] && !(yield* modelsDevSvc.current())[model.providerID]) return
       const publicado = yield* modelsDevSvc.verified()
       if (!publicado) return yield* new CostNotFreeError({ vencida: true })
       const reciente = publicado[model.providerID]
@@ -1870,11 +1966,11 @@ const layer = Layer.effect(
       if (!destinoGratis(model, current, info.models)) return yield* new CostNotFreeError({})
     })
 
-    const list = Effect.fn("Provider.list")(() => InstanceState.use(state, (s) => s.providers))
+    const list = Effect.fn("Provider.list")(() => Effect.map(actual(), (s) => s.providers))
 
     async function resolveSDK(model: Model, s: State, envs: Record<string, string | undefined>) {
       try {
-        const provider = s.providers[model.providerID]
+        const provider = s.providers[model.providerID] ?? s.previos[model.providerID]
         const options = { ...provider.options }
 
         if (
@@ -1978,11 +2074,16 @@ const layer = Layer.effect(
     }
 
     const getProvider = Effect.fn("Provider.getProvider")((providerID: ProviderV2.ID) =>
-      InstanceState.use(state, (s) => s.providers[providerID]),
+      Effect.map(actual(), (s) => s.providers[providerID] ?? s.previos[providerID]),
     )
 
     const getModel = Effect.fn("Provider.getModel")(function* (providerID: ProviderV2.ID, modelID: ModelV2.ID) {
-      const s = yield* InstanceState.get(state)
+      const buscar = (s: State) => s.providers[providerID]?.models[modelID] ?? s.previos[providerID]?.models[modelID]
+      const conocido = buscar(yield* actual())
+      if (conocido) return conocido
+      // Puede faltar solo porque aún no se pudo descargar el catálogo: se intenta ahora, sin esperar al próximo ciclo.
+      yield* modelsDevSvc.verified()
+      const s = yield* actual()
       const provider = s.providers[providerID]
       if (!provider) {
         const catalogProvider = s.catalog[providerID]
@@ -1994,7 +2095,7 @@ const layer = Layer.effect(
         return yield* new ModelNotFoundError({ providerID, modelID, suggestions })
       }
 
-      const info = provider.models[modelID]
+      const info = buscar(s)
       if (!info) {
         const current = modelSuggestions(provider, modelID, runtimeFlags.enableExperimentalModels)
         const suggestions = current.length
@@ -2006,7 +2107,7 @@ const layer = Layer.effect(
     })
 
     const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model, freeOnly = false) {
-      const s = yield* InstanceState.get(state)
+      const s = yield* actual()
       // También si el SDK ya está en caché por una selección manual de pago anterior.
       if (freeOnly) {
         const current = s.providers[model.providerID]
@@ -2014,10 +2115,10 @@ const layer = Layer.effect(
         yield* exigirGratis(s, model, current.models[model.id])
       }
       const envs = yield* env.all()
-      const key = `${model.providerID}/${model.id}`
+      const key = claveModelo(model)
       if (s.models.has(key)) return s.models.get(key)!
 
-      const provider = s.providers[model.providerID]
+      const provider = s.providers[model.providerID] ?? s.previos[model.providerID]
       return yield* EffectPromise.refineRejection(
         async () => {
           const sdk = await resolveSDK(model, s, envs)
@@ -2043,7 +2144,7 @@ const layer = Layer.effect(
     })
 
     const closest = Effect.fn("Provider.closest")(function* (providerID: ProviderV2.ID, query: string[]) {
-      const s = yield* InstanceState.get(state)
+      const s = yield* actual()
       const provider = s.providers[providerID]
       if (!provider) return undefined
       for (const item of query) {
@@ -2054,9 +2155,12 @@ const layer = Layer.effect(
       return undefined
     })
 
-    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (providerID: ProviderV2.ID, parentID?: ModelV2.ID) {
+    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (
+      providerID: ProviderV2.ID,
+      parentID?: ModelV2.ID,
+    ) {
       const cfg = yield* config.get()
-      const s = yield* InstanceState.get(state)
+      const s = yield* actual()
       const provider = s.providers[providerID]
       // Si el turno es gratuito, ninguna selección automática auxiliar debe salir del proveedor ni consumir saldo.
       const parent = parentID !== undefined ? provider?.models[parentID] : undefined
@@ -2067,7 +2171,7 @@ const layer = Layer.effect(
       if (cfg.small_model) {
         const parsed = parseModel(cfg.small_model)
         return yield* getModel(parsed.providerID, parsed.modelID).pipe(
-          Effect.map((model) => allowed(model) ? model : undefined),
+          Effect.map((model) => (allowed(model) ? model : undefined)),
           Effect.catchTag("ProviderModelNotFoundError", () => Effect.succeed(undefined)),
         )
       }
@@ -2145,7 +2249,7 @@ const layer = Layer.effect(
       const cfg = yield* config.get()
       if (cfg.model) return parseModel(cfg.model)
 
-      const s = yield* InstanceState.get(state)
+      const s = yield* actual()
       const recent = yield* fs.readJson(path.join(Global.Path.state, "model.json")).pipe(
         Effect.map((x): { providerID: ProviderV2.ID; modelID: ModelV2.ID }[] => {
           if (!isRecord(x) || !Array.isArray(x.recent)) return []

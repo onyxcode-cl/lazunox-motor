@@ -55,6 +55,7 @@ const it = testEffect(
         ModelsDev.Service,
         ModelsDev.Service.of({
           get: () => Effect.sync(() => tarifas.actual),
+          current: () => Effect.sync(() => tarifas.actual),
           refresh: () => Effect.void,
           verified: () => Effect.sync(() => (tarifas.vigente ? tarifas.actual : undefined)),
         }),

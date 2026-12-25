@@ -1391,6 +1391,7 @@ it.instance(
           ModelsDev.Service,
           ModelsDev.Service.of({
             get: () => Effect.sync(() => publicado.actual),
+            current: () => Effect.sync(() => publicado.actual),
             refresh: () => Effect.void,
             verified: () => Effect.sync(() => (publicado.vigente ? publicado.actual : undefined)),
           }),

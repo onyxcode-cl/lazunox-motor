@@ -274,6 +274,34 @@ describe("ModelsDev Service", () => {
     }),
   )
 
+  it.live("current() follows the shared file, and keeps the same object while its content does not change", () =>
+    Effect.gen(function* () {
+      yield* writeCache(fixture, Date.now() - 4000)
+      const state = yield* Ref.make(initialState)
+      yield* provided(
+        state,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          const first = yield* svc.current()
+          expect(first).toEqual(fixture)
+          // Downloaded again with the same content: only its date is new.
+          yield* writeCache(fixture, Date.now() - 3000)
+          expect(yield* svc.current()).toBe(first)
+          yield* writeCache(fixture2, Date.now() - 2000)
+          const second = yield* svc.current()
+          expect(second).toEqual(fixture2)
+          expect(yield* svc.get()).toBe(second)
+          // Neither an unreadable file nor a missing one takes away the providers in use.
+          yield* writeCacheText("{")
+          expect(yield* svc.current()).toBe(second)
+          yield* Effect.promise(() => rm(cacheFile, { force: true }))
+          expect(yield* svc.current()).toBe(second)
+        }),
+      )
+      expect((yield* Ref.get(state)).calls).toEqual([])
+    }),
+  )
+
   it.live("refresh(false) fetches when on-disk file is stale", () =>
     Effect.gen(function* () {
       // Stale: mtime 10 minutes ago, beyond the 5-minute TTL.

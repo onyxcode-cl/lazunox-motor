@@ -2244,6 +2244,7 @@ export type Model = {
   }
   cost: {
     unverified?: true
+    stale?: true
     input: number
     output: number
     cache: {

@@ -1,4 +1,5 @@
 import path from "path"
+import { isDeepStrictEqual } from "util"
 import { Clock, Context, Duration, Effect, Fiber, Layer, Option, Schedule, Schema } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { ModelsDev } from "@opencode-ai/schema/models-dev"
@@ -156,6 +157,8 @@ declare const OPENCODE_MODELS_DEV: Record<string, Provider> | undefined
 
 export interface Interface {
   readonly get: () => Effect.Effect<Record<string, Provider>>
+  /** The catalog in the shared file right now. The object only changes when its content does, so it can be compared by identity. */
+  readonly current: () => Effect.Effect<Record<string, Provider>>
   readonly refresh: (force?: boolean) => Effect.Effect<void>
   /** The catalog only if its prices were downloaded within PRICE_VALIDITY, renewing it on demand. */
   readonly verified: () => Effect.Effect<Record<string, Provider> | undefined>
@@ -205,6 +208,9 @@ const layer = Layer.effect(
 
     // Version of the shared file behind the in-memory catalog. `disk` is false when it is the bundled snapshot.
     let loaded: { mtime: number | undefined; disk: boolean } | undefined
+    let last: Record<string, Provider> | undefined
+    const keepSame = (catalog: Record<string, Provider>) =>
+      (last = last && isDeepStrictEqual(last, catalog) ? last : catalog)
 
     const fetchApi = Effect.fn("ModelsDev.fetchApi")(function* () {
       return yield* HttpClientRequest.get(`${source}/api.json`).pipe(
@@ -257,9 +263,11 @@ const layer = Layer.effect(
       const mtime = yield* modified()
       const fromDisk = yield* loadFromDisk
       loaded = { mtime, disk: fromDisk !== undefined }
-      if (fromDisk) return fromDisk
+      if (fromDisk) return keepSame(fromDisk)
+      // An unreadable file confirms no price, but the providers already in use do not disappear because of it.
+      if (last) return last
       const snapshot = yield* loadSnapshot
-      if (snapshot) return snapshot
+      if (snapshot) return keepSame(snapshot)
       if (Flag.OPENCODE_DISABLE_MODELS_FETCH) return {}
       // Flock is cross-process: concurrent opencode CLIs can race on this cache file.
       const catalog = yield* Effect.scoped(
@@ -269,7 +277,7 @@ const layer = Layer.effect(
         }),
       )
       loaded = { mtime: yield* modified(), disk: true }
-      return catalog
+      return keepSame(catalog)
     }).pipe(Effect.withSpan("ModelsDev.populate"), Effect.orDie)
 
     const [cachedGet, invalidate] = yield* Effect.cachedInvalidateWithTTL(populate, Duration.infinity)
@@ -279,9 +287,19 @@ const layer = Layer.effect(
     // Another instance (the server and the app runtime each have one, and so does every engine sharing this cache) may have
     // downloaded the catalog. A fresh file then means there is nothing to fetch, not that our copy is current.
     const adopt = Effect.fnUntraced(function* () {
-      if (!loaded || loaded.mtime === (yield* modified())) return
+      if (!loaded) return
+      const mtime = yield* modified()
+      // `loaded` may have been cleared by another request while the file was being checked.
+      if (!loaded || mtime === undefined || loaded.mtime === mtime) return
+      loaded = undefined
       yield* invalidate
       yield* events.publish(Event.Refreshed, {})
+    })
+
+    // Whoever writes the file (another engine, or the app for a sandboxed one) does not tell this process.
+    const current = Effect.fnUntraced(function* () {
+      yield* adopt()
+      return yield* get()
     })
 
     const refresh = Effect.fn("ModelsDev.refresh")(function* (force = false) {
@@ -293,6 +311,7 @@ const layer = Layer.effect(
           // our outer check and lock acquisition.
           if (!force && (yield* fresh())) return yield* adopt()
           yield* fetchAndWrite()
+          loaded = undefined
           yield* invalidate
           yield* events.publish(Event.Refreshed, {})
         }),
@@ -316,15 +335,14 @@ const layer = Layer.effect(
     })
 
     const verified = Effect.fn("ModelsDev.verified")(function* () {
-      const current = Effect.fnUntraced(function* () {
-        yield* adopt()
-        const catalog = yield* get()
+      const valid = Effect.fnUntraced(function* () {
+        const catalog = yield* current()
         return loaded?.disk && (yield* within(loaded.mtime, PRICE_VALIDITY)) ? catalog : undefined
       })
-      const catalog = yield* current()
+      const catalog = yield* valid()
       if (catalog || Flag.OPENCODE_DISABLE_MODELS_FETCH || Flag.OPENCODE_MODELS_PATH !== undefined) return catalog
       yield* renew().pipe(Effect.timeoutOption("15 seconds"))
-      return yield* current()
+      return yield* valid()
     })
 
     // Renews halfway through the validity, so one failed download does not leave the prices unconfirmed.
@@ -345,7 +363,7 @@ const layer = Layer.effect(
       )
     }
 
-    return Service.of({ get, refresh, verified })
+    return Service.of({ get, current, refresh, verified })
   }),
 )
 

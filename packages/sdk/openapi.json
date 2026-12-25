@@ -25167,6 +25167,10 @@
                 "type": "boolean",
                 "enum": [true]
               },
+              "stale": {
+                "type": "boolean",
+                "enum": [true]
+              },
               "input": {
                 "type": "number"
               },
