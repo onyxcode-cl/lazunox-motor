@@ -23,6 +23,11 @@ export const ERROR =
 /** Sin margen para insistir: el agente ya gastó sus pasos. */
 export const ERROR_SIN_PASOS =
   "El modelo gastó todos sus pasos y terminó sin escribir una respuesta. Lo hecho hasta aquí está guardado. Pide que continúe."
+export const ERROR_SIN_TERMINAR =
+  "El agente gastó todos sus pasos y la última respuesta quedó sin terminar. Lo recibido está guardado. Pide que continúe."
+
+const visibleText = (part: SessionV1.Part) =>
+  part.type === "text" && part.text.trim() !== "" && !part.metadata?.lazunox_respaldo
 
 const hasVisibleAssistantOutput = (message: Pick<SessionV1.WithParts, "parts">) =>
   message.parts.some(
@@ -31,7 +36,7 @@ const hasVisibleAssistantOutput = (message: Pick<SessionV1.WithParts, "parts">) 
       part.type === "file" ||
       part.type === "patch" ||
       part.type === "subtask" ||
-      (part.type === "text" && part.text.trim() !== "" && !part.metadata?.lazunox_respaldo),
+      visibleText(part),
   )
 
 export const isEmpty = (message: SessionV1.WithParts) =>
@@ -47,6 +52,12 @@ const isNudge = (message: SessionV1.WithParts) =>
   message.parts.every(
     (part) => part.type === "text" && (part.metadata?.[MARCA] !== undefined || VistazoCarpeta.es(part)),
   )
+
+/** `entrega`: alguien recogerá el texto que haya, y decirle que falló lo tiraría (quien llamó a un ayudante, o el objetivo en marcha). */
+export function errorSinPasos(parts: readonly SessionV1.Part[], entrega: boolean) {
+  if (!parts.some(visibleText)) return ERROR_SIN_PASOS
+  return entrega ? undefined : ERROR_SIN_TERMINAR
+}
 
 /** The current response is included. User input or any step with visible output breaks the streak. */
 export function exhausted(messages: readonly SessionV1.WithParts[]) {

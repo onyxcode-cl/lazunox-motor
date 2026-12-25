@@ -1627,13 +1627,29 @@ const layer = Layer.effect(
       intentos: SessionV1.WithParts[],
       leidos: ComprobacionCambio.Leidos,
       respondio: boolean,
+      /** La respuesta con la que el agente gastó sus pasos. */
+      ultimo?: MessageID,
     ) {
       const id = String(sessionID)
       const cierre = CierreTurno.paraContinuar(msgs)
       if (!cierre) return { seguir: false }
       const { user: lastUser, assistant: asistente } = cierre
+      const fallar = Effect.fnUntraced(function* (message: string) {
+        asistente.error = new NamedError.Unknown({ message }).toObject()
+        yield* sessions.updateMessage(asistente)
+        yield* events.publish(Session.Event.Error, { sessionID, error: asistente.error })
+        return { seguir: false, detener: true, ganchos, recupera: false }
+      })
+      // Insistir es seguir con el mismo pedido: los pasos ya dados cuentan. Con otro pedido delante se atiende ese, desde cero.
+      const insistir = Effect.fnUntraced(function* (texto: string, marca: string) {
+        const recupera = yield* esUltimoPedido(lastUser)
+        if (recupera) yield* mensajeSintetico(sessionID, lastUser, texto, { [marca]: "aviso" })
+        return { seguir: true, detener: false, ganchos, recupera }
+      })
       const inicio = intentos.findLast((m) => m.info.role === "user")
       const rechazo = CierreTurno.huboRechazo(intentos, inicio?.info.id ?? lastUser.id)
+      const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const agotado = asistente.id === ultimo
       // Lazunox (7.4): la última respuesta se cortó por el límite de salida y no dejó llamadas a herramienta: aviso sintético y otro turno
       // (la racha de 3 se corta en el inicio del bucle). Con `presupuesto.continuar` la continuación de un texto ya la hizo el
       // procesador.
@@ -1643,13 +1659,16 @@ const layer = Layer.effect(
         !cierre.parts.some((p) => p.type === "tool") &&
         !(
           cierre.parts.some((p) => p.type === "text" && p.text.trim()) &&
-          Presupuesto.leer((yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata)?.continuar
+          Presupuesto.leer(session.metadata)?.continuar
         )
       ) {
-        yield* mensajeSintetico(sessionID, lastUser, SalidaCortada.AVISO_SINTETICO, { [SalidaCortada.MARCA]: "aviso" })
-        return { seguir: true, ganchos }
+        if (!agotado) return yield* insistir(SalidaCortada.AVISO_SINTETICO, SalidaCortada.MARCA)
+        const error = RespuestaVacia.errorSinPasos(
+          cierre.parts,
+          session.parentID !== undefined || Objetivo.activo(id) !== undefined,
+        )
+        if (error) return yield* fallar(error)
       }
-      const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
       // Un cierre sin nada que mostrar no es una respuesta. Tras un rechazo o sin presupuesto no se insiste, y volver a un turno que ya
       // estaba cerrado no lo reabre.
       if (
@@ -1659,19 +1678,11 @@ const layer = Layer.effect(
         !Presupuesto.estaAgotado(id, session.metadata)
       ) {
         const agent = yield* agents.get(lastUser.agent)
-        const sinPasos = ComprobacionCambio.pasosDados(historial) >= (agent?.steps ?? Infinity)
+        const tope = ExhaustividadExplore.topeEfectivo(agent?.steps, ExhaustividadExplore.nivelDe(id)) ?? Infinity
+        if (agotado || ComprobacionCambio.pasosDados(historial) >= tope)
+          return yield* fallar(RespuestaVacia.ERROR_SIN_PASOS)
         const parado = RespuestaVacia.exhausted(intentos) ? RespuestaVacia.ERROR : CierreTurno.sinAvance(intentos)
-        if (!sinPasos && !parado) {
-          if (yield* esUltimoPedido(lastUser))
-            yield* mensajeSintetico(sessionID, lastUser, RespuestaVacia.AVISO, { [RespuestaVacia.MARCA]: "aviso" })
-          return { seguir: true, ganchos }
-        }
-        asistente.error = new NamedError.Unknown({
-          message: sinPasos || !parado ? RespuestaVacia.ERROR_SIN_PASOS : parado,
-        }).toObject()
-        yield* sessions.updateMessage(asistente)
-        yield* events.publish(Session.Event.Error, { sessionID, error: asistente.error })
-        return { seguir: false, detener: true }
+        return yield* parado ? fallar(parado) : insistir(RespuestaVacia.AVISO, RespuestaVacia.MARCA)
       }
       let sinGancho = false
 
@@ -1815,9 +1826,10 @@ const layer = Layer.effect(
       todoProgress?: ReturnType<typeof SessionReminders.todoProgress>,
       closeTodo?: boolean,
       leidos?: ComprobacionCambio.Leidos,
+      previos?: number,
     ) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
       "SessionPrompt.run",
-    )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false, leidos = ComprobacionCambio.leidos()) {
+    )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false, leidos = ComprobacionCambio.leidos(), previos = 0) {
         const ctx = yield* InstanceState.context
         // La fecha y las referencias se fijan al primer paso del turno, por modelo. El listado de la carpeta se lee una vez por turno.
         // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.
@@ -1830,6 +1842,10 @@ const layer = Layer.effect(
         let reanudado: { id: MessageID; pendiente: boolean } | undefined
         let structured: unknown
         let step = 0
+        // Pasos del agente que lleva gastados el pedido, con los que ya dio antes de insistir, y la respuesta que gastó el último.
+        let pasos = previos
+        let pedido: string | undefined
+        let ultimo: MessageID | undefined
         // Acciones del asistente desde el último resumen cuando se pidió la compactación automática anterior de este bucle.
         let firmaCompactada: string | undefined
         const sinProgreso = Effect.fn("SessionPrompt.sinProgreso")(function* (assistant: SessionV1.Assistant) {
@@ -1883,7 +1899,7 @@ const layer = Layer.effect(
             break
           }
 
-          const { user: lastUser, finished: lastFinished, tasks } = paso
+          const { user: lastUser, assistant: anterior, finished: lastFinished, tasks } = paso
           const acciones = CierreTurno.sinHuecos(msgs)
           const atasco = Bucles.atascado(acciones)
             ? Bucles.ERROR_ATASCADO
@@ -1896,7 +1912,30 @@ const layer = Layer.effect(
             yield* events.publish(Session.Event.Error, { sessionID, error: lastFinished.error })
             break
           }
+          // Tras el último paso no se pide nada más: ni si no llegó a responder, ni si el proveedor mandó una llamada que ya no tocaba.
+          if (anterior && anterior.id === ultimo && anterior.parentID === lastUser.id && !tasks.length) {
+            const parts = msgs.findLast((m) => m.info.id === anterior.id)?.parts ?? []
+            const cerrado = ultimoPasoSinHerramientas() && lastUser.format?.type !== "json_schema"
+            if (cerrado || !parts.some((p) => p.type === "tool")) {
+              const mensaje = RespuestaVacia.errorSinPasos(
+                parts,
+                session.parentID !== undefined || Objetivo.activo(String(sessionID)) !== undefined,
+              )
+              if (!mensaje) break
+              anterior.error = new NamedError.Unknown({ message: mensaje }).toObject()
+              yield* sessions.updateMessage(anterior)
+              yield* events.publish(Session.Event.Error, { sessionID, error: anterior.error })
+              break
+            }
+          }
           const freeOnly = SoloGratis.activo(msgs, lastUser.id)
+          // Adaptado de OpenCode v2.6.7, packages/core/src/session/runner/llm.ts (MIT): lo que la persona pide a mitad del trabajo trae sus
+          // propios pasos.
+          const real = msgs.findLast(Continuidad.pedidoReal)
+          const actual = real && Continuidad.identidad(real)
+          if (pedido && actual && actual !== pedido) pasos = 0
+          pedido = actual ?? pedido
+          pasos++
           step++
           if (step === 1)
             yield* title({
@@ -1960,7 +1999,7 @@ const layer = Layer.effect(
           }
           // Lazunox (6.3 · H4): nivel de exhaustividad pedido a `explore`; solo puede BAJAR el tope propio del agente.
           const maxSteps = ExhaustividadExplore.topeEfectivo(agent.steps, ExhaustividadExplore.nivelDe(sessionID)) ?? Infinity
-          const isLastStep = step >= maxSteps
+          const isLastStep = pasos >= maxSteps
           const trackTodo = SessionReminders.tracksTodos(session, agent.name)
           if (
             closeTodo &&
@@ -2033,6 +2072,7 @@ const layer = Layer.effect(
             sessionID,
           }
           yield* sessions.updateMessage(msg)
+          if (isLastStep) ultimo = msg.id
 
           const finalizeInterruptedAssistant = Effect.gen(function* () {
             if (msg.time.completed) return
@@ -2166,7 +2206,7 @@ const layer = Layer.effect(
               }
             }
             if (!closeTodo && lastUser.format?.type !== "json_schema")
-              yield* anotarComprobacion({ session, agent, lastUser, msgs, restantes: maxSteps - step + 1, leidos })
+              yield* anotarComprobacion({ session, agent, lastUser, msgs, restantes: maxSteps - pasos + 1, leidos })
             const recordar = trackTodo && !closeTodo && !isLastStep && lastUser.format?.type !== "json_schema"
             const history = recordar ? SessionReminders.recordarComprobacion(msgs, lastUser.id) : msgs
             const modelMsgs = yield* MessageV2.toModelMessagesEffect(history, model)
@@ -2293,8 +2333,11 @@ const layer = Layer.effect(
           if (historial !== msgs && historial.at(-1)?.info.id !== msgs.at(-1)?.info.id)
             return yield* lastAssistant(sessionID)
           const intentos = compacto ? Continuidad.intentos(historial) : msgs
-          const despues = yield* despuesDelBucle(sessionID, ganchos, msgs, historial, intentos, leidos, step > 0)
-          if (despues.seguir) return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos)
+          const despues = yield* despuesDelBucle(sessionID, ganchos, msgs, historial, intentos, leidos, step > 0, ultimo)
+          // Insistir tras una respuesta vacía o cortada no devuelve pasos. El objetivo, un gancho Stop y el aviso de comprobación piden otro
+          // turno a propósito y cada uno trae su propio tope.
+          if (despues.seguir)
+            return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos, "recupera" in despues && despues.recupera ? pasos : 0)
 
           const asistente = CierreTurno.paraPlan(intentos, session, step)
           if (!despues.detener && asistente && !Presupuesto.estaAgotado(String(sessionID), session.metadata)) {

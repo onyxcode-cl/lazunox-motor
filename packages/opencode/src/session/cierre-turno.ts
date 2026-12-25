@@ -42,7 +42,7 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
       return { accion: "cerrar", assistant, orphan } as const
     }
   }
-  return { accion: "continuar", user, finished, tasks } as const
+  return { accion: "continuar", user, assistant, finished, tasks } as const
 }
 
 function interrumpida(part: SessionV1.ToolPart) {
