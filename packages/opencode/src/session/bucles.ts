@@ -234,34 +234,67 @@ export function espera(p: SessionV1.ToolPart) {
   )
 }
 
+/** Lo mínimo de una herramienta para saber qué dejó. */
+export type Herramienta = {
+  tool?: string
+  state?: {
+    status: string
+    input?: unknown
+    output?: string
+    error?: string
+    metadata?: Record<string, unknown>
+    attachments?: ReadonlyArray<{ mime: string; url: string }>
+  }
+}
+
+/**
+ * Qué hizo una herramienta y qué dejó a la vista, sin identificadores ni horas. Es la única definición de resultado: la usan los detectores de
+ * este archivo y `avance` en salida-cortada. El motor guarda lo que no cabe y los binarios con un nombre al azar. Esas rutas se quitan
+ * del texto, porque dos resultados iguales parecerían distintos. De un binario que no se adjuntó queda su tamaño.
+ */
+export function resultado({ tool, state }: Herramienta) {
+  const meta = state?.metadata
+  const input = state?.input
+  const diferida = tool === "mcp_call" && isRecord(input) ? input : undefined
+  const guardados: unknown = meta?.lazunoxBinarios
+  const binarios = Array.isArray(guardados) ? guardados.filter(isRecord) : []
+  const rutas = [meta?.outputPath, ...binarios.map((b) => b.path)].flatMap((r) =>
+    typeof r === "string" && r ? [r] : [],
+  )
+  return {
+    datos: {
+      tool: diferida ? diferida.tool : tool,
+      args: diferida ? (diferida.arguments ?? {}) : input,
+      exit: meta?.exit,
+      campo: meta?.lazunoxControl,
+      tareas: meta?.todos,
+      fallos: meta?.verificacionesFallidas,
+      binarios: binarios.map((b) => [b.mime, b.bytes]),
+    },
+    estado: state?.status,
+    salida: rutas.reduce((texto, ruta) => texto.replaceAll(ruta, ""), state?.output ?? state?.error ?? ""),
+    adjuntos: (state?.attachments ?? []).map((a) => ({ mime: a.mime, url: a.url })),
+  }
+}
+
 function observable(p: SessionV1.ToolPart) {
   const s = p.state
   if (p.metadata?.providerExecuted || (s.status !== "completed" && s.status !== "error")) return
   const meta = s.metadata
   if (meta?.running || meta?.interrupted || meta?.truncated || meta?.lazunoxPermisoRechazado) return
   if (s.status === "completed" && s.time.compacted !== undefined) return
-  const tool: unknown = p.tool === "mcp_call" ? s.input.tool : p.tool
-  const args: unknown = p.tool === "mcp_call" ? (s.input.arguments ?? {}) : s.input
+  const { datos, estado, salida, adjuntos } = resultado(p)
+  const { tool, args } = datos
   if (typeof tool !== "string" || !isRecord(args)) return
-  const datos = {
-    tool,
-    args,
-    exit: meta?.exit,
-    campo: meta?.lazunoxControl,
-    tareas: meta?.todos,
-    fallos: meta?.verificacionesFallidas,
-  }
   if (!acotado(datos)) return
   // Una espera explícita rompe la secuencia. Una observación solo cuenta si se intercala con acciones.
   if (espera(p)) return
   const consulta =
     /(^|_)(status|state|observe|screenshot|list|progress)(_|$)/i.test(tool) ||
     (tool === "computer_batch" && args.status === true)
-  const salida = s.status === "completed" ? s.output : s.error
   if (salida.length > 65536) return
-  const adjuntos = s.status === "completed" ? (s.attachments ?? []) : []
   if (adjuntos.length > 1 || adjuntos.some((a) => !a.url.startsWith("data:") || a.url.length > 1048576)) return
-  return { consulta, datos, estado: s.status, salida, imagen: adjuntos[0]?.url }
+  return { consulta, datos: { ...datos, tool }, estado, salida, adjuntos }
 }
 
 // Si no cabe la comparación completa, se descarta la muestra en vez de comparar dos prefijos.

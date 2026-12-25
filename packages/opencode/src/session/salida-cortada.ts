@@ -9,12 +9,20 @@
 //    son avance: un encargo largo que se entrega por partes no se detiene. El texto solo tiene además un tope de entregas.
 // Interruptor: `LAZUNOX_SALIDA_CORTADA=0` apaga todo (comportamiento anterior).
 
+import { isRecord } from "@/util/record"
+import { Bucles } from "./bucles"
 import { VistazoCarpeta } from "./vistazo-carpeta"
 
 export const EXTRACTO_MAX = 2048
 export const MAX_RACHA = 3
 /** Entregas de texto nuevo seguidas y cortadas, sin ninguna herramienta en medio. Evita que un modelo que divaga no termine nunca. */
 export const MAX_ENTREGAS = 8
+/**
+ * Último recurso. Veces que un resultado distinto de una llamada ya hecha puede borrar la cuenta de respuestas sin nada, sin que el modelo
+ * pida nada nuevo entre medias. Una hora o el cursor de una captura cambian siempre y el turno no acabaría. Es el doble del tope más
+ * amplio para pasos idénticos (16 en `Bucles`), porque aquí sí cambia algo. Consultar un proceso sin respuestas vacías en medio no gasta.
+ */
+export const MAX_RESCATES = 32
 
 /** Marca en `metadata` del mensaje sintético para que la app lo pinte y para contar la racha. */
 export const MARCA = "lazunox_salida_cortada"
@@ -56,26 +64,48 @@ export const ERROR_ENTREGAS =
   "Pide que continúe desde ahí o divide el encargo."
 
 type MensajeMinimo = {
-  info: { role: string; finish?: string }
-  parts: ReadonlyArray<{
-    type: string
-    text?: string
-    tool?: string
-    files?: readonly string[]
-    state?: { status: string; input?: unknown; output?: string; error?: string; metadata?: Record<string, unknown> }
-    metadata?: Record<string, unknown>
-  }>
+  info: { role: string; finish?: string; error?: unknown }
+  parts: ReadonlyArray<
+    {
+      type: string
+      text?: string
+      files?: readonly string[]
+      metadata?: Record<string, unknown>
+    } & Bucles.Herramienta
+  >
 }
 
 /** Con menos letras que estas no hay una entrega: es un arranque suelto. */
 const MIN_TEXTO = 12
 
+type Resultado = Omit<ReturnType<typeof Bucles.resultado>, "datos"> & { hechos: string }
+/** Por cada acción, sus resultados distintos. Los textos y adjuntos se guardan por referencia, sin copiarlos. */
+const memoria = () => ({ acciones: new Map<string, Resultado[]>(), lineas: new Set<string>() })
+type Memoria = ReturnType<typeof memoria>
+
+/** El orden en que el modelo escribe los argumentos no cambia la acción. */
+const clave = (valor: unknown) =>
+  JSON.stringify(valor, (_, v: unknown) =>
+    isRecord(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v,
+  )
+
+/** Comparar textos largos cuesta poco: otra longitud o la primera diferencia lo deciden. Solo dos iguales se recorren enteros. */
+const mismo = (a: Resultado, b: Resultado) =>
+  a.estado === b.estado &&
+  a.hechos === b.hechos &&
+  a.salida === b.salida &&
+  a.adjuntos.length === b.adjuntos.length &&
+  a.adjuntos.every((x, i) => x.mime === b.adjuntos[i].mime && x.url === b.adjuntos[i].url)
+
 /**
  * Qué deja de nuevo una respuesta frente a lo ya `visto` en este pedido. Lo apunta para las siguientes. Es la única definición de avance:
- * una herramienta que termina con un resultado nuevo, un archivo, un cambio en la carpeta o texto nuevo. En una respuesta cortada se pide
- * más: la llamada entera tiene que ser nueva y salir bien, porque un error suele ser el propio corte.
+ * una herramienta que termina con un resultado nuevo (`Bucles.resultado`: texto, adjuntos, código de salida, campo o tareas), un archivo, un
+ * cambio en la carpeta o texto nuevo. En una respuesta cortada se pide más: la llamada entera tiene que ser nueva y salir bien, porque un
+ * error suele ser el propio corte.
+ * Es propio: en OpenCode v2.6.7 (runner/llm.ts, `EmptyResponse`) cualquier herramienta corta la racha, y repetir la misma llamada entre
+ * cierres vacíos no termina nunca.
  */
-function avance({ info, parts }: MensajeMinimo, visto: Set<string>) {
+function avance({ info, parts }: MensajeMinimo, visto: Memoria) {
   const cortada = info.finish === "length"
   const herramientas = parts.filter((p) => p.type === "tool")
   // Repetir una llamada no avanza, y lo que se diga junto a ella tampoco.
@@ -87,10 +117,15 @@ function avance({ info, parts }: MensajeMinimo, visto: Set<string>) {
           (!cortada && p.state?.status === "error" && !p.state.metadata?.interrupted)),
     )
     .map((p) => {
-      const accion = JSON.stringify([p.tool, p.state?.input])
-      const resultado = JSON.stringify([accion, p.state?.output ?? p.state?.error])
-      const nueva = !visto.has(cortada ? accion : resultado)
-      visto.add(accion).add(resultado)
+      const { datos, ...resto } = Bucles.resultado(p)
+      const { tool, args, ...hechos } = datos
+      const accion = clave([tool, args])
+      const actual = { ...resto, hechos: clave(hechos) }
+      const previos = visto.acciones.get(accion) ?? []
+      const distinto = !previos.some((previo) => mismo(previo, actual))
+      const nueva = cortada ? !visto.acciones.has(accion) : distinto
+      if (distinto) previos.push(actual)
+      visto.acciones.set(accion, previos)
       return nueva
     })
   if (utiles.includes(true)) return "herramienta"
@@ -102,8 +137,8 @@ function avance({ info, parts }: MensajeMinimo, visto: Set<string>) {
     .map((l) => l.replace(/\s+/g, " ").trim())
     .filter(Boolean)
   const largo = (ls: readonly string[]) => ls.reduce((n, l) => n + l.length, 0)
-  const nuevas = [...new Set(lineas)].filter((l) => !visto.has(l))
-  nuevas.forEach((l) => visto.add(l))
+  const nuevas = [...new Set(lineas)].filter((l) => !visto.lineas.has(l))
+  nuevas.forEach((l) => visto.lineas.add(l))
   // Volver a empezar la misma respuesta repite casi todas sus líneas.
   return largo(nuevas) >= MIN_TEXTO && largo(nuevas) * 2 >= largo(lineas) ? "texto" : undefined
 }
@@ -116,26 +151,37 @@ const esAviso = (m: MensajeMinimo) =>
 
 /**
  * Recorre el pedido actual y junta las respuestas que no aportaron `nada` desde el último avance, más las cortadas que siguen sin una
- * herramienta (`entregas`). `efecto` decide qué hace cada respuesta con la cuenta: «igual» ni suma ni la borra.
+ * herramienta (`entregas`). `efecto` decide qué hace cada respuesta con la cuenta: «igual» ni suma ni la borra. Pasados los
+ * `rescates`, un resultado distinto de lo que ya se hizo también es «igual».
  */
 export function cuenta<M extends MensajeMinimo>(
   msgs: readonly M[],
   aviso: (m: M) => boolean,
   efecto: (m: M, nuevo: ReturnType<typeof avance>) => "avance" | "entrega" | "nada" | "igual",
+  rescates = MAX_RESCATES,
 ) {
   let nada: M[] = []
   let entregas = 0
-  let visto = new Set<string>()
+  let usados = 0
+  let visto = memoria()
   for (const m of msgs) {
     if (m.info.role !== "assistant") {
       if (aviso(m)) continue
       nada = []
       entregas = 0
-      visto = new Set()
+      usados = 0
+      visto = memoria()
       continue
     }
+    const conocidas = visto.acciones.size
     const resultado = efecto(m, avance(m, visto))
-    if (resultado === "igual") continue
+    // Pedir algo que no se había pedido, o un error ya mostrado, devuelve el margen.
+    const otra = visto.acciones.size > conocidas || !!m.info.error
+    if (otra) usados = 0
+    const rescate =
+      !otra && resultado === "avance" && nada.length + entregas > 0 && m.parts.some((p) => p.type === "tool")
+    if (rescate) usados++
+    if (resultado === "igual" || (rescate && usados > rescates)) continue
     nada = resultado === "nada" ? [...nada, m] : []
     if (resultado === "avance") entregas = 0
     if (resultado !== "avance" && m.info.finish === "length") entregas++
@@ -143,11 +189,17 @@ export function cuenta<M extends MensajeMinimo>(
   return { nada, entregas }
 }
 
+// Aquí solo se cuentan cortes seguidos. El último recurso lo pone `CierreTurno.sinAvance`, que ve todas las clases.
 const cortes = (msgs: readonly MensajeMinimo[]) =>
-  cuenta(msgs, esAviso, (m, nuevo) => {
-    if (m.info.finish !== "length" || nuevo === "herramienta") return "avance"
-    return nuevo ? "entrega" : "nada"
-  })
+  cuenta(
+    msgs,
+    esAviso,
+    (m, nuevo) => {
+      if (m.info.finish !== "length" || nuevo === "herramienta") return "avance"
+      return nuevo ? "entrega" : "nada"
+    },
+    Infinity,
+  )
 
 /**
  * Respuestas seguidas del asistente cortadas por longitud y sin nada nuevo, contando desde la última. La interrumpen otro tipo de cierre, un
