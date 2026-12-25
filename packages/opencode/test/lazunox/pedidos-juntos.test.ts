@@ -136,10 +136,16 @@ describe("Detener, fallos y límites", () => {
         const { llm, sesiones } = yield* abrir(1)
         const { session, prompt } = sesiones[0]!
         const turnos = yield* SessionRunState.Service
-        yield* llm.push(httpError(400, { error: { message: "petición no válida" } }), reply().text("dos").stop())
+        // Se retiene: si el rechazo se cierra antes de que llegue el tercero, cada uno lleva su propia respuesta y no se prueba nada.
+        const rechazo = Promise.withResolvers<void>()
+        yield* llm.push(
+          httpError(400, { error: { message: "petición no válida" } }, undefined, rechazo.promise),
+          reply().text("dos").stop(),
+        )
         const primero = yield* prompt.loop({ sessionID: session.id }).pipe(Effect.forkChild)
         yield* llm.wait(1)
         const envios = [yield* enviar(session.id, "SEGUNDO"), yield* enviar(session.id, "TERCERO")]
+        rechazo.resolve()
         expect(yield* cliente(primero)).toContain("!")
         for (const envio of envios) expect(yield* cliente(envio)).toBe("dos")
         yield* asentar(session.id)
