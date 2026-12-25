@@ -5,6 +5,7 @@ import { AJUSTE } from "./conversaciones-ajuste"
 import { tanda } from "./conversaciones-medir"
 import { RESERVA } from "./conversaciones-reserva"
 import { RESERVA2 } from "./conversaciones-reserva2"
+import { RESERVA3 } from "./conversaciones-reserva3"
 
 const user = (text: string) =>
   ({ info: { role: "user" }, parts: [{ type: "text", text }] }) as unknown as SessionV1.WithParts
@@ -39,6 +40,7 @@ describe("en conversaciones al azar, lo último que se dijo de cada tema", () =>
     ["con las que se ajustó", AJUSTE, 0],
     ["con la primera reserva", RESERVA, 0.002],
     ["con la segunda reserva", RESERVA2, 0.002],
+    ["con la tercera, que no sirvió para ajustar nada", RESERVA3, 0],
   ] as const)
     test(
       nombre,
