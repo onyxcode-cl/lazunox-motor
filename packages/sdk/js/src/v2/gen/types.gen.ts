@@ -2053,7 +2053,7 @@ export type Config = {
   share?: "manual" | "auto" | "disabled"
   autoshare?: boolean
   /**
-   * Check for new versions and show an update notice. Updates are never installed automatically; run /update or `opencode upgrade`. Set to false to disable update checks. true and 'notify' behave the same
+   * Compatibility setting for terminal update notices. The Lazunox application manages Lazunox Motor updates.
    */
   autoupdate?: boolean | "notify"
   disabled_providers?: Array<string>
@@ -2447,6 +2447,23 @@ export type TrabajoReanudarResponse = {
   motivo?: "no_existe" | "ya_en_curso" | "tope"
 }
 
+export type CompactacionPayload = {
+  accion: "estado" | "pausar" | "reanudar" | "enviar"
+  messageID?: string
+}
+
+export type CompactacionResponse = {
+  estado: "activa" | "pausada" | "finalizada" | "inactiva" | "error"
+  messageID?: string
+}
+
+export type NotFoundError = {
+  name: "NotFoundError"
+  data: {
+    message: string
+  }
+}
+
 export type ObjetivoInfo = {
   condicion: string
   verificar?: string
@@ -2465,13 +2482,6 @@ export type ObjetivoInfo = {
 
 export type ObjetivoResponse = {
   objetivo: ObjetivoInfo
-}
-
-export type NotFoundError = {
-  name: "NotFoundError"
-  data: {
-    message: string
-  }
 }
 
 export type ObjetivoPayload = {
@@ -3003,6 +3013,37 @@ export type SubtaskPartInput = {
   }
   command?: string
 }
+
+export type AvisoTrabajo = {
+  ids: Array<string>
+  sessionID: string
+  turno?: string
+  nota?: {
+    text: string
+    metadata?: {
+      [key: string]: unknown
+    }
+  }
+}
+
+export type AvisoRespuesta =
+  | {
+      estado: "turno"
+      messageID: string
+    }
+  | {
+      estado: "nota"
+      motivo: "detenido" | "turno_borrado"
+      messageID: string
+    }
+  | {
+      estado: "repetido"
+    }
+  | {
+      estado: "espera"
+      motivo: "revertida" | "ocupada" | "parcial"
+      repetidos?: Array<string>
+    }
 
 export type SessionBusyError = {
   _tag: "SessionBusyError"
@@ -7944,6 +7985,7 @@ export type GlobalHealthResponses = {
   200: {
     healthy: true
     version: string
+    capacidades?: Array<string>
   }
 }
 
@@ -8751,6 +8793,42 @@ export type ExperimentalSessionTrabajosReanudarResponses = {
 
 export type ExperimentalSessionTrabajosReanudarResponse =
   ExperimentalSessionTrabajosReanudarResponses[keyof ExperimentalSessionTrabajosReanudarResponses]
+
+export type ExperimentalSessionCompactacionData = {
+  body?: CompactacionPayload
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/compactacion"
+}
+
+export type ExperimentalSessionCompactacionErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type ExperimentalSessionCompactacionError =
+  ExperimentalSessionCompactacionErrors[keyof ExperimentalSessionCompactacionErrors]
+
+export type ExperimentalSessionCompactacionResponses = {
+  /**
+   * State of the current session compaction
+   */
+  200: CompactacionResponse
+}
+
+export type ExperimentalSessionCompactacionResponse =
+  ExperimentalSessionCompactacionResponses[keyof ExperimentalSessionCompactacionResponses]
 
 export type ExperimentalSessionObjetivoQuitarData = {
   body?: never
@@ -11347,6 +11425,10 @@ export type SessionPromptErrors = {
    * NotFoundError
    */
   404: NotFoundError
+  /**
+   * CompactionConflictError
+   */
+  409: CompactionConflictError
 }
 
 export type SessionPromptError = SessionPromptErrors[keyof SessionPromptErrors]
@@ -11484,6 +11566,8 @@ export type SessionAbortData = {
   query?: {
     directory?: string
     workspace?: string
+    turno?: string
+    motivo?: "persona" | "automatico"
   }
   url: "/session/{sessionID}/abort"
 }
@@ -11531,6 +11615,10 @@ export type SessionInitErrors = {
    * NotFoundError
    */
   404: NotFoundError
+  /**
+   * CompactionConflictError
+   */
+  409: CompactionConflictError
 }
 
 export type SessionInitError = SessionInitErrors[keyof SessionInitErrors]
@@ -11679,6 +11767,7 @@ export type SessionPromptAsyncData = {
     system?: string
     variant?: string
     parts: Array<TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput>
+    aviso?: AvisoTrabajo
   }
   path: {
     sessionID: string
@@ -11699,11 +11788,19 @@ export type SessionPromptAsyncErrors = {
    * NotFoundError
    */
   404: NotFoundError
+  /**
+   * CompactionConflictError
+   */
+  409: CompactionConflictError
 }
 
 export type SessionPromptAsyncError = SessionPromptAsyncErrors[keyof SessionPromptAsyncErrors]
 
 export type SessionPromptAsyncResponses = {
+  /**
+   * What was done with the background job notice
+   */
+  200: AvisoRespuesta
   /**
    * Prompt accepted
    */
@@ -11748,6 +11845,10 @@ export type SessionCommandErrors = {
    * NotFoundError
    */
   404: NotFoundError
+  /**
+   * CompactionConflictError
+   */
+  409: CompactionConflictError
 }
 
 export type SessionCommandError = SessionCommandErrors[keyof SessionCommandErrors]

@@ -15,8 +15,10 @@ import type {
   AuthRemoveResponses,
   AuthSetErrors,
   AuthSetResponses,
+  AvisoTrabajo,
   CommandListErrors,
   CommandListResponses,
+  CompactacionPayload,
   Config as Config3,
   ConfigGetErrors,
   ConfigGetResponses,
@@ -44,6 +46,8 @@ import type {
   ExperimentalResourceListResponses,
   ExperimentalSessionBackgroundErrors,
   ExperimentalSessionBackgroundResponses,
+  ExperimentalSessionCompactacionErrors,
+  ExperimentalSessionCompactacionResponses,
   ExperimentalSessionContextoFijoErrors,
   ExperimentalSessionContextoFijoResponses,
   ExperimentalSessionListErrors,
@@ -605,7 +609,7 @@ export class App extends HeyApiClient {
   /**
    * List agents
    *
-   * Get a list of all available AI agents in the OpenCode system.
+   * Get a list of all available AI agents in the Lazunox Motor system.
    */
   public agents<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -635,7 +639,7 @@ export class App extends HeyApiClient {
   /**
    * List skills
    *
-   * Get a list of all available skills in the OpenCode system.
+   * Get a list of all available skills in the Lazunox Motor system.
    */
   public skills<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -710,7 +714,7 @@ export class Capabilities extends HeyApiClient {
   /**
    * Get experimental capabilities
    *
-   * Get experimental features enabled on the OpenCode server.
+   * Get experimental features enabled on the Lazunox Motor server.
    */
   public get<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -814,7 +818,7 @@ export class Console extends HeyApiClient {
   /**
    * Switch active Console org
    *
-   * Persist a new active Console account/org selection for the current local OpenCode state.
+   * Persist a new active Console account/org selection for the current local Lazunox Motor state.
    */
   public switchOrg<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -1175,7 +1179,7 @@ export class Session extends HeyApiClient {
   /**
    * List sessions
    *
-   * Get a list of all OpenCode sessions across projects, sorted by most recently updated. Archived sessions are excluded by default.
+   * Get a list of all Lazunox Motor sessions across projects, sorted by most recently updated. Archived sessions are excluded by default.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -1287,6 +1291,49 @@ export class Session extends HeyApiClient {
       url: "/experimental/session/{sessionID}/trabajos",
       ...options,
       ...params,
+    })
+  }
+
+  /**
+   * Inspect, pause or resume session compaction
+   *
+   * Only estado can omit the marker messageID. enviar resumes a paused compaction and waits for the session to accept a new message. The client keeps the draft until finalizada.
+   */
+  public compactacion<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      compactacionPayload?: CompactacionPayload
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "compactacionPayload", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalSessionCompactacionResponses,
+      ExperimentalSessionCompactacionErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/compactacion",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 
@@ -1825,7 +1872,7 @@ export class Config extends HeyApiClient {
   /**
    * Get global configuration
    *
-   * Retrieve the current global OpenCode configuration settings and preferences.
+   * Retrieve the current global engine configuration.
    */
   public get<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
     return (options?.client ?? this.client).get<GlobalConfigGetResponses, GlobalConfigGetErrors, ThrowOnError>({
@@ -1837,7 +1884,7 @@ export class Config extends HeyApiClient {
   /**
    * Update global configuration
    *
-   * Update global OpenCode configuration settings and preferences.
+   * Update the global engine configuration.
    */
   public update<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -1863,7 +1910,7 @@ export class Global extends HeyApiClient {
   /**
    * Get health
    *
-   * Get health information about the OpenCode server.
+   * Get health information about the Lazunox Motor server.
    */
   public health<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
     return (options?.client ?? this.client).get<GlobalHealthResponses, GlobalHealthErrors, ThrowOnError>({
@@ -1875,7 +1922,7 @@ export class Global extends HeyApiClient {
   /**
    * Get global events
    *
-   * Subscribe to global events from the OpenCode system using server-sent events.
+   * Subscribe to global events from the motor using server-sent events.
    */
   public event<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
     return (options?.client ?? this.client).sse.get<GlobalEventResponses, GlobalEventErrors, ThrowOnError>({
@@ -1887,7 +1934,7 @@ export class Global extends HeyApiClient {
   /**
    * Dispose instance
    *
-   * Clean up and dispose all OpenCode instances, releasing all resources.
+   * Dispose all running engine instances and release their resources.
    */
   public dispose<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
     return (options?.client ?? this.client).post<GlobalDisposeResponses, GlobalDisposeErrors, ThrowOnError>({
@@ -1897,9 +1944,9 @@ export class Global extends HeyApiClient {
   }
 
   /**
-   * Upgrade opencode
+   * Request a Lazunox Motor update
    *
-   * Upgrade opencode to the specified version.
+   * Requests an engine update. The Lazunox application manages updates for bundled installations.
    */
   public upgrade<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -2044,7 +2091,7 @@ export class Config2 extends HeyApiClient {
   /**
    * Get configuration
    *
-   * Retrieve the current OpenCode configuration settings and preferences.
+   * Retrieve the current Lazunox Motor configuration settings and preferences.
    */
   public get<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -2074,7 +2121,7 @@ export class Config2 extends HeyApiClient {
   /**
    * Update configuration
    *
-   * Update OpenCode configuration settings and preferences.
+   * Update Lazunox Motor configuration settings and preferences.
    */
   public update<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -2552,7 +2599,7 @@ export class Instance extends HeyApiClient {
   /**
    * Dispose instance
    *
-   * Clean up and dispose the current OpenCode instance, releasing all resources.
+   * Clean up and dispose the current Lazunox Motor instance, releasing all resources.
    */
   public dispose<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -2584,7 +2631,7 @@ export class Path extends HeyApiClient {
   /**
    * Get paths
    *
-   * Retrieve the current working directory and related path information for the OpenCode instance.
+   * Retrieve the current working directory and related path information for the Lazunox Motor instance.
    */
   public get<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -2786,7 +2833,7 @@ export class Command extends HeyApiClient {
   /**
    * List commands
    *
-   * Get a list of all available commands in the OpenCode system.
+   * Get a list of all available commands in the Lazunox Motor system.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -3239,7 +3286,7 @@ export class Project extends HeyApiClient {
   /**
    * List all projects
    *
-   * Get a list of projects that have been opened with OpenCode.
+   * Get a list of projects that have been opened with Lazunox Motor.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -3269,7 +3316,7 @@ export class Project extends HeyApiClient {
   /**
    * Get current project
    *
-   * Retrieve the currently active project that OpenCode is working with.
+   * Retrieve the currently active project that Lazunox Motor is working with.
    */
   public current<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -3436,7 +3483,7 @@ export class Pty extends HeyApiClient {
   /**
    * List PTY sessions
    *
-   * Get a list of all active pseudo-terminal (PTY) sessions managed by OpenCode.
+   * Get a list of all active pseudo-terminal (PTY) sessions managed by Lazunox Motor.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -4214,7 +4261,7 @@ export class Session2 extends HeyApiClient {
   /**
    * List sessions
    *
-   * Get a list of all OpenCode sessions, sorted by most recently updated.
+   * Get a list of all Lazunox Motor sessions, sorted by most recently updated.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -4256,7 +4303,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Create session
    *
-   * Create a new OpenCode session for interacting with AI assistants and managing conversations.
+   * Create a new Lazunox Motor session for interacting with AI assistants and managing conversations.
    */
   public create<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -4375,7 +4422,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Get session
    *
-   * Retrieve detailed information about a specific OpenCode session.
+   * Retrieve detailed information about a specific Lazunox Motor session.
    */
   public get<ThrowOnError extends boolean = false>(
     parameters: {
@@ -4802,6 +4849,8 @@ export class Session2 extends HeyApiClient {
       sessionID: string
       directory?: string
       workspace?: string
+      turno?: string
+      motivo?: "persona" | "automatico"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4813,6 +4862,8 @@ export class Session2 extends HeyApiClient {
             { in: "path", key: "sessionID" },
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "turno" },
+            { in: "query", key: "motivo" },
           ],
         },
       ],
@@ -5000,6 +5051,7 @@ export class Session2 extends HeyApiClient {
       system?: string
       variant?: string
       parts?: Array<TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput>
+      aviso?: AvisoTrabajo
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -5020,6 +5072,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "system" },
             { in: "body", key: "variant" },
             { in: "body", key: "parts" },
+            { in: "body", key: "aviso" },
           ],
         },
       ],
