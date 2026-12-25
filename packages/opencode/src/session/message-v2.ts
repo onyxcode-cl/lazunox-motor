@@ -315,7 +315,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       }
       for (const part of msg.parts) {
         // User message parts should never be empty
-        if (part.type === "text" && !part.ignored && part.text !== "")
+        if (part.type === "text" && !part.ignored && PedidoPendiente.enviado(part) !== "")
           userMessage.parts.push({
             type: "text",
             text: PedidoPendiente.enviado(part),
