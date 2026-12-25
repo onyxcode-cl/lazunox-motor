@@ -37,6 +37,8 @@ import {
   ListQuery,
   MessagesQuery,
   PermissionResponsePayload,
+  AbortQuery,
+  PromptAsyncPayload,
   PromptPayload,
   RevertPayload,
   ShellPayload,
@@ -271,8 +273,13 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* fork({ params: ctx.params, payload })
     })
 
-    const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
-      yield* promptSvc.cancel(ctx.params.sessionID)
+    const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: {
+      params: { sessionID: SessionID }
+      query: typeof AbortQuery.Type
+    }) {
+      const motivo = ctx.query.motivo ?? "persona"
+      if (ctx.query.turno) return yield* promptSvc.cancelarTurno(ctx.params.sessionID, ctx.query.turno, motivo)
+      yield* promptSvc.cancel(ctx.params.sessionID, motivo)
       return true
     })
 
@@ -389,12 +396,29 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       })
     })
 
+    const avisar = Effect.fn("SessionHttpApi.avisar")(function* (
+      sessionID: SessionID,
+      payload: typeof PromptPayload.Type,
+      aviso: typeof SessionPrompt.Aviso.Type,
+    ) {
+      const parts = payload.parts.filter((part) => part.type === "text")
+      if (parts.length === 0 || parts.length !== payload.parts.length) return yield* new HttpApiError.BadRequest({})
+      yield* requireSession(sessionID)
+      if ((yield* pausas.control(sessionID, { accion: "estado" })).estado !== "inactiva")
+        return { estado: "espera" as const, motivo: "ocupada" as const }
+      return yield* promptSvc
+        .avisar({ ...payload, sessionID, parts, aviso })
+        .pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+    })
+
     const promptAsync = Effect.fn("SessionHttpApi.promptAsync")(function* (ctx: {
       params: { sessionID: SessionID }
-      payload: typeof PromptPayload.Type
+      payload: typeof PromptAsyncPayload.Type
     }) {
+      const { aviso, ...payload } = ctx.payload
+      if (aviso) return yield* avisar(ctx.params.sessionID, payload, aviso)
       yield* admitirMensaje(ctx.params.sessionID)
-      yield* promptSvc.prompt({ ...ctx.payload, sessionID: ctx.params.sessionID }).pipe(
+      yield* promptSvc.prompt({ ...payload, sessionID: ctx.params.sessionID }).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             yield* Effect.logError("prompt_async failed", { sessionID: ctx.params.sessionID, cause })

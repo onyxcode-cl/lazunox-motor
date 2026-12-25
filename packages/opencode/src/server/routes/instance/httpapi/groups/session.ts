@@ -118,6 +118,21 @@ export const SummarizePayload = Schema.Struct({
   upTo: Schema.optional(MessageID),
 })
 export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput.fields, ["sessionID"]))
+export const PromptAsyncPayload = Schema.Struct({
+  ...PromptPayload.fields,
+  aviso: Schema.optional(SessionPrompt.Aviso).annotate({
+    description: "Notice of a finished background job. The engine decides whether it starts a turn, stays as a note or must wait.",
+  }),
+})
+export const AbortQuery = Schema.Struct({
+  ...WorkspaceRoutingQueryFields,
+  turno: Schema.optional(MessageID).annotate({
+    description: "Only abort if the turn opened by this user message is still the current one. Returns false otherwise.",
+  }),
+  motivo: Schema.optional(Schema.Literals(["persona", "automatico"])).annotate({
+    description: "Who stops the session. An automatic stop is not recorded as a decision of the person. Defaults to persona.",
+  }),
+})
 export const CommandPayload = Schema.Struct(Struct.omit(SessionPrompt.CommandInput.fields, ["sessionID"]))
 export const ShellPayload = Schema.Struct(Struct.omit(SessionPrompt.ShellInput.fields, ["sessionID"]))
 export const RevertPayload = Schema.Struct(Struct.omit(SessionRevert.RevertInput.fields, ["sessionID"]))
@@ -316,7 +331,7 @@ export const SessionApi = HttpApi.make("session")
         ),
         HttpApiEndpoint.post("abort", SessionPaths.abort, {
           params: { sessionID: SessionID },
-          query: WorkspaceRoutingQuery,
+          query: AbortQuery,
           success: described(Schema.Boolean, "Aborted session"),
           error: HttpApiError.BadRequest,
         }).annotateMerge(
@@ -393,8 +408,11 @@ export const SessionApi = HttpApi.make("session")
         HttpApiEndpoint.post("promptAsync", SessionPaths.promptAsync, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
-          payload: PromptPayload,
-          success: described(HttpApiSchema.NoContent, "Prompt accepted"),
+          payload: PromptAsyncPayload,
+          success: [
+            described(HttpApiSchema.NoContent, "Prompt accepted"),
+            described(SessionPrompt.AvisoRespuesta, "What was done with the background job notice"),
+          ],
           error: [HttpApiError.BadRequest, ApiNotFoundError, CompactionConflictError],
         }).annotateMerge(
           OpenApi.annotations({

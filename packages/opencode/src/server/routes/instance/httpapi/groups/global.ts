@@ -12,7 +12,13 @@ import { described } from "./metadata"
 const GlobalHealth = Schema.Struct({
   healthy: Schema.Literal(true),
   version: Schema.String,
+  capacidades: Schema.optional(Schema.Array(Schema.String)).annotate({
+    description: "Lazunox extensions this engine supports. A client must check them before sending the fields that depend on them.",
+  }),
 })
+
+/** `aviso` en `prompt_async`, y `turno` y `motivo` en `abort`. Un motor anterior los ignoraría y abriría un turno o detendría la sesión. */
+export const CAPACIDADES = ["aviso-turno"]
 
 const SyncEventSchemas = EventManifest.Latest.values()
   .flatMap((definition) => {

@@ -13,6 +13,11 @@ export interface Runner<A, E = never> {
   readonly stop: () => void
   /** Like `cancel`, but leaves alone the work that started after the last `stop`. */
   readonly cancelStopped: Effect.Effect<void>
+  /**
+   * Like `cancel`, but only if `check` still holds. It runs under the lock, so the work it looks at cannot end or give way to another in
+   * between. Returns whether anything was interrupted.
+   */
+  readonly cancelIf: (check: Effect.Effect<boolean>) => Effect.Effect<boolean>
   /** The current run has read these requests, so it does not owe them another run. */
   readonly seen: (ids: Iterable<string>) => void
 }
@@ -243,13 +248,11 @@ export const make = <A, E = never>(
     return { _tag: "Running", run } as const
   })
 
-  const interrupt = (onlyStopped: boolean) =>
+  const interrupt = (allowed: (st: Exclude<State<A, E>, { readonly _tag: "Idle" }>) => Effect.Effect<boolean>) =>
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
-        if (st._tag === "Idle") return [Effect.void, st] as const
-        if (onlyStopped && (st._tag === "Running" ? st.run : st.shell).stops === stops)
-          return [Effect.void, st] as const
+        if (st._tag === "Idle" || !(yield* allowed(st))) return [Effect.succeed(false), st] as const
         if (st._tag === "Running") {
           const late = st.run.next
           const following = yield* relay(late, st.run.fiber)
@@ -259,6 +262,7 @@ export const make = <A, E = never>(
               yield* Deferred.fail(st.run.done, new Cancelled())
               if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
               yield* idleIfCurrent()
+              return true
             }),
             following,
           ] as const
@@ -270,6 +274,7 @@ export const make = <A, E = never>(
             yield* stopShell(st.shell)
             if (late && following._tag === "Idle") yield* Deferred.fail(late.done, new Cancelled())
             yield* idleIfCurrent()
+            return true
           }),
           following,
         ] as const
@@ -296,8 +301,11 @@ export const make = <A, E = never>(
     },
     ensureRunning,
     startShell,
-    cancel: interrupt(false),
-    cancelStopped: interrupt(true),
+    cancel: interrupt(() => Effect.succeed(true)).pipe(Effect.asVoid),
+    cancelStopped: interrupt((st) =>
+      Effect.sync(() => (st._tag === "Running" ? st.run : st.shell).stops !== stops),
+    ).pipe(Effect.asVoid),
+    cancelIf: (check) => interrupt(() => check),
   }
 }
 

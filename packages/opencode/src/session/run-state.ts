@@ -10,7 +10,10 @@ import { SessionStatus } from "./status"
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
-  readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
+  /** `alDetener` corre en cuanto la parada cuenta y antes de interrumpir nada. */
+  readonly cancel: (sessionID: SessionID, alDetener?: Effect.Effect<void>) => Effect.Effect<void>
+  /** Interrumpe lo que esté en marcha solo si `vigente` lo confirma en ese mismo instante. No detiene los pedidos que esperan. */
+  readonly cancelIf: (sessionID: SessionID, vigente: Effect.Effect<boolean>) => Effect.Effect<boolean>
   readonly interruptRetry: (sessionID: SessionID) => Effect.Effect<void>
   readonly ensureRunning: (
     sessionID: SessionID,
@@ -82,10 +85,14 @@ const layer = Layer.effect(
       if (existing?.busy) yield* busyError(sessionID)
     })
 
-    const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID) {
+    const cancel = Effect.fn("SessionRunState.cancel")(function* (
+      sessionID: SessionID,
+      alDetener?: Effect.Effect<void>,
+    ) {
       const data = yield* InstanceState.get(state)
       // Primero la marca: lo pedido hasta aquí queda detenido aunque cancelar los trabajos de fondo tarde.
       data.runners.get(sessionID)?.stop()
+      if (alDetener) yield* alDetener
       yield* cancelBackgroundJobs(background, sessionID)
       const existing = data.runners.get(sessionID)
       if (!existing?.busy) {
@@ -93,6 +100,14 @@ const layer = Layer.effect(
         return
       }
       yield* existing.cancelStopped
+    })
+
+    const cancelIf = Effect.fn("SessionRunState.cancelIf")(function* (
+      sessionID: SessionID,
+      vigente: Effect.Effect<boolean>,
+    ) {
+      const data = yield* InstanceState.get(state)
+      return (yield* data.runners.get(sessionID)?.cancelIf(vigente) ?? Effect.succeed(false))
     })
 
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
@@ -135,7 +150,7 @@ const layer = Layer.effect(
         .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
     })
 
-    return Service.of({ assertNotBusy, cancel, interruptRetry, ensureRunning, stops, seen, startShell })
+    return Service.of({ assertNotBusy, cancel, cancelIf, interruptRetry, ensureRunning, stops, seen, startShell })
   }),
 )
 
