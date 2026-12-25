@@ -25,6 +25,10 @@ export interface Interface {
   ) => Effect.Effect<Runner.Request["stops"]>
   /** El turno en curso ya leyó estos pedidos. */
   readonly seen: (sessionID: SessionID, ids: Iterable<string>) => Effect.Effect<void>
+  /** Un pedido recién guardado cuenta como pendiente aunque aún no haya pedido su vuelta. */
+  readonly register: (sessionID: SessionID, request: Runner.Request) => Effect.Effect<void>
+  /** Pedidos posteriores al último Detener cuya vuelta aún no terminó. */
+  readonly pending: (sessionID: SessionID) => Effect.Effect<string[]>
   readonly startShell: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -116,6 +120,15 @@ const layer = Layer.effect(
       data.runners.get(sessionID)?.seen(ids)
     })
 
+    const register = Effect.fnUntraced(function* (sessionID: SessionID, request: Runner.Request) {
+      const data = yield* InstanceState.get(state)
+      data.runners.get(sessionID)?.register(request)
+    })
+
+    const pending = Effect.fnUntraced(function* (sessionID: SessionID) {
+      return (yield* InstanceState.get(state)).runners.get(sessionID)?.pending ?? []
+    })
+
     const interruptRetry = Effect.fn("SessionRunState.interruptRetry")(function* (sessionID: SessionID) {
       const data = yield* InstanceState.get(state)
       const existing = data.runners.get(sessionID)
@@ -135,7 +148,7 @@ const layer = Layer.effect(
         .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
     })
 
-    return Service.of({ assertNotBusy, cancel, interruptRetry, ensureRunning, stops, seen, startShell })
+    return Service.of({ assertNotBusy, cancel, interruptRetry, ensureRunning, stops, seen, register, pending, startShell })
   }),
 )
 

@@ -246,4 +246,72 @@ describe("Runner requests", () => {
       }
     }),
   )
+
+  it.live(
+    "whoever was being served when the wait is cancelled gets the result of the run that replaces it",
+    Effect.gen(function* () {
+      const s = yield* setup
+      yield* Deferred.succeed(s.release, undefined)
+      const ready = yield* Deferred.make<void>()
+      const cleaning = yield* Deferred.make<void>()
+      const cleaned = yield* Deferred.make<void>()
+      const order: string[] = []
+      let waits = true
+      const work = Effect.suspend(() => {
+        order.push("start")
+        if (!waits) return s.work
+        waits = false
+        return Deferred.succeed(ready, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() =>
+            Deferred.succeed(cleaning, undefined).pipe(
+              Effect.andThen(Deferred.await(cleaned)),
+              Effect.andThen(Effect.sync(() => void order.push("clean"))),
+            ),
+          ),
+        )
+      })
+      s.saved.push("a")
+      const first = yield* s.runner.ensureRunning(work, { id: "a", stops: 0 }).pipe(Effect.forkChild)
+      yield* Deferred.await(ready)
+      expect(s.runner.pending).toEqual(["a"])
+      s.saved.push("b")
+      s.runner.register({ id: "b", stops: 0 })
+      const cancels = [yield* s.runner.cancel.pipe(Effect.forkChild)]
+      yield* Deferred.await(cleaning)
+      const second = yield* s.runner.ensureRunning(work, { id: "b", stops: 0 }).pipe(Effect.forkChild)
+      // A second cancellation cannot start the new run before the first one has cleaned up.
+      cancels.push(yield* s.runner.cancel.pipe(Effect.forkChild))
+      yield* yields(50)
+      expect(order).toEqual(["start"])
+      yield* Deferred.succeed(cleaned, undefined)
+      yield* Effect.forEach(cancels, Fiber.join)
+      expect(yield* Fiber.join(first)).toBe("run 1")
+      expect(yield* Fiber.join(second)).toBe("run 1")
+      expect(order).toEqual(["start", "clean", "start"])
+      expect(s.runner.pending).toEqual([])
+      expect(s.log).toEqual(["run 1", "idle"])
+    }),
+  )
+
+  it.live(
+    "a stop ends every wait, also for work that was already replaced",
+    Effect.gen(function* () {
+      const s = yield* setup
+      const ready = yield* Deferred.make<void>()
+      const work = Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+      const first = yield* s.runner.ensureRunning(work, { id: "a", stops: 0 }).pipe(Effect.forkChild)
+      yield* Deferred.await(ready)
+      yield* s.runner.cancel
+      expect(s.runner.busy).toBe(true)
+      s.runner.stop()
+      expect(s.runner.pending).toEqual([])
+      yield* s.runner.cancelStopped
+      expect(yield* Fiber.join(first)).toBe("interrupted")
+      expect(s.runner.busy).toBe(false)
+      // Saved before the stop, registered after it.
+      s.runner.register({ id: "b", stops: 0 })
+      expect(s.runner.pending).toEqual([])
+    }),
+  )
 })

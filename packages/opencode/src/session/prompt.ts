@@ -67,6 +67,7 @@ import { CierreTurno } from "./cierre-turno"
 import { Bucles } from "./bucles"
 import { proximaEntrada } from "./proxima-entrada"
 import { Continuidad } from "./continuidad"
+import { PedidosJuntos } from "./pedidos-juntos"
 import { SoloGratis } from "./solo-gratis"
 import { Afirmaciones } from "./afirmaciones"
 import { ComprobacionCambio } from "./comprobacion-cambio"
@@ -1214,6 +1215,9 @@ const layer = Layer.effect(
         Objetivo.personaEscribio(String(input.sessionID), MessageID.ascending())
       yield* revert.cleanup(session)
       const message = yield* createUserMessage(input, session)
+      const real = input.parts.some((part) => !(part.type === "text" && part.synthetic === true))
+      const request = { id: real && input.noReply !== true ? message.info.id : undefined, stops }
+      yield* state.register(input.sessionID, request)
       // Lazunox: tras «restaurar solo el código» el modelo recibe UNA vez la lista de archivos que cambiaron de estado.
       const notaRebobinar = yield* revert.consumirNota(input.sessionID)
       if (notaRebobinar) {
@@ -1240,15 +1244,20 @@ const layer = Layer.effect(
       }
 
       if (input.noReply === true) return message
-      const real = input.parts.some((part) => !(part.type === "text" && part.synthetic === true))
       if (real) yield* state.interruptRetry(input.sessionID)
-      return yield* state.ensureRunning(
+      const result = yield* state.ensureRunning(
         input.sessionID,
         lastAssistant(input.sessionID),
         runLoop(input.sessionID),
         // Lazunox: solo un pedido real obliga a otra vuelta si el turno en curso ya no llega a leerlo.
-        { id: real ? message.info.id : undefined, stops },
+        request,
       )
+      if (!real || (result.info.role === "assistant" && result.info.parentID === message.info.id)) return result
+      // Lazunox: el turno pudo seguir con otros pedidos. Cada quien recibe la respuesta que cubre el suyo.
+      const recientes = yield* MessageV2.stream(input.sessionID, (msg) => msg.info.id === message.info.id).pipe(
+        Effect.provideService(Database.Service, database),
+      )
+      return PedidosJuntos.respuesta(recientes.toReversed(), message.info.id) ?? result
     })
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -1919,8 +1928,8 @@ const layer = Layer.effect(
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
-          let msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
-            Effect.provideService(Database.Service, database),
+          let msgs = PedidosJuntos.ordenar(
+            yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)),
           )
 
           const paso = CierreTurno.antesDelPaso(msgs, closeTodo)
@@ -1965,7 +1974,6 @@ const layer = Layer.effect(
               break
             }
           }
-          yield* state.seen(sessionID, msgs.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : [])))
           const freeOnly = SoloGratis.activo(msgs, lastUser.id)
           // Adaptado de OpenCode v2.6.7, packages/core/src/session/runner/llm.ts (MIT): lo que la persona pide a mitad del trabajo trae sus
           // propios pasos.
@@ -2043,6 +2051,19 @@ const layer = Layer.effect(
             closeTodo &&
             Permission.disabled(["todowrite"], Permission.efectivo({ agent, session, directory: ctx.directory })).has("todowrite")
           ) break
+          const pedidoActual = msgs.findLast((m) => m.info.id === lastUser.id)
+          const juntos =
+            pedidoActual &&
+            PedidosJuntos.aviso(
+              PedidosJuntos.sinContestar(msgs, yield* state.pending(sessionID), lastUser.id),
+              pedidoActual,
+            )
+          if (juntos && !closeTodo)
+            pedidoActual.parts.push(
+              yield* sessions.updatePart({ id: PartID.ascending(), messageID: lastUser.id, sessionID, ...juntos }),
+            )
+          // Ya nada impide preguntar al modelo: antes de aquí, un pedido tardío que el turno no llegue a enviar conserva su vuelta.
+          yield* state.seen(sessionID, msgs.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : [])))
           // Si el resumen dejó fuera el pedido, recuperarlo una vez por bucle. Nunca guardarlo en el resumen.
           const visible = msgs.findLast(Continuidad.pedidoReal)
           if (visible) origen = undefined
