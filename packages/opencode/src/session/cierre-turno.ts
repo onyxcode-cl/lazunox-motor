@@ -1,7 +1,9 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Bucles } from "./bucles"
 import { MessageV2 } from "./message-v2"
 import { SessionReminders } from "./reminders"
-import { activo, errorRacha, MAX_RACHA, racha } from "./salida-cortada"
+import { RespuestaVacia } from "./respuesta-vacia"
+import { activo, cuenta, ERROR_ENTREGAS, errorRacha, MARCA, MAX_ENTREGAS, MAX_RACHA, racha } from "./salida-cortada"
 import type { Session } from "./session"
 
 /** Decide sobre la historia ya compactada. El bucle conserva los efectos, incluidos los avisos y la publicación de errores. */
@@ -18,6 +20,9 @@ export function antesDelPaso(msgs: SessionV1.WithParts[], closeTodo: boolean, en
       assistant,
       mensaje: sinLlamada(msgs.at(-1)) ? ERROR_SIN_LLAMADA : ERROR_SIN_CIERRE,
     } as const
+  // Un cierre vacío lo decide `despuesDelBucle`, que sabe si hubo un rechazo o si solo se reabrió un turno ya terminado.
+  const parado = clase(msgs.at(-1), env) === "vacia" ? undefined : sinAvance(msgs, env)
+  if (assistant && !assistant.error && parado) return { accion: "error-racha", assistant, mensaje: parado } as const
 
   // Un resumen que se cerró sin contenido no termina el turno: su compactación sigue pendiente.
   if (
@@ -73,19 +78,91 @@ export function avisoSinLlamada(msgs: SessionV1.WithParts[]) {
 }
 
 function sinCierre(msgs: SessionV1.WithParts[], pedido: SessionV1.User["id"]) {
-  const otro = msgs.findLastIndex(
-    ({ info, parts }) =>
-      info.role !== "assistant" ||
-      info.parentID !== pedido ||
-      info.error ||
-      info.summary ||
-      finalizo(info.finish) ||
-      parts.some(
-        (part) =>
-          part.type === "tool" && (info.finish === "tool-calls" || (part.tool !== "invalid" && !interrumpida(part))),
-      ),
-  )
+  const otro = msgs.findLastIndex((msg) => {
+    if (msg.info.role !== "assistant" || msg.info.parentID !== pedido) return true
+    const tipo = clase(msg)
+    return tipo !== "anuncio" && tipo !== "abierta"
+  })
   return msgs.length - 1 - otro
+}
+
+/** Cómo se llama en el error cada respuesta que no trajo nada: una y varias. */
+const CLASES = {
+  vacia: ["vacía", "vacías"],
+  cortada: ["cortada por el límite de salida", "cortadas por el límite de salida"],
+  anuncio: ["que anunció una herramienta sin pedirla", "que anunciaron una herramienta sin pedirla"],
+  abierta: ["que el proveedor no terminó", "que el proveedor no terminó"],
+} as const
+
+/** Una respuesta «cortada» puede traer algo nuevo. Las demás clases nunca hacen avanzar el pedido. */
+function clase(msg?: SessionV1.WithParts, env?: NodeJS.ProcessEnv): keyof typeof CLASES | undefined {
+  if (msg?.info.role !== "assistant" || msg.info.error || msg.info.summary) return
+  if (RespuestaVacia.isEmpty(msg)) return "vacia"
+  if (sinLlamada(msg)) return "anuncio"
+  if (msg.info.finish === "length") return activo(env) ? "cortada" : undefined
+  if (msg.info.finish === "tool-calls" || finalizo(msg.info.finish)) return
+  return msg.parts.some((part) => part.type === "tool" && part.tool !== "invalid" && !interrumpida(part))
+    ? undefined
+    : "abierta"
+}
+
+/** El aviso que pide seguir tras una respuesta vacía o cortada. El motor puede haberle añadido otras notas suyas. */
+const avisoPropio = (msg: SessionV1.WithParts) =>
+  msg.info.role === "user" &&
+  msg.parts.every((part) => part.type === "text" && part.synthetic) &&
+  msg.parts.some((part) => part.type === "text" && (part.metadata?.[MARCA] ?? part.metadata?.[RespuestaVacia.MARCA]))
+
+/**
+ * Por qué hay que dejar de insistir, o nada si se puede seguir. Un solo tope para todas las clases de respuesta que no traen nada, vengan
+ * seguidas, mezcladas o entre acciones repetidas: solo un avance real (`avance` en salida-cortada) empieza la cuenta de nuevo. Repetir una
+ * acción con el mismo resultado no suma, porque tiene su propio tope en `Bucles`, pero tampoco la borra.
+ */
+export function sinAvance(msgs: readonly SessionV1.WithParts[], env?: NodeJS.ProcessEnv) {
+  const pedido = msgs.slice(msgs.findLastIndex((msg) => msg.info.role === "user" && !avisoPropio(msg)) + 1)
+  // Casi siempre basta con esto. Comparar resultados obliga a recorrer todo el pedido.
+  if (!clase(pedido.at(-1), env) || pedido.filter((msg) => clase(msg, env)).length < MAX_RACHA) return
+  const { nada, entregas } = cuenta(pedido, avisoPropio, (msg, nuevo) => {
+    const tipo = clase(msg, env)
+    if (tipo && (tipo !== "cortada" || !nuevo)) return "nada"
+    if (tipo && nuevo === "texto") return "entrega"
+    const espera = msg.parts.some((p) => p.type === "tool" && p.state.status === "completed" && Bucles.espera(p))
+    // Un error o un resumen ya empiezan otra cuenta.
+    const aparte = msg.info.role === "assistant" && (msg.info.error || msg.info.summary)
+    return nuevo || espera || aparte ? "avance" : "igual"
+  })
+  if (nada.length >= MAX_RACHA) {
+    const tipos = nada.flatMap((msg) => clase(msg, env) ?? [])
+    const detalle = [...new Set(tipos)].map((tipo) => {
+      const veces = tipos.filter((otro) => otro === tipo).length
+      return `${veces} ${CLASES[tipo][veces === 1 ? 0 : 1]}`
+    })
+    return (
+      `El modelo dio ${nada.length} respuestas sin avanzar: ${new Intl.ListFormat("es").format(detalle)}. ` +
+      "Lo hecho hasta aquí está guardado. Pide que continúe o prueba con otro modelo."
+    )
+  }
+  if (entregas >= MAX_ENTREGAS) return ERROR_ENTREGAS
+}
+
+/**
+ * El historial sin las respuestas que no traían nada ni los avisos que las siguieron, para que `Bucles` vea seguidas las acciones que lo son.
+ * Lo que respondió a un aviso vuelve a colgar del pedido.
+ */
+export function sinHuecos(msgs: SessionV1.WithParts[]) {
+  const padres = new Map<SessionV1.User["id"], SessionV1.User["id"]>()
+  return msgs.flatMap((msg, i) => {
+    if (msg.info.role === "user") {
+      const previo = avisoPropio(msg) ? msgs.slice(0, i).findLast((otro) => otro.info.role === "user") : undefined
+      if (!previo) return [msg]
+      padres.set(msg.info.id, padres.get(previo.info.id) ?? previo.info.id)
+      return []
+    }
+    const tipo = clase(msg)
+    const trae = msg.parts.some((p) => p.type === "tool" || (tipo === "cortada" && p.type === "text" && p.text.trim()))
+    if (tipo && !trae) return []
+    const parentID = padres.get(msg.info.parentID)
+    return parentID ? [{ ...msg, info: { ...msg.info, parentID } }] : [msg]
+  })
 }
 
 export function finalizo(finish?: string) {

@@ -61,7 +61,8 @@ type MensajeMinimo = {
     type: string
     text?: string
     tool?: string
-    state?: { status: string; input?: unknown }
+    files?: readonly string[]
+    state?: { status: string; input?: unknown; output?: string; error?: string; metadata?: Record<string, unknown> }
     metadata?: Record<string, unknown>
   }>
 }
@@ -69,18 +70,32 @@ type MensajeMinimo = {
 /** Con menos letras que estas no hay una entrega: es un arranque suelto. */
 const MIN_TEXTO = 12
 
-/** Qué deja de nuevo una respuesta frente a lo ya `visto` en este pedido. Lo apunta para las siguientes. */
-function avance(parts: MensajeMinimo["parts"], visto: Set<string>) {
+/**
+ * Qué deja de nuevo una respuesta frente a lo ya `visto` en este pedido. Lo apunta para las siguientes. Es la única definición de avance:
+ * una herramienta que termina con un resultado nuevo, un archivo, un cambio en la carpeta o texto nuevo. En una respuesta cortada se pide
+ * más: la llamada entera tiene que ser nueva y salir bien, porque un error suele ser el propio corte.
+ */
+function avance({ info, parts }: MensajeMinimo, visto: Set<string>) {
+  const cortada = info.finish === "length"
   const herramientas = parts.filter((p) => p.type === "tool")
-  if (herramientas.length) {
-    // Repetir una llamada no avanza, y lo que se diga junto a una llamada cortada tampoco.
-    const nuevas = herramientas
-      .filter((p) => p.tool !== "invalid" && p.state?.status === "completed")
-      .map((p) => JSON.stringify([p.tool, p.state?.input]))
-      .filter((x) => !visto.has(x))
-    nuevas.forEach((x) => visto.add(x))
-    return nuevas.length ? "herramienta" : undefined
-  }
+  // Repetir una llamada no avanza, y lo que se diga junto a ella tampoco.
+  const utiles = herramientas
+    .filter(
+      (p) =>
+        p.tool !== "invalid" &&
+        (p.state?.status === "completed" ||
+          (!cortada && p.state?.status === "error" && !p.state.metadata?.interrupted)),
+    )
+    .map((p) => {
+      const accion = JSON.stringify([p.tool, p.state?.input])
+      const resultado = JSON.stringify([accion, p.state?.output ?? p.state?.error])
+      const nueva = !visto.has(cortada ? accion : resultado)
+      visto.add(accion).add(resultado)
+      return nueva
+    })
+  if (utiles.includes(true)) return "herramienta"
+  if (!cortada && parts.some((p) => p.type === "file" || (p.type === "patch" && p.files?.length))) return "herramienta"
+  if (herramientas.length) return
   const lineas = parts
     .filter((p) => p.type === "text" && !Object.keys(p.metadata ?? {}).some((k) => k.startsWith("lazunox_")))
     .flatMap((p) => (p.text ?? "").split("\n"))
@@ -93,41 +108,56 @@ function avance(parts: MensajeMinimo["parts"], visto: Set<string>) {
   return largo(nuevas) >= MIN_TEXTO && largo(nuevas) * 2 >= largo(lineas) ? "texto" : undefined
 }
 
-function cuenta(msgs: ReadonlyArray<MensajeMinimo>) {
-  let sinAvance = 0
+/** Un mensaje que solo trae el aviso de seguir tras un corte. */
+const esAviso = (m: MensajeMinimo) =>
+  m.info.role === "user" &&
+  m.parts.length > 0 &&
+  m.parts.every((p) => p.type === "text" && (p.metadata?.[MARCA] !== undefined || VistazoCarpeta.es(p)))
+
+/**
+ * Recorre el pedido actual y junta las respuestas que no aportaron `nada` desde el último avance, más las cortadas que siguen sin una
+ * herramienta (`entregas`). `efecto` decide qué hace cada respuesta con la cuenta: «igual» ni suma ni la borra.
+ */
+export function cuenta<M extends MensajeMinimo>(
+  msgs: readonly M[],
+  aviso: (m: M) => boolean,
+  efecto: (m: M, nuevo: ReturnType<typeof avance>) => "avance" | "entrega" | "nada" | "igual",
+) {
+  let nada: M[] = []
   let entregas = 0
   let visto = new Set<string>()
   for (const m of msgs) {
     if (m.info.role !== "assistant") {
-      const propio =
-        m.info.role === "user" &&
-        m.parts.length > 0 &&
-        m.parts.every((p) => p.type === "text" && (p.metadata?.[MARCA] !== undefined || VistazoCarpeta.es(p)))
-      if (propio) continue
-      sinAvance = entregas = 0
+      if (aviso(m)) continue
+      nada = []
+      entregas = 0
       visto = new Set()
       continue
     }
-    const nuevo = avance(m.parts, visto)
-    if (m.info.finish !== "length" || nuevo === "herramienta") {
-      sinAvance = entregas = 0
-      continue
-    }
-    entregas++
-    sinAvance = nuevo ? 0 : sinAvance + 1
+    const resultado = efecto(m, avance(m, visto))
+    if (resultado === "igual") continue
+    nada = resultado === "nada" ? [...nada, m] : []
+    if (resultado === "avance") entregas = 0
+    if (resultado !== "avance" && m.info.finish === "length") entregas++
   }
-  return { sinAvance, entregas }
+  return { nada, entregas }
 }
+
+const cortes = (msgs: readonly MensajeMinimo[]) =>
+  cuenta(msgs, esAviso, (m, nuevo) => {
+    if (m.info.finish !== "length" || nuevo === "herramienta") return "avance"
+    return nuevo ? "entrega" : "nada"
+  })
 
 /**
  * Respuestas seguidas del asistente cortadas por longitud y sin nada nuevo, contando desde la última. La interrumpen otro tipo de cierre, un
  * mensaje de la persona o un avance; los avisos sintéticos propios (con `MARCA`) no. Al llegar al tope de entregas también vale `MAX_RACHA`.
  */
 export function racha(msgs: ReadonlyArray<MensajeMinimo>): number {
-  const { sinAvance, entregas } = cuenta(msgs)
-  return entregas >= MAX_ENTREGAS ? MAX_RACHA : sinAvance
+  const { nada, entregas } = cortes(msgs)
+  return entregas >= MAX_ENTREGAS ? MAX_RACHA : nada.length
 }
 
 export function errorRacha(msgs: ReadonlyArray<MensajeMinimo>): string {
-  return cuenta(msgs).sinAvance >= MAX_RACHA ? ERROR_RACHA : ERROR_ENTREGAS
+  return cortes(msgs).nada.length >= MAX_RACHA ? ERROR_RACHA : ERROR_ENTREGAS
 }

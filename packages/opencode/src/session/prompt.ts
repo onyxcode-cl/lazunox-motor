@@ -1660,13 +1660,14 @@ const layer = Layer.effect(
       ) {
         const agent = yield* agents.get(lastUser.agent)
         const sinPasos = ComprobacionCambio.pasosDados(historial) >= (agent?.steps ?? Infinity)
-        if (!sinPasos && !RespuestaVacia.exhausted(intentos)) {
+        const parado = RespuestaVacia.exhausted(intentos) ? RespuestaVacia.ERROR : CierreTurno.sinAvance(intentos)
+        if (!sinPasos && !parado) {
           if (yield* esUltimoPedido(lastUser))
             yield* mensajeSintetico(sessionID, lastUser, RespuestaVacia.AVISO, { [RespuestaVacia.MARCA]: "aviso" })
           return { seguir: true, ganchos }
         }
         asistente.error = new NamedError.Unknown({
-          message: sinPasos ? RespuestaVacia.ERROR_SIN_PASOS : RespuestaVacia.ERROR,
+          message: sinPasos || !parado ? RespuestaVacia.ERROR_SIN_PASOS : parado,
         }).toObject()
         yield* sessions.updateMessage(asistente)
         yield* events.publish(Session.Event.Error, { sessionID, error: asistente.error })
@@ -1883,9 +1884,10 @@ const layer = Layer.effect(
           }
 
           const { user: lastUser, finished: lastFinished, tasks } = paso
-          const atasco = Bucles.atascado(msgs)
+          const acciones = CierreTurno.sinHuecos(msgs)
+          const atasco = Bucles.atascado(acciones)
             ? Bucles.ERROR_ATASCADO
-            : Bucles.insiste(msgs)
+            : Bucles.insiste(acciones)
               ? Bucles.ERROR_INSISTE
               : undefined
           if (lastFinished && !tasks.length && atasco) {
@@ -2094,7 +2096,7 @@ const layer = Layer.effect(
 
             const notaCiclo =
               !isLastStep && !closeTodo && lastUser.format?.type !== "json_schema"
-                ? (CierreTurno.avisoSinLlamada(msgs) ?? Bucles.avisoSinEfecto(msgs) ?? Bucles.avisoSinCambios(msgs))
+                ? (CierreTurno.avisoSinLlamada(msgs) ?? Bucles.avisoSinEfecto(acciones) ?? Bucles.avisoSinCambios(acciones))
                 : undefined
             // Lazunox: el sistema conserva el primer listado de la conversación; un cambio va en el mensaje de la persona. Tiene que ser el
             // pedido guardado: el último de la lista puede ser un aviso que solo existe en memoria.

@@ -214,6 +214,26 @@ function seRepite(pasos: readonly Paso[]) {
   return false
 }
 
+const ESPERA = /(^|_)(wait|sleep|poll)(_|$)/i
+
+/** Esperar a la persona, a un trabajo o al reloj. Que el resultado sea el mismo no significa que el modelo esté parado. */
+export function espera(p: SessionV1.ToolPart) {
+  const tool: unknown = p.tool === "mcp_call" ? p.state.input.tool : p.tool
+  const args: unknown = p.tool === "mcp_call" ? (p.state.input.arguments ?? {}) : p.state.input
+  if (typeof tool !== "string" || !isRecord(args)) return false
+  if (tool === "question" || ESPERA.test(tool)) return true
+  if (tool === "computer_batch")
+    return (
+      Array.isArray(args.actions) &&
+      args.actions.some((a) => isRecord(a) && typeof a.tool === "string" && ESPERA.test(a.tool))
+    )
+  return (
+    (tool === "bash" || tool === "shell") &&
+    typeof args.command === "string" &&
+    /(^|[;&|]\s*)(sleep|wait|start-sleep)\b/i.test(args.command.trim())
+  )
+}
+
 function observable(p: SessionV1.ToolPart) {
   const s = p.state
   if (p.metadata?.providerExecuted || (s.status !== "completed" && s.status !== "error")) return
@@ -233,20 +253,7 @@ function observable(p: SessionV1.ToolPart) {
   }
   if (!acotado(datos)) return
   // Una espera explícita rompe la secuencia. Una observación solo cuenta si se intercala con acciones.
-  const espera = /(^|_)(wait|sleep|poll)(_|$)/i
-  if (tool === "question" || espera.test(tool)) return
-  if (
-    tool === "computer_batch" &&
-    Array.isArray(args.actions) &&
-    args.actions.some((a) => isRecord(a) && typeof a.tool === "string" && espera.test(a.tool))
-  )
-    return
-  if (
-    (tool === "bash" || tool === "shell") &&
-    typeof args.command === "string" &&
-    /(^|[;&|]\s*)(sleep|wait|start-sleep)\b/i.test(args.command.trim())
-  )
-    return
+  if (espera(p)) return
   const consulta =
     /(^|_)(status|state|observe|screenshot|list|progress)(_|$)/i.test(tool) ||
     (tool === "computer_batch" && args.status === true)
