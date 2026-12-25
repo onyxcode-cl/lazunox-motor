@@ -41,6 +41,8 @@ import type { SystemError } from "bun"
 import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
 import { ComprobacionCambio } from "./comprobacion-cambio"
+import { Detenido } from "./detenido"
+import { RecorteResumen } from "./recorte-resumen"
 import { PedidoPendiente } from "./pedido-pendiente"
 import { inventaActividad } from "./resumen-robusto"
 import { imagenesOmitidas, limiteImagenes, type ImagenesOmitidas } from "./presupuesto-imagenes"
@@ -668,6 +670,9 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   }
 })
 
+/** Lo que lee el motor. Un pedido que la persona detuvo no llega como orden a ningún lector; la app usa el historial guardado. */
+const vigente = (msg: WithParts) => Detenido.vista(msg, RecorteResumen.redactar)
+
 // Newest first. Include the matching message, then stop fetching older pages.
 export function stream(sessionID: SessionID, hasta?: (msg: WithParts) => boolean) {
   const size = 50
@@ -682,8 +687,9 @@ export function stream(sessionID: SessionID, hasta?: (msg: WithParts) => boolean
       )
       if (next.items.length === 0) break
       for (let i = next.items.length - 1; i >= 0; i--) {
-        const item = next.items[i]
-        if (!item) continue
+        const guardado = next.items[i]
+        if (!guardado) continue
+        const item = vigente(guardado)
         result.push(item)
         if (hasta?.(item)) return result
       }
@@ -709,7 +715,7 @@ export function primero(sessionID: SessionID, vale: (msg: WithParts) => boolean)
         .limit(size)
         .all()
         .pipe(Effect.orDie)
-      const hallado = (yield* hydrate(db, rows)).find(vale)
+      const hallado = (yield* hydrate(db, rows)).map(vigente).find(vale)
       const ultimo = rows.at(-1)
       if (hallado || !ultimo || rows.length < size) return hallado
       desde = { id: ultimo.id, time: ultimo.time_created }

@@ -3,6 +3,7 @@ import { sanitizar } from "@opencode-ai/core/sanitizar"
 import type { ModelMessage } from "ai"
 import { Condiciones } from "./condiciones"
 import { Consigna } from "./consigna"
+import { Detenido } from "./detenido"
 import { Vinculos } from "./vinculos"
 
 const separador = "\n\n"
@@ -207,7 +208,8 @@ export function seleccionar(
 ) {
   const datos = previo?.parts.find((p) => p.type === "text" && p.synthetic && p.metadata?.lazunoxPedidos)
   const metadata = datos?.type === "text" ? datos.metadata : undefined
-  const antes: unknown = metadata?.lazunoxPedidos
+  const antes: unknown = metadata?.[Detenido.CITAS]
+  const origen: unknown = metadata?.[Detenido.ORIGEN_CITAS]
   const faltaban: unknown = metadata?.lazunoxHuecos
   const inciertas: unknown = metadata?.lazunoxDudosas
   const previas = Array.isArray(antes) ? antes.filter((s): s is string => typeof s === "string") : []
@@ -216,10 +218,11 @@ export function seleccionar(
       texto,
       faltan: Array.isArray(faltaban) ? Number(faltaban[i]) || 0 : 0,
       dudosa: Array.isArray(inciertas) && inciertas[i] === true,
+      de: Array.isArray(origen) ? String(origen[i] ?? "") : "",
     })),
     ...nuevos.flatMap((m) => {
       const texto = humano(m)
-      return texto ? [{ texto: sanitizar(texto), faltan: 0, dudosa: false }] : []
+      return texto ? [{ texto: sanitizar(texto), faltan: 0, dudosa: false, de: String(m.info.id) }] : []
     }),
   ]
   // Un pedido repetido («continúa», la misma pregunta) vale por el último: sus copias ocupaban el espacio de las correcciones.
@@ -231,7 +234,7 @@ export function seleccionar(
   })
   const pedidos = todos.flatMap((p, i) => (queda[i] ? [p.texto] : []))
   const faltan = todos.flatMap((p, i) => (queda[i] ? [p.faltan] : []))
-  if (!pedidos.length) return { citas: [], huecos: [], dudosas: [] }
+  if (!pedidos.length) return { citas: [], huecos: [], dudosas: [], de: [] }
   const intermedio =
     !recortado && previas.length <= 2 && !pedidos.some((p) => correccion.test(p)) ? LARGO_SOBRANTE : Infinity
   const textos = pedidos.map((p) => Consigna.preparar(p, Condiciones.importa))
@@ -252,6 +255,8 @@ export function seleccionar(
     citas: indices.map((i) => elegidos.get(i)!),
     huecos,
     dudosas: indices.map((i) => sinCambio.has(i) || todos[posiciones[i]].dudosa),
+    /** Id del pedido del que sale cada cita, por si la persona lo detiene después. */
+    de: indices.map((i) => todos[posiciones[i]].de),
   }
 }
 
@@ -360,7 +365,7 @@ const AVISO_CITAS =
  * Texto de las citas tal como lo lee el modelo. Un hueco se dice donde está: lo que falta pudo cambiar lo que va delante. Si se sabe que
  * falta algo sobre lo mismo que una cita, se dice en ella.
  */
-export function redactar({ citas, huecos, dudosas }: ReturnType<typeof seleccionar>) {
+export function redactar({ citas, huecos, dudosas }: { citas: string[]; huecos: number[]; dudosas: boolean[] }) {
   const lista = citas.flatMap((texto, i) => [
     ...(huecos[i] ? [{ pedidos_omitidos: huecos[i] }] : []),
     dudosas[i] ? { cita: texto, sin_confirmar: true } : texto,

@@ -3,6 +3,7 @@ import { sanitizar } from "@opencode-ai/core/sanitizar"
 import { Schema } from "effect"
 import { Condiciones } from "./condiciones"
 import { Consigna } from "./consigna"
+import { Detenido } from "./detenido"
 
 /** SQLite devuelve el formato como objeto plano. El bus exige la instancia del esquema. */
 export function contrato(user?: SessionV1.User) {
@@ -25,6 +26,7 @@ export function pedidoReal(m: SessionV1.WithParts) {
   return (
     m.info.role === "user" &&
     !marcador(m) &&
+    !Detenido.es(m) &&
     m.parts.some((p) => p.type !== "text" || (!p.synthetic && !p.ignored && p.text.trim().length > 0))
   )
 }

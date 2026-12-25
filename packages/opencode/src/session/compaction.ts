@@ -11,6 +11,8 @@ import { PedidoPendiente } from "./pedido-pendiente"
 import { Permission } from "@/permission"
 import { SoloGratis } from "./solo-gratis"
 import { Parada } from "./parada"
+import { DetenerPedidos } from "./detener-pedidos"
+import { Detenido } from "./detenido"
 import { PausaCompactacion } from "./pausa-compactacion"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
@@ -675,30 +677,8 @@ const layer = Layer.effect(
     })
 
     // Copia íntegra de un texto que ya no viaja entero, solo si el agente del turno puede leerla sin permisos nuevos.
-    const copiaLegible = Effect.fn("SessionCompaction.copiaLegible")(function* (
-      user: SessionV1.User,
-      texto: string,
-    ) {
-      const ag = yield* agents.get(user.agent)
-      if (!ag) return
-      const ctx = yield* InstanceState.context
-      const actual = yield* session.get(user.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-      const reglas = Permission.efectivo({ agent: ag, session: actual, directory: ctx.directory })
-      const ruta = PedidoPendiente.nuevaRuta()
-      if (
-        user.tools?.read === false ||
-        Permission.disabled(["read"], reglas).has("read") ||
-        Permission.evaluate("read", path.relative(ctx.worktree, ruta), reglas.ruleset).action === "deny" ||
-        Permission.evaluate("external_directory", path.join(path.dirname(ruta), "*"), reglas.ruleset).action === "deny"
-      )
-        return
-      return yield* Effect.promise(() =>
-        PedidoPendiente.guardar(ruta, texto).then(
-          () => ruta,
-          () => undefined,
-        ),
-      )
-    })
+    const copiaLegible = (user: SessionV1.User, texto: string) =>
+      DetenerPedidos.copiaLegible({ agents, sessions: session }, user, texto)
 
     // El pedido sin empezar no se resume: queda entero detrás del resumen y el sitio sale de lo antiguo. Solo si no cabe se acorta, con
     // un aviso para el modelo y otro para la persona.
@@ -779,7 +759,8 @@ const layer = Layer.effect(
       const pendientes: SessionV1.WithParts[] = []
       for (const m of Continuidad.sinEmpezar(visible, parent.id)) {
         const origen = { sessionID: parent.sessionID, turno: m.info.id }
-        if ((yield* Parada.situacion(database.db, parent.sessionID, origen)) !== "detenido") pendientes.push(m)
+        // Retomado vuelve a valer, aunque la parada siga constando.
+        if (Detenido.datos(m)?.retomado || (yield* Parada.situacion(database.db, parent.sessionID, origen)) !== "detenido") pendientes.push(m)
       }
       const primero = pendientes[0]?.info.id
       const posicion = (id: MessageID) => visible.findIndex((m) => m.info.id === id)
@@ -858,6 +839,7 @@ const layer = Layer.effect(
         input.auto &&
         active &&
         !actions &&
+        !Detenido.es(turn) &&
         turn.parts.some((p) => p.type === "file" || (p.type === "text" && !p.synthetic && !p.ignored && p.text.trim())) &&
         before.slice(0, start).some((msg) => msg.info.role === "user" && !esMarcador(msg))
           ? { info: active, parts: turn.parts }
@@ -1067,7 +1049,7 @@ const layer = Layer.effect(
       const aceptar = Effect.fnUntraced(function* (resumen: SessionV1.Assistant) {
         if (aceptados.has(resumen.id)) return
         if (replay && aceptados.size === 0) yield* reenviar(replay)
-        const { citas, huecos, dudosas } = RecorteResumen.seleccionar(
+        const { citas, huecos, dudosas, de } = RecorteResumen.seleccionar(
           anterior && history[anterior.assistantIndex],
           msgs,
           // Sin ventana declarada no se conoce el espacio útil. Eso no es que no haya: vale el tope propio de las citas.
@@ -1082,7 +1064,8 @@ const layer = Layer.effect(
             type: "text",
             synthetic: true,
             metadata: {
-              lazunoxPedidos: citas,
+              [Detenido.CITAS]: citas,
+              [Detenido.ORIGEN_CITAS]: de,
               ...(huecos.some(Boolean) ? { lazunoxHuecos: huecos } : {}),
               ...(dudosas.some(Boolean) ? { lazunoxDudosas: dudosas } : {}),
             },

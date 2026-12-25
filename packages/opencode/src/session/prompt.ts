@@ -70,6 +70,8 @@ import { proximaEntrada } from "./proxima-entrada"
 import { PedidoGuardado } from "./pedido-guardado"
 import { Continuidad } from "./continuidad"
 import { Parada } from "./parada"
+import { DetenerPedidos } from "./detener-pedidos"
+import { Detenido } from "./detenido"
 import { PedidosJuntos } from "./pedidos-juntos"
 import { SoloGratis } from "./solo-gratis"
 import { Afirmaciones } from "./afirmaciones"
@@ -221,6 +223,7 @@ const layer = Layer.effect(
     const snapshot = yield* Snapshot.Service
     const { db } = database
     const enCurso = Parada.registro()
+    const detenidos = DetenerPedidos.crear({ database, sessions, todos, agents })
     /** Lo que un pedido escribe, sin nada lento dentro. Las notas no hacen fila y también pasan por aquí. */
     const escrituras = KeyedMutex.makeUnsafe<SessionID>()
     const ops = Effect.fn("SessionPrompt.ops")(function* (freeOnly: boolean) {
@@ -253,10 +256,16 @@ const layer = Layer.effect(
     const aparte = <A, E>(efecto: Effect.Effect<A, E>) =>
       Effect.flatMap(efecto.pipe(Effect.forkIn(scope, { startImmediately: true })), (fibra) => Fiber.join(fibra))
 
+    /** La parada y los pedidos que deja sin efecto se guardan a la vez: nunca consta una cosa sin la otra. */
+    const anotarYMarcar = Effect.fnUntraced(function* (marca: Parada.Marca) {
+      const corte = yield* Parada.anotar(db, marca)
+      return corte === undefined ? [] : yield* detenidos.marcar(marca, corte)
+    })
+
     /** Guarda la parada por su cuenta y con insistencia: no puede fallar para quien detiene. Mientras falte, los avisos esperan. */
     const guardarParada = (marca: Parada.Marca) =>
       db
-        .transaction(() => Parada.anotar(db, marca), { behavior: "immediate" })
+        .transaction(() => anotarYMarcar(marca), { behavior: "immediate" })
         .pipe(
           // Con la base bloqueada por otro proceso, SQLite para el motor entero hasta 5 s. Antes tiene que salir el corte hacia el proveedor.
           Effect.delay(ANTES_DE_ANOTAR),
@@ -266,6 +275,11 @@ const layer = Layer.effect(
           Effect.retry(Schedule.exponential("500 millis", 3).pipe(Schedule.either(Schedule.spaced("30 seconds")))),
           // Solo si se logró: si el motor se cierra antes, la copia en disco la anota al volver a abrir.
           Effect.tap(() => Effect.sync(() => enCurso.anotada(marca))),
+          Effect.tap((pedidos) =>
+            detenidos.copiar(pedidos).pipe(
+              Effect.catchCause((cause) => Effect.logWarning("no se pudo copiar el pedido detenido", { sessionID: marca.sessionID, cause })),
+            ),
+          ),
           Effect.forkIn(scope, { startImmediately: true }),
         )
 
@@ -1330,6 +1344,11 @@ const layer = Layer.effect(
             Effect.gen(function* () {
               // Un reenvío simultáneo pudo guardarlo mientras se preparaba este.
               if (input.messageID && (yield* mensajeGuardado(input.messageID))) return
+              // Lo que se detuvo antes de escribir este deja de ser una orden antes de que el modelo lea los dos juntos.
+              for (const marca of enCurso.sinAnotar(input.sessionID)) {
+                const corte = yield* Parada.corteDe(db, marca)
+                if (corte !== undefined) yield* detenidos.marcar(marca, corte)
+              }
               const ultimo = (yield* MessageV2.page({ sessionID: input.sessionID, limit: 1, partType: "compaction" }).pipe(
                 Effect.provideService(Database.Service, database),
                 Effect.orDie,
@@ -1368,7 +1387,27 @@ const layer = Layer.effect(
               if (permission.length > 0) yield* sessions.setPermission({ sessionID: input.sessionID, permission })
               enCurso.guardar(input.sessionID, pedido, guardado.id)
               // La persona detuvo mientras se preparaba: cuando se anotó la parada este mensaje aún no existía.
-              if (pedido.detenido) yield* Parada.cortar(db, input.sessionID, guardado.time.created)
+              if (pedido.detenido) {
+                yield* Parada.cortar(db, input.sessionID, guardado.time.created)
+                if (!guardado.noReply)
+                  yield* sessions.updatePart(assign({ messageID: info.id, sessionID: input.sessionID, ...Detenido.marca({ tipo: "pedido", hora: Date.now() }) }))
+                return guardado
+              }
+              const escrito = parts.filter((p) => !("synthetic" in p && p.synthetic))
+              if (!guardado.noReply && escrito.length === 1 && escrito[0]!.type === "text" && Detenido.pideRetomar(escrito[0]!.text)) {
+                const texto = yield* detenidos.retomar(input.sessionID, guardado.id)
+                if (texto) {
+                  const parte = assign({
+                    messageID: info.id,
+                    sessionID: input.sessionID,
+                    type: "text",
+                    synthetic: true,
+                    text: `La persona retoma con este mensaje el pedido que había detenido:\n\n${texto}`,
+                  })
+                  yield* sessions.updatePart(parte)
+                  parts.push(parte)
+                }
+              }
               return guardado
             }),
           { behavior: "immediate" },
@@ -1558,7 +1597,7 @@ const layer = Layer.effect(
         if (decision.estado === "repetido" || decision.estado === "espera") return decision
         const nota = decision.estado === "nota"
         const gratis = SoloGratis.marcado(input.parts) || (yield* SoloGratis.enSesion(sessions, sessionID))
-        const previo = Option.getOrUndefined(yield* sessions.findMessage(sessionID, Continuidad.pedidoReal).pipe(Effect.orDie))
+        const previo = Option.getOrUndefined(yield* sessions.findMessage(sessionID, (m) => Continuidad.pedidoReal(m) || Detenido.es(m)).pipe(Effect.orDie))
         const anterior = previo?.info.role === "user" ? previo.info : undefined
         const agente = input.agent ?? anterior?.agent ?? (yield* agents.defaultInfo()).name
         const modelo: SessionV1.User["model"] = input.model ?? anterior?.model ?? (yield* currentModel(sessionID))

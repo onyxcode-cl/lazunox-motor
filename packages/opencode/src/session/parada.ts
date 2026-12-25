@@ -78,6 +78,8 @@ export function registro() {
       marcas.delete(marca)
       if (marca.archivo) Result.try(() => ParadaDiario.borrar(marca.archivo!))
     },
+    /** Detenciones de una sesión que aún no están en la base. */
+    sinAnotar: (sessionID: SessionID) => [...marcas].filter((marca) => marca.sessionID === sessionID),
     /** Hora de la última detención que aún no está en la base. */
     porAnotar: (sessionID: SessionID) =>
       [...marcas].reduce<number | undefined>(
@@ -130,8 +132,9 @@ export const siguiente = Effect.fnUntraced(function* (db: DB, sessionID: Session
   return Math.max(parada?.corte ?? -1, ultimo?.created ?? -1, porAnotar ?? -1) + 1
 })
 
-export const anotar = Effect.fnUntraced(function* (db: DB, marca: Marca) {
-  if (marca.corte !== undefined) return yield* cortar(db, marca.sessionID, marca.corte, marca.hora)
+/** Hasta qué pedido llega la parada, o nada si no había ninguno. */
+export const corteDe = Effect.fnUntraced(function* (db: DB, marca: Marca) {
+  if (marca.corte !== undefined) return marca.corte
   const posterior =
     marca.posteriores.size === 0
       ? undefined
@@ -144,8 +147,26 @@ export const anotar = Effect.fnUntraced(function* (db: DB, marca: Marca) {
           .get()
           .pipe(Effect.orDie)
   const ultimo = yield* ultimoPedido(db, marca.sessionID, marca.recuperada ? marca.hora + 1 : posterior?.created)
-  if (ultimo) yield* cortar(db, marca.sessionID, ultimo.created, marca.hora)
+  return ultimo?.created
 })
+
+export const anotar = Effect.fnUntraced(function* (db: DB, marca: Marca) {
+  const corte = yield* corteDe(db, marca)
+  if (corte !== undefined) yield* cortar(db, marca.sessionID, corte, marca.hora)
+  return corte
+})
+
+/** Mensajes que trajeron el resultado de un trabajo de fondo. */
+export const mensajesDeAviso = (db: DB, sessionID: SessionID) =>
+  db
+    .select({ id: SessionAvisoTable.message_id })
+    .from(SessionAvisoTable)
+    .where(eq(SessionAvisoTable.session_id, sessionID))
+    .all()
+    .pipe(
+      Effect.orDie,
+      Effect.map((filas) => new Set<string>(filas.map((fila) => fila.id))),
+    )
 
 /** Una sesión y las que la crearon, de abajo arriba. Vacío: ya no existe. */
 export const cadena = Effect.fnUntraced(function* (db: DB, sessionID: SessionID) {

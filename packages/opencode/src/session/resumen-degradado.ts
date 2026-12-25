@@ -212,4 +212,59 @@ export function deDegradado(texto: string | undefined) {
   }
 }
 
+const AVANCE = /^(?:\d+[.)]\s*)?(?:objectives?|goals?|active|in progress|blocked|next|pending|to ?do|remaining|objetivos?|activo|en curso|bloquead[oa]s?|pr[oó]xim[oa]s?|siguientes?|pendientes?|por hacer)\b/i
+
+/** Un resumen antiguo dice qué tocaba hacer entonces. Si después se contestó, esos apartados ya no valen. */
+function sinAvance(texto: string) {
+  let oculto = 0
+  return texto
+    .split("\n")
+    .filter((linea) => {
+      const titulo = /^\s*(#{1,6})\s+[*_]*(.*)$/.exec(linea)
+      if (!titulo) return !oculto
+      const nivel = titulo[1]!.length
+      if (oculto && nivel > oculto) return false
+      oculto = AVANCE.test(titulo[2]!.trim()) ? nivel : 0
+      return !oculto
+    })
+    .join("\n")
+    .trim()
+}
+
+const MAX_HECHAS = 60
+const MAX_TEXTO_HECHO = 8_000
+
+/**
+ * Lo que ocupa el lugar de un resumen hecho a mitad de un pedido que la persona detuvo. Sale de lo guardado y no de lo que escribió el modelo:
+ * el resumen anterior a ese pedido, los pedidos ya contestados con su respuesta, y las acciones que se llegaron a ejecutar. `messages`: desde aquel
+ * resumen hasta este. `detenidos`: posición del primer mensaje detenido.
+ */
+export function sinPedido(input: { messages: ReadonlyArray<Mensaje>; detenidos: number; previousSummary?: string }) {
+  const antes = input.messages.slice(0, input.detenidos)
+  const previo = input.previousSummary && sinAvance(deDegradado(input.previousSummary)?.resumenModelo ?? input.previousSummary)
+  const conversacion = antes.flatMap((m) => {
+    const texto = m.info.role === "user" ? textoPersona(m) : textoAsistente(m)
+    return texto ? [`- ${m.info.role === "user" ? "Persona" : "Asistente"}: ${plano(enLinea(texto, MAX_PEDIDO))}`] : []
+  })
+  const hechas = accionesRecientes(
+    input.messages.map((m) => ({ ...m, parts: m.parts.filter((p) => p.type === "tool" && p.state?.status === "completed") })),
+    MAX_HECHAS,
+  )
+  const archivos = archivosTocados(input.messages).slice(-MAX_ARCHIVOS)
+  const seccion = (titulo: string, lineas: readonly string[], max: number) => {
+    let libre = max
+    // Falta antes lo antiguo que lo reciente.
+    const caben = lineas.toReversed().filter((l) => (libre -= l.length + 1) >= 0).reverse()
+    return caben.length ? [titulo + (caben.length < lineas.length ? " (solo lo más reciente)" : ""), ...caben, ""] : []
+  }
+  return [
+    ...(previo ? ["Resumen anterior a ese pedido:", plano(recortar(previo, MAX_PREVIO)), ""] : []),
+    ...seccion("Conversación anterior a ese pedido, ya contestada:", conversacion, MAX_TEXTO_HECHO),
+    ...seccion("Acciones ya ejecutadas (no las repitas):", hechas.map((t) => `- ${plano(t)}`), MAX_TEXTO_HECHO),
+    ...seccion("Archivos:", archivos.map((a) => `- ${a.ruta}${a.escrito ? " (modificado)" : ""}`), 4_000),
+  ]
+    .join("\n")
+    .trim()
+}
+
 export * as ResumenDegradado from "./resumen-degradado"
