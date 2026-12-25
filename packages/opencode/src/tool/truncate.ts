@@ -6,7 +6,7 @@ import type { Agent } from "../agent/agent"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { evaluate } from "@/permission/evaluate"
 import { Config } from "@/config/config"
-import { finalUtf8, principioUtf8 } from "@/util/recorte-utf8"
+import { recortarLineas } from "@/util/recorte-utf8"
 import { ToolID } from "./schema"
 import { TRUNCATION_DIR } from "./truncation-dir"
 
@@ -124,45 +124,14 @@ const layer = Layer.effect(
         return { content: text, truncated: false } as const
       }
 
-      const out: string[] = []
-      let i = 0
-      let bytes = 0
-      let hitBytes = false
-
-      if (direction === "head") {
-        for (i = 0; i < lines.length && i < maxLines; i++) {
-          const size = Buffer.byteLength(lines[i], "utf-8") + (i > 0 ? 1 : 0)
-          if (bytes + size > maxBytes) {
-            hitBytes = true
-            break
-          }
-          out.push(lines[i])
-          bytes += size
-        }
-      } else {
-        for (i = lines.length - 1; i >= 0 && out.length < maxLines; i--) {
-          const size = Buffer.byteLength(lines[i], "utf-8") + (out.length > 0 ? 1 : 0)
-          if (bytes + size > maxBytes) {
-            hitBytes = true
-            break
-          }
-          out.unshift(lines[i])
-          bytes += size
-        }
-      }
-
-      // Lazunox: si la primera línea sola ya pasa el tope (JSON en una línea, archivos minificados), antes la vista previa
-      // quedaba vacía; ahora se muestra el principio (o el final) de esa línea cortado en un límite de carácter.
-      if (out.length === 0 && lines.length > 0 && maxBytes > 0) {
-        const texto =
-          direction === "head" ? principioUtf8(lines[0], maxBytes) : finalUtf8(lines[lines.length - 1], maxBytes)
-        out.push(texto)
-        bytes = Buffer.byteLength(texto, "utf-8")
-      }
-
-      const removed = hitBytes ? totalBytes - bytes : lines.length - out.length
-      const unit = hitBytes ? "bytes" : "lines"
-      const preview = out.join("\n")
+      const visto = recortarLineas(lines, { maxLines, maxBytes, direction })
+      const removed = visto.porBytes ? totalBytes - Buffer.byteLength(visto.text, "utf-8") : lines.length - visto.lines
+      const unit = visto.porBytes ? "bytes" : "lines"
+      const preview = visto.text
+      // Lazunox: solo si se cortó una línea por dentro; si no, el aviso queda como siempre.
+      const aviso = visto.cortada
+        ? `The ${direction === "head" ? "last" : "first"} line shown is cut: only its ${direction === "head" ? "start" : "end"} is shown.\n\n`
+        : ""
       const file = yield* write(text)
 
       const hint = hasTaskTool(agent)
@@ -172,8 +141,8 @@ const layer = Layer.effect(
       return {
         content:
           direction === "head"
-            ? `${preview}\n\n...${removed} ${unit} truncated...\n\n${hint}`
-            : `...${removed} ${unit} truncated...\n\n${hint}\n\n${preview}`,
+            ? `${preview}\n\n...${removed} ${unit} truncated...\n\n${aviso}${hint}`
+            : `...${removed} ${unit} truncated...\n\n${aviso}${hint}\n\n${preview}`,
         truncated: true,
         outputPath: file,
       } as const

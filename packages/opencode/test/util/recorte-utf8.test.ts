@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { finalUtf8, principioUtf8, splitCharacter } from "@/util/recorte-utf8"
+import { finalUtf8, principioUtf8, recortarLineas, splitCharacter } from "@/util/recorte-utf8"
 
 // Codificando de verdad: `Buffer.byteLength` de Bun 1.3.14 cuenta de menos los sustitutos sueltos.
 const bytes = (texto: string) => Buffer.from(texto, "utf-8").length
@@ -149,5 +149,102 @@ describe("recorte UTF-8", () => {
     expect(splitCharacter(abierto, 3, false)).toBeUndefined()
     expect(splitCharacter(Buffer.from([0x80, 0x80, 0x80, 0x80]), 4, true)).toBeUndefined()
     expect(splitCharacter(Buffer.from([0xe7, 0x41, 0x42]), 1, true)).toBeUndefined()
+  })
+})
+
+describe("recorte por líneas", () => {
+  const tope = { maxLines: 100, maxBytes: 1000 }
+  const tail = (texto: string) => recortarLineas(texto.split("\n"), { ...tope, direction: "tail" })
+  const head = (texto: string) => recortarLineas(texto.split("\n"), { ...tope, direction: "head" })
+
+  // Adaptado de OpenCode v2.6.7, packages/core/test/tool-output.test.ts (MIT): un solo extremo con todo el tope.
+  test("snaps to whole lines around a long line when they fill over half of the limit", () => {
+    const texto = ["a".repeat(600), "x".repeat(5000), "b".repeat(600)].join("\n")
+    expect(head(texto)).toEqual({ text: "a".repeat(600), lines: 1, porBytes: true, cortada: false })
+    expect(tail(texto)).toEqual({ text: "b".repeat(600), lines: 1, porBytes: true, cortada: false })
+  })
+
+  test("si las líneas enteras llenan la mitad o menos, se corta dentro de la larga", () => {
+    const texto = ["a".repeat(300), "x".repeat(5000), "b".repeat(300)].join("\n")
+    expect(head(texto)).toEqual({
+      text: "a".repeat(300) + "\n" + "x".repeat(699),
+      lines: 2,
+      porBytes: true,
+      cortada: true,
+    })
+    expect(tail(texto)).toEqual({
+      text: "x".repeat(699) + "\n" + "b".repeat(300),
+      lines: 2,
+      porBytes: true,
+      cortada: true,
+    })
+    // El borde: 500 de 1.000 aún corta; 501 ya no.
+    expect(tail("x".repeat(5000) + "\n" + "b".repeat(500)).cortada).toBe(true)
+    expect(tail("x".repeat(5000) + "\n" + "b".repeat(501))).toMatchObject({ text: "b".repeat(501), cortada: false })
+  })
+
+  test("línea larga al final, con salto, y con caracteres de 3 bytes", () => {
+    expect(tail("corta\n" + "x".repeat(5000)).text).toBe("x".repeat(1000))
+    expect(tail("x".repeat(5000) + "\n").text).toBe("x".repeat(999) + "\n")
+    expect(head("\n" + "x".repeat(5000)).text).toBe("\n" + "x".repeat(999))
+    expect(tail("界".repeat(5000) + "\nfin").text).toBe("界".repeat(332) + "\nfin")
+    expect(head("fin\n" + "界".repeat(5000)).text).toBe("fin\n" + "界".repeat(332))
+  })
+
+  test("el tope de líneas manda: no se añade un trozo de más", () => {
+    const lineas = ["x".repeat(5000), "a", "b"]
+    expect(recortarLineas(lineas, { maxLines: 2, maxBytes: 1000, direction: "tail" })).toEqual({
+      text: "a\nb",
+      lines: 2,
+      porBytes: false,
+      cortada: false,
+    })
+  })
+
+  test("contraste al azar: igual que antes si las enteras pasan de la mitad; si no, el extremo más largo que cabe", () => {
+    // Lo que se hacía hasta ahora: solo líneas enteras.
+    const soloEnteras = (lineas: string[], maxLines: number, maxBytes: number, direction: "head" | "tail") => {
+      const cuantas = lineas.findIndex((_, i) => {
+        const trozo = direction === "head" ? lineas.slice(0, i + 1) : lineas.slice(lineas.length - i - 1)
+        return trozo.length > maxLines || bytes(trozo.join("\n")) > maxBytes
+      })
+      if (cuantas === -1) return lineas
+      return direction === "head" ? lineas.slice(0, cuantas) : lineas.slice(lineas.length - cuantas)
+    }
+    let semilla = 116
+    const azar = (n: number) => {
+      semilla = (Math.imul(semilla, 1664525) + 1013904223) >>> 0
+      return Math.floor((semilla / 2 ** 32) * n)
+    }
+    const piezas = ["a", "\n", "\n", "ñ", "界", "🙂", "palabra", "x".repeat(20), "界".repeat(30)]
+    const vistos = { iguales: 0, cortadas: 0 }
+    for (let vuelta = 0; vuelta < 3000; vuelta++) {
+      const texto = Array.from({ length: 1 + azar(30) }, () => piezas[azar(piezas.length)]).join("")
+      const lineas = texto.split("\n")
+      const maxLines = 1 + azar(8)
+      const maxBytes = 1 + azar(80)
+      for (const direction of ["head", "tail"] as const) {
+        const enteras = soloEnteras(lineas, maxLines, maxBytes, direction)
+        const visto = recortarLineas(lineas, { maxLines, maxBytes, direction })
+        expect(bytes(visto.text)).toBeLessThanOrEqual(maxBytes)
+        expect(visto.lines).toBeLessThanOrEqual(maxLines)
+        expect(visto.text.isWellFormed() && !visto.text.includes("\ufffd")).toBe(true)
+        expect(direction === "head" ? texto.startsWith(visto.text) : texto.endsWith(visto.text)).toBe(true)
+        const pasaDeLaMitad = bytes(enteras.join("\n")) * 2 > maxBytes
+        // Sin cortar solo por un motivo: ya llenan más de la mitad, no quedan líneas o no cabe ni un carácter más.
+        if (!visto.cortada && !pasaDeLaMitad && enteras.length < Math.min(maxLines, lineas.length))
+          expect(maxBytes - bytes(enteras.join("\n")) - (enteras.length ? 1 : 0)).toBeLessThan(4)
+        if (pasaDeLaMitad || !visto.cortada) {
+          expect(visto).toMatchObject({ text: enteras.join("\n"), lines: enteras.length, cortada: false })
+          vistos.iguales++
+          continue
+        }
+        expect(visto.lines).toBe(enteras.length + 1)
+        // El trozo es el más largo que cabe: con un carácter más se pasaría.
+        expect(bytes(visto.text)).toBeGreaterThan(maxBytes - 4)
+        vistos.cortadas++
+      }
+    }
+    expect(Math.min(vistos.iguales, vistos.cortadas)).toBeGreaterThan(500)
   })
 })

@@ -1556,24 +1556,35 @@ describe("tool.shell final completo", () => {
   const conBash = <A, E, R>(self: Effect.Effect<A, E, R>) => withShell({ label: "bash", shell: ruta }, self)
   const bytes = (texto: string) => Buffer.from(texto, "utf-8").length
 
+  const CORTADA = "The first line below is cut: only its end is shown.\n\n"
+
   const ejecutar = Effect.fn("ShellToolTest.final")(function* (command: string) {
     const result = yield* run({ command })
     const file = result.metadata.outputPath
     const archivo = file ? yield* (yield* FSUtil.Service).readFileString(file) : undefined
     const aviso = `...output truncated...\n\nFull output saved to: ${file}\n\n`
     expect(result.output.startsWith(aviso)).toBe(file !== undefined)
-    return { archivo, cuerpo: file ? result.output.slice(aviso.length) : result.output }
+    const resto = file ? result.output.slice(aviso.length) : result.output
+    const cortada = resto.startsWith(CORTADA)
+    return { archivo, cortada, cuerpo: cortada ? resto.slice(CORTADA.length) : resto }
   })
 
-  // Referencia aparte de la implementación: las últimas líneas enteras que caben o, si no cabe ninguna, el final de la última.
+  // Referencia aparte de la implementación: las últimas líneas enteras que caben o, si llenan la mitad del tope o menos, el
+  // final más largo que cabe, siempre que no sobren líneas.
   const recorte = (texto: string, maxLines: number, maxBytes: number) => {
     const lineas = texto.split("\n")
     const desde = lineas.findIndex(
       (_, i) => lineas.length - i <= maxLines && bytes(lineas.slice(i).join("\n")) <= maxBytes,
     )
-    if (desde !== -1) return lineas.slice(desde).join("\n")
-    const puntos = Array.from(lineas.at(-1)!)
-    return puntos.slice(puntos.findIndex((_, i) => bytes(puntos.slice(i).join("")) <= maxBytes)).join("")
+    const enteras = desde === -1 ? undefined : lineas.slice(desde).join("\n")
+    const usadas = desde === -1 ? 0 : lineas.length - desde
+    if (enteras === texto || usadas === maxLines || (enteras && bytes(enteras) * 2 > maxBytes))
+      return { cuerpo: enteras!, cortada: false }
+    const puntos = Array.from(texto)
+    const cuerpo = puntos.slice(puntos.findIndex((_, i) => bytes(puntos.slice(i).join("")) <= maxBytes)).join("")
+    // Un trozo vacío no es una línea cortada: el salto que la separa sobra.
+    if (enteras !== undefined && bytes(cuerpo) <= bytes(enteras) + 1) return { cuerpo: enteras, cortada: false }
+    return { cuerpo, cortada: true }
   }
 
   for (const [nombre, command, completa, cuerpo] of [
@@ -1587,7 +1598,34 @@ describe("tool.shell final completo", () => {
       "varios bloques grandes con pausas",
       "for n in 1 2 3; do printf '%0100000d\\n' $n; sleep 0.2; done; printf fin",
       [1, 2, 3].map((n) => String(n).padStart(100_000, "0") + "\n").join("") + "fin",
-      "fin",
+      "3".padStart(29_996, "0") + "\nfin",
+    ],
+    [
+      "una línea larga terminada en salto, que antes llegaba como «(no output)»",
+      "printf '%0100000d\\n' 7",
+      "7".padStart(100_000, "0") + "\n",
+      "7".padStart(29_999, "0") + "\n",
+    ],
+    [
+      "una línea larga de 界, un salto y «fin»",
+      "for ((i=0;i<30000;i++)); do printf '%s' '界'; done; printf '\\nfin'",
+      "界".repeat(30_000) + "\nfin",
+      "界".repeat(9_998) + "\nfin",
+    ],
+    [
+      "una línea larga en medio y cortas que llenan más de la mitad: solo enteras",
+      "echo inicio; printf '%0100000d\\n' 7; for ((i=0;i<200;i++)); do printf '%099d\\n' $i; done",
+      "inicio\n" +
+        "7".padStart(100_000, "0") +
+        "\n" +
+        Array.from({ length: 200 }, (_, i) => String(i).padStart(99, "0") + "\n").join(""),
+      Array.from({ length: 200 }, (_, i) => String(i).padStart(99, "0") + "\n").join(""),
+    ],
+    [
+      "una línea larga al final",
+      "echo inicio; printf '%0100000d' 7",
+      "inicio\n" + "7".padStart(100_000, "0"),
+      "7".padStart(30_000, "0"),
     ],
     [
       "líneas cortas después de una salida larga",
@@ -1616,6 +1654,8 @@ describe("tool.shell final completo", () => {
             const salida = yield* ejecutar(command)
             expect(salida.archivo).toBe(completa)
             expect(salida.cuerpo).toBe(cuerpo ?? completa.split("\n").slice(-Truncate.MAX_LINES).join("\n"))
+            // El aviso extra sale solo si lo primero que se ve no empieza donde empieza una línea.
+            expect(salida.cortada).toBe(!completa.endsWith("\n" + salida.cuerpo))
           }),
         ),
       ),
@@ -1656,7 +1696,8 @@ describe("tool.shell final completo", () => {
                   .slice(1)
                   .map((fin, i) => ({ canal: "stdout" as const, bytes: buf.subarray(limites[i], fin) }))
                 const salida = yield* ejecutar("trozos")
-                expect(salida.cuerpo).toBe(esperado || "(no output)")
+                expect(salida.cuerpo).toBe(esperado.cuerpo || "(no output)")
+                expect(salida.cortada).toBe(esperado.cortada)
                 expect(salida.archivo).toBe(cabe ? undefined : texto)
               }
             }

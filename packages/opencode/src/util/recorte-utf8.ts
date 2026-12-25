@@ -32,6 +32,40 @@ export function finalUtf8(texto: string, maxBytes: number) {
 }
 
 /**
+ * Las líneas enteras de un extremo que caben en los dos topes. Si la primera que no cabe dejaría vacía la mitad de
+ * `maxBytes` o más, se añade de ella el trozo que quepa y `cortada` lo indica.
+ * Regla adaptada de OpenCode v2.6.7, packages/core/src/tool-output.ts, snapStart y snapEnd (MIT).
+ */
+export function recortarLineas(
+  lineas: string[],
+  tope: { maxLines: number; maxBytes: number; direction: "head" | "tail" },
+) {
+  const inicio = tope.direction === "head"
+  const linea = (n: number) => lineas[inicio ? n : lineas.length - 1 - n]
+  const limite = Math.min(lineas.length, tope.maxLines)
+  let enteras = 0
+  let bytes = 0
+  while (enteras < limite) {
+    const size = Buffer.byteLength(linea(enteras), "utf-8") + (enteras > 0 ? 1 : 0)
+    if (bytes + size > tope.maxBytes) break
+    bytes += size
+    enteras++
+  }
+  const porBytes = enteras < limite
+  const caben = inicio ? lineas.slice(0, enteras) : lineas.slice(lineas.length - enteras)
+  const hueco = tope.maxBytes - bytes - (enteras > 0 ? 1 : 0)
+  const trozo =
+    porBytes && bytes * 2 <= tope.maxBytes ? (inicio ? principioUtf8 : finalUtf8)(linea(enteras), hueco) : ""
+  if (!trozo) return { text: caben.join("\n"), lines: enteras, porBytes, cortada: false }
+  return {
+    text: (inicio ? [...caben, trozo] : [trozo, ...caben]).join("\n"),
+    lines: enteras + 1,
+    porBytes,
+    cortada: true,
+  }
+}
+
+/**
  * Encuentra el carácter UTF-8 que cruza un corte en bytes. Con `running`, un prefijo válido al final aún no tiene fin.
  * Adaptado de OpenCode v2.6.7, packages/core/src/tool-output.ts (MIT).
  */

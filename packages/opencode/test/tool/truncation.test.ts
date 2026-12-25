@@ -193,6 +193,35 @@ describe("Truncate", () => {
       }),
     )
 
+    it.live("una línea larga tras otra corta no deja la vista casi vacía, y el aviso lo dice", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const larga = "x".repeat(100_000)
+        const inicio = yield* svc.output("inicio\n" + larga)
+        const trozo = "x".repeat(Truncate.MAX_BYTES - 7)
+        expect(inicio.content).toStartWith(
+          `inicio\n${trozo}\n\n...48807 bytes truncated...\n\nThe last line shown is cut: only its start is shown.\n\nThe tool call`,
+        )
+        const final = yield* svc.output(larga + "\nfin", { direction: "tail" })
+        expect(final.content).toStartWith(
+          "...48804 bytes truncated...\n\nThe first line shown is cut: only its end is shown.\n\nThe tool call",
+        )
+        expect(final.content).toEndWith(`\n\n${"x".repeat(Truncate.MAX_BYTES - 4)}\nfin`)
+      }),
+    )
+
+    it.live("si las líneas enteras pasan de la mitad del tope, ni se corta ni cambia el aviso", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const texto = ["a".repeat(600), "x".repeat(5000), "b".repeat(600)].join("\n")
+        const inicio = yield* svc.output(texto, { maxBytes: 1000 })
+        expect(inicio.content).toStartWith(`${"a".repeat(600)}\n\n...5602 bytes truncated...\n\nThe tool call`)
+        const final = yield* svc.output(texto, { maxBytes: 1000, direction: "tail" })
+        expect(final.content).toStartWith("...5602 bytes truncated...\n\nThe tool call")
+        expect(final.content).toEndWith(`\n\n${"b".repeat(600)}`)
+      }),
+    )
+
     it.live("conserva los U+FFFD que ya traía el texto", () =>
       Effect.gen(function* () {
         const result = yield* (yield* Truncate.Service).output("a\ufffdb".repeat(100), { maxBytes: 11 })

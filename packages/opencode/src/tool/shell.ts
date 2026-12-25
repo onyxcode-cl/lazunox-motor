@@ -30,7 +30,7 @@ import { LazunoxWake } from "./lazunox-wake"
 import { tryCompile, type Compiled } from "./shell/regex-seguro"
 import { TrabajosDisco } from "./shell/trabajos-disco"
 import { utf8Command } from "./shell/utf8-windows"
-import { finalUtf8 } from "@/util/recorte-utf8"
+import { finalUtf8, recortarLineas } from "@/util/recorte-utf8"
 import { AvisosCambios } from "@/session/avisos-cambios"
 import { comandoDeSoloLectura, MENSAJE_SOLO_LECTURA } from "@/session/plan-modo"
 
@@ -262,27 +262,9 @@ function decodeOutput(handle: ChildProcessHandle) {
 function tail(text: string, maxLines: number, maxBytes: number) {
   const lines = text.split("\n")
   if (lines.length <= maxLines && Buffer.byteLength(text, "utf-8") <= maxBytes) {
-    return {
-      text,
-      cut: false,
-    }
+    return { text, cut: false, cortada: false }
   }
-
-  const out: string[] = []
-  let bytes = 0
-  for (let i = lines.length - 1; i >= 0 && out.length < maxLines; i--) {
-    const size = Buffer.byteLength(lines[i], "utf-8") + (out.length > 0 ? 1 : 0)
-    if (bytes + size > maxBytes) {
-      if (out.length === 0) out.unshift(finalUtf8(lines[i], maxBytes))
-      break
-    }
-    out.unshift(lines[i])
-    bytes += size
-  }
-  return {
-    text: out.join("\n"),
-    cut: true,
-  }
+  return { ...recortarLineas(lines, { maxLines, maxBytes, direction: "tail" }), cut: true }
 }
 
 const parse = Effect.fn("ShellTool.parse")(function* (command: string, ps: boolean) {
@@ -864,7 +846,8 @@ export const ShellTool = Tool.define(
       if (!output) output = "(no output)"
 
       if (cut && file) {
-        output = `...output truncated...\n\nFull output saved to: ${file}\n\n` + output
+        const aviso = end.cortada ? "The first line below is cut: only its end is shown.\n\n" : ""
+        output = `...output truncated...\n\nFull output saved to: ${file}\n\n${aviso}` + output
       }
 
       if (meta.length > 0) {
