@@ -100,13 +100,13 @@ export interface Interface {
   readonly forget: (prefix: string) => Effect.Effect<number>
   /** Lazunox: resumen ligero (sin parches) de lo que cambió entre dos árboles, solo bajo la carpeta abierta. */
   readonly numstat: (from: string, to: string) => Effect.Effect<FilaNumstat[]>
-  /** Lazunox: parche de UN archivo entre dos árboles, contexto 3, recortado a `maxBytes`. */
+  /** Lazunox: parche de UN archivo entre dos árboles, contexto 3, recortado a `maxBytes`. `fallo`: git no pudo leerlo; no es «sin cambios». */
   readonly fileDiff: (
     from: string,
     to: string,
     file: string,
     maxBytes: number,
-  ) => Effect.Effect<{ patch: string; binary: boolean; truncated: boolean }>
+  ) => Effect.Effect<{ patch: string; binary: boolean; truncated: boolean; fallo?: boolean }>
   /** Lazunox: commits del repo de la persona con fecha posterior a `sinceMs` (solo lectura). */
   readonly commitsSince: (sinceMs: number) => Effect.Effect<{ hash: string; asunto: string }[]>
   readonly diff: (hash: string) => Effect.Effect<string>
@@ -867,7 +867,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         const fileDiff = Effect.fnUntraced(function* (from: string, to: string, file: string, maxBytes: number) {
-          if (!validHash(from) || !validHash(to)) return { patch: "", binary: false, truncated: false }
+          if (!validHash(from) || !validHash(to)) return { patch: "", binary: false, truncated: false, fallo: true }
           const result = yield* git(
             [
               ...quote,
@@ -885,7 +885,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             ],
             { cwd: state.directory },
           )
-          if (result.code !== 0) return { patch: "", binary: false, truncated: false }
+          if (result.code !== 0) {
+            yield* Effect.logWarning("failed to read file diff", { exitCode: result.code, stderr: result.stderr })
+            return { patch: "", binary: false, truncated: false, fallo: true }
+          }
           if (/^Binary files .* differ$/m.test(result.text) || result.text.includes("GIT binary patch")) {
             return { patch: "", binary: true, truncated: false }
           }
