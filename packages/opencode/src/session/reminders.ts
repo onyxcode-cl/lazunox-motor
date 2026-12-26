@@ -96,12 +96,24 @@ function falloDelLote(parts: readonly SessionV1.Part[]) {
   }
 }
 
+/** El aviso del lote, salvo que ya se diera en este turno: reescribir el archivo con la misma fórmula no lo repite. */
+function precisionNueva(messages: readonly SessionV1.WithParts[], userID: MessageID, parts: readonly SessionV1.Part[]) {
+  if (!precisionDelLote(parts)) return
+  const avisadas = new Set<string>()
+  for (const { info, parts } of messages.slice(-20, -1)) {
+    if (info.role !== "assistant" || info.parentID !== userID || falloDelLote(parts)) continue
+    const previa = precisionDelLote(parts, avisadas)
+    if (previa) avisadas.add(previa.clave)
+  }
+  return precisionDelLote(parts, avisadas)
+}
+
 /** Solo anota el resultado de este paso en la copia para el modelo. Nunca abre un turno adicional. */
 export function recordarComprobacion(messages: SessionV1.WithParts[], userID: MessageID, plan?: Sugerencia) {
   const last = messages.at(-1)
   if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
   const fallo = falloDelLote(last.parts)
-  const precision = fallo ? undefined : precisionDelLote(last.parts)
+  const precision = fallo ? undefined : precisionNueva(messages, userID, last.parts)
   const part =
     fallo ??
     precision?.part ??

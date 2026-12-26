@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { precisionDelLote } from "@/session/precision"
 import { MessageID, PartID, SessionID } from "@/session/schema"
+import { SessionReminders } from "@/session/reminders"
 import { editDiff } from "@/tool/edit"
 
 const sessionID = SessionID.make("ses_precision")
@@ -71,6 +74,56 @@ describe("precisión: varios cambios en un lote", () => {
     const patch = editDiff("/p/a.txt", "x\n", mala + "\n").patch
     expect(aviso(parchear({ filePath: "/p/a.txt", movePath: "/p/a.ts", patch }))).toContain("Math.floor")
     expect(aviso(parchear({ filePath: "/p/a.ts", movePath: "/p/a.txt", patch }))).toBeUndefined()
+  })
+})
+
+describe("precisión: turno", () => {
+  function pasos(...lotes: SessionV1.ToolPart[][]) {
+    const user = MessageID.ascending()
+    const model = { providerID: ProviderV2.ID.make("local"), modelID: ModelV2.ID.make("prueba") }
+    const mensajes = lotes.map((parts): SessionV1.WithParts => {
+      const id = MessageID.ascending()
+      return {
+        info: {
+          role: "assistant",
+          sessionID,
+          id,
+          parentID: user,
+          ...model,
+          mode: "build",
+          agent: "build",
+          path: { cwd: "/", root: "/" },
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 1 },
+        },
+        parts,
+      }
+    })
+    const copia = SessionReminders.recordarComprobacion(mensajes, user)
+    return JSON.stringify(copia).match(/Precisión en Math\.\w+/g) ?? []
+  }
+
+  test("reescribir el archivo con la misma fórmula no repite el aviso; una fórmula nueva sí avisa", () => {
+    expect(pasos([escribir(mala)])).toEqual(["Precisión en Math.floor"])
+    expect(pasos([escribir(mala)], [escribir(`// nota\n${mala}`)])).toEqual([])
+    expect(pasos([escribir(mala)], [escribir(`${mala}\n${otra}`)])).toEqual(["Precisión en Math.ceil"])
+    expect(pasos([escribir(mala)], [escribir(mala, "/p/b.ts")])).toEqual(["Precisión en Math.floor"])
+  })
+
+  test("un fallo que ocupó el lote no cuenta como aviso dado", () => {
+    const fallo = parte("bash", { command: "bun test" }, { exit: 1 })
+    expect(pasos([escribir(mala), fallo])).toEqual([])
+    expect(pasos([escribir(mala), fallo], [escribir(`// nota\n${mala}`)])).toEqual(["Precisión en Math.floor"])
+  })
+
+  test("una edición rechazada, en curso o de un turno detenido no deja aviso", () => {
+    const p = escribir(mala)
+    const time = { start: 1, end: 2 }
+    const { input } = p.state
+    expect(pasos([{ ...p, state: { status: "error", input, error: "rechazada", time } }])).toEqual([])
+    expect(pasos([{ ...p, state: { status: "running", input, time } }])).toEqual([])
+    expect(pasos([p], [parte("read", {}, {})])).toEqual([])
   })
 })
 
