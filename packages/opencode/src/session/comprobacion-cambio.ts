@@ -357,7 +357,8 @@ export function resumir(
     const usados = elegidos.filter(
       (a) => c.exit !== 0 || PruebasElegidas.todas(nombradas, escrito(a, c.inicio), a, cwd, python),
     )
-    const programa = (codigo: string, base: string): ProgramaComprobacion.Programa => ({ codigo, base, python })
+    const desde = python && corredor && /^\S+\s+-m\s/.test(texto) ? cwd : undefined
+    const programa = (codigo: string, base: string): ProgramaComprobacion.Programa => ({ codigo, base, python, desde })
     const enOrden = usados.length || corredor ? undefined : ProgramaComprobacion.enLinea(texto)
     // El guion puede haberse escrito en la misma orden, con un documento en línea.
     const guion = palabras.slice(directo ? 0 : 1).find((w) => /\.\w+$/.test(w) && !w.startsWith("-"))

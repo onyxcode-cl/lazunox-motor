@@ -15,6 +15,8 @@ export interface Programa {
   /** Carpeta desde la que resuelve sus importaciones relativas. */
   base: string
   python: boolean
+  /** Carpeta que `python -m` pone en la ruta de importación: desde ella se resuelven los nombres completos. */
+  desde?: string
 }
 
 const escapar = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -202,7 +204,13 @@ function destino(e: Enlace, p: Programa, cambiados: readonly Cambiado[]): Cambia
     if (!partes || !mismo.length) return
     return (
       mismo.find(
-        (c) => dentro(p.base, c.ruta) || (/\bsys\.path\b/.test(p.codigo) && p.codigo.includes(path.dirname(c.ruta))),
+        (c) =>
+          dentro(p.base, c.ruta) ||
+          // El nombre completo, desde esa carpeta, es justo el archivo cambiado y no otro que acabe igual.
+          (p.desde !== undefined &&
+            !e.origen.startsWith(".") &&
+            [sinExtension(c.ruta), path.dirname(c.ruta)].includes(path.join(p.desde, partes))) ||
+          (/\bsys\.path\b/.test(p.codigo) && p.codigo.includes(path.dirname(c.ruta))),
       ) ?? "copia"
     )
   }

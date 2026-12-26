@@ -248,3 +248,38 @@ describe("una comparación cuyo fallo se calla", () => {
     expect(estado(js, [enJs(IGUAL, 1)], corrige, [enJs(IGUAL)]).fallo).toBe(false)
   })
 })
+
+describe("una prueba de Python en su propia carpeta", () => {
+  const cambio = [editar("servicio/tarifa.py")]
+  const prueba = (importa: string, archivo = "tests/test_nueva.py") => [
+    escribir(archivo, PY.replace("from tarifa import tarifa", importa)),
+  ]
+  const corre = (workdir = ".", command = "python3 -m pytest -q tests/test_nueva.py") => {
+    const o = orden(command)
+    return [{ ...o, input: { ...o.input, workdir } }]
+  }
+  const completa = "from servicio.tarifa import tarifa"
+
+  test.each([completa, "from servicio import tarifa as modulo\ntarifa = modulo.tarifa"])(
+    "cuenta lo que importa por su nombre completo: %s",
+    (importa) => expect(estado(cambio, prueba(importa), corre()).estado).not.toBe("ninguna"),
+  )
+  test("y acredita", () => expect(estado(cambio, prueba(completa), corre()).estado).toBe("suficiente"))
+  test.each([
+    [
+      "lo importa pero no lo llama",
+      [escribir("tests/test_nueva.py", `${completa}\ndef test_nada():\n    assert 1 == 1\n`)],
+      corre(),
+    ],
+    ["el nombre no llega desde la carpeta de la orden", prueba("from tarifa import tarifa"), corre()],
+    ["es relativa a la carpeta de pruebas", prueba("from .servicio.tarifa import tarifa"), corre()],
+    ["corre en una copia", prueba(completa), corre("/otra")],
+    ["sin `-m` no se sabe desde dónde importa", prueba(completa), corre(".", "pytest -q tests/test_nueva.py")],
+  ])("no si %s", (_, escrita, corrida) => expect(estado(cambio, escrita, corrida).estado).toBe("ninguna"))
+  test("un fallo suyo solo se supera repitiéndola", () => {
+    const falla = [orden("python3 -m pytest -q tests/test_nueva.py", { exit: 1 }, DIFERENCIA)]
+    const corrige = [editar("servicio/tarifa.py", "tarifa", "a * b / 4")]
+    expect(estado(cambio, prueba(completa), falla, corrige).fallo).toBe(true)
+    expect(estado(cambio, prueba(completa), falla, corrige, corre()).estado).toBe("suficiente")
+  })
+})
