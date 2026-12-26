@@ -109,14 +109,19 @@ function avisadasAntes(messages: readonly SessionV1.WithParts[], userID: Message
 }
 
 /** Solo anota el resultado de este paso en la copia para el modelo. Nunca abre un turno adicional. */
-export function recordarComprobacion(messages: SessionV1.WithParts[], userID: MessageID, plan?: Sugerencia) {
+export function recordarComprobacion(
+  messages: SessionV1.WithParts[],
+  userID: MessageID,
+  plan?: Sugerencia,
+  avisadas?: ReadonlySet<string>,
+) {
   const last = messages.at(-1)
   if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
   const fallo = falloDelLote(last.parts)
   const precision =
     fallo || !precisionDelLote(last.parts)
       ? undefined
-      : precisionDelLote(last.parts, avisadasVigentes(avisadasAntes(messages, userID), last.parts))
+      : precisionDelLote(last.parts, avisadasVigentes(avisadas ?? avisadasAntes(messages, userID), last.parts))
   const part =
     fallo ??
     precision?.part ??
@@ -164,13 +169,24 @@ export function todoProgress() {
   let steps = 0
   let aviso: string | undefined
   let resultado: Sugerencia | undefined
+  // Las mismas claves deciden aquí si el avance del plan cede y en `anotar` si el aviso de precisión sale.
+  let avisadas: ReadonlySet<string> = new Set()
+  let precision: string | undefined
   return {
     get resultado() {
       return resultado
     },
+    /** Anota el lote observado. Si el aviso no llegó a salir (por ejemplo, tras compactar), no cuenta como dado. */
+    anotar(messages: SessionV1.WithParts[], userID: MessageID) {
+      const anotados = recordarComprobacion(messages, userID, resultado, avisadas)
+      if (anotados === messages) precision = undefined
+      return anotados
+    },
     observe(parts: ReadonlyArray<SessionV1.Part>, todos: ReadonlyArray<Todo.Info>) {
       aviso = undefined
       resultado = undefined
+      avisadas = avisadasVigentes(precision ? new Set([...avisadas, precision]) : avisadas, parts)
+      precision = falloDelLote(parts) ? undefined : precisionDelLote(parts, avisadas)?.clave
       const tools = parts.filter(
         (part): part is SessionV1.ToolPart =>
           part.type === "tool" &&
@@ -201,7 +217,7 @@ export function todoProgress() {
       )
         return
       // El aviso de avance añade un mensaje al final que ocultaría la advertencia del resultado.
-      if (precisionDelLote(parts)) return
+      if (precision) return
       const actual = todos.find((todo) => todo.status === "in_progress")
       if (
         steps >= TODO_TOOL_STEPS ||

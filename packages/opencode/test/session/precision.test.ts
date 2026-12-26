@@ -90,10 +90,9 @@ describe("precisión: varios cambios en un lote", () => {
 })
 
 describe("precisión: turno", () => {
-  function pasos(...lotes: SessionV1.ToolPart[][]) {
-    const user = MessageID.ascending()
+  function mensajes(user: MessageID, lotes: SessionV1.ToolPart[][]) {
     const model = { providerID: ProviderV2.ID.make("local"), modelID: ModelV2.ID.make("prueba") }
-    const mensajes = lotes.map((parts): SessionV1.WithParts => {
+    return lotes.map((parts): SessionV1.WithParts => {
       const id = MessageID.ascending()
       return {
         info: {
@@ -112,7 +111,10 @@ describe("precisión: turno", () => {
         parts,
       }
     })
-    const copia = SessionReminders.recordarComprobacion(mensajes, user)
+  }
+  function pasos(...lotes: SessionV1.ToolPart[][]) {
+    const user = MessageID.ascending()
+    const copia = SessionReminders.recordarComprobacion(mensajes(user, lotes), user)
     return JSON.stringify(copia).match(/Precisión en Math\.\w+/g) ?? []
   }
 
@@ -135,6 +137,26 @@ describe("precisión: turno", () => {
     const fallo = parte("bash", { command: "bun test" }, { exit: 1 })
     expect(pasos([escribir(mala), fallo])).toEqual([])
     expect(pasos([escribir(mala), fallo], [escribir(`// nota\n${mala}`)])).toEqual(["Precisión en Math.floor"])
+  })
+
+  test("si el aviso no se repite, el avance del plan sale; si no llegó a salir, se da después", () => {
+    const plan = ["in_progress", "pending"].map((status) => ({ content: status, status, priority: "medium" }))
+    const lotes = [[escribir(mala)], [escribir(`// nota\n${mala}`)]]
+    const user = MessageID.ascending()
+    const dado = SessionReminders.todoProgress()
+    dado.observe(lotes[0]!, plan)
+    expect(dado.next()).toBeUndefined()
+    expect(JSON.stringify(dado.anotar(mensajes(user, lotes.slice(0, 1)), user))).toContain("Precisión")
+    dado.observe(lotes[1]!, plan)
+    expect(dado.next()).toBeDefined()
+    expect(JSON.stringify(dado.anotar(mensajes(user, lotes), user))).not.toContain("Precisión")
+
+    const perdido = SessionReminders.todoProgress()
+    perdido.observe(lotes[0]!, plan)
+    expect(perdido.anotar([], user)).toEqual([])
+    perdido.observe(lotes[1]!, plan)
+    expect(perdido.next()).toBeUndefined()
+    expect(JSON.stringify(perdido.anotar(mensajes(user, lotes), user))).toContain("Precisión")
   })
 
   test("una edición rechazada, en curso o de un turno detenido no deja aviso", () => {
