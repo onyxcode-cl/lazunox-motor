@@ -1,6 +1,5 @@
 // Lazunox (Q1.1, paso 3): tras confiar una carpeta CON `preload: true` (opt-in), el motor precarga su instancia plena en segundo plano.
 // No retrasa la respuesta del POST, no carga carpetas que ya estaban confiadas ni nada sin la bandera de confianza.
-import { NodeHttpServer } from "@effect/platform-node"
 import { afterEach, beforeEach, describe, expect } from "bun:test"
 import { FolderTrust } from "@opencode-ai/core/folder-trust"
 import { Context, Effect, Layer, Option } from "effect"
@@ -23,6 +22,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { testEffect } from "../lib/effect"
+import { ServidorHttp } from "../lib/http-server"
 
 const llamadas: { op: string; directory: string; cold?: boolean }[] = []
 let terminadas = 0
@@ -48,7 +48,7 @@ const apiLayer = HttpRouter.serve(
   ),
   { disableListenLog: true, disableLogger: true },
 ).pipe(
-  Layer.provideMerge(NodeHttpServer.layerTest),
+  Layer.provideMerge(ServidorHttp.layerTest),
   Layer.provide(Layer.mock(Auth.Service)({})),
   Layer.provide(store),
   Layer.provide(Layer.mock(Config.Service)({})),

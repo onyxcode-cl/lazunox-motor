@@ -20,6 +20,7 @@ const serve = Effect.acquireRelease(
     })
     await protocol.connect(transport)
     const http = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
         requests.push(new Headers(request.headers))

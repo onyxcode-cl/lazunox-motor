@@ -1,6 +1,6 @@
 // Lazunox (lazunox.16, B2): la puerta de confianza del middleware de instancia (403 folder_not_trusted, carpeta fría para lecturas de
 // historial, carpeta confiada con su ruta registrada) y el endpoint /lazunox/trust.
-import { NodeHttpServer, NodeServices } from "@effect/platform-node"
+import { NodeServices } from "@effect/platform-node"
 import { afterEach, beforeEach, describe, expect } from "bun:test"
 import { FolderTrust } from "@opencode-ai/core/folder-trust"
 import { Effect, Layer, Schema } from "effect"
@@ -26,6 +26,7 @@ import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, tmpdirScoped } from "../fixture/fixture"
 import { workspaceLayerWithRuntimeFlags } from "../fixture/workspace"
 import { testEffect } from "../lib/effect"
+import { ServidorHttp } from "../lib/http-server"
 
 const testStateLayer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -39,7 +40,7 @@ const testStateLayer = Layer.effectDiscard(
   }),
 )
 const it = testEffect(
-  Layer.mergeAll(testStateLayer, NodeHttpServer.layerTest, NodeServices.layer, workspaceLayerWithRuntimeFlags({ experimentalWorkspaces: true })),
+  Layer.mergeAll(testStateLayer, ServidorHttp.layerTest, NodeServices.layer, workspaceLayerWithRuntimeFlags({ experimentalWorkspaces: true })),
 )
 
 const ProbeResult = Schema.Struct({ directory: Schema.optional(Schema.String), cold: Schema.optional(Schema.Boolean) })

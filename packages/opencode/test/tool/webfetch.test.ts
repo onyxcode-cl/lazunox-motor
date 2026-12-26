@@ -32,7 +32,7 @@ const withFetch = <A, E, R>(
   fn: (url: URL) => Effect.Effect<A, E, R>,
 ) =>
   Effect.acquireUseRelease(
-    Effect.sync(() => Bun.serve({ port: 0, fetch })),
+    Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, fetch })),
     (server) => fn(server.url),
     (server) => Effect.sync(() => server.stop(true)),
   )

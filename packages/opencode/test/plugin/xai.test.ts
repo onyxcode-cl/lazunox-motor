@@ -27,6 +27,7 @@ function makeInput(opts?: { failSet?: boolean }) {
 
 function makeServer(handler: (request: Request, url: URL) => Response | Promise<Response>) {
   return Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch: (request) => handler(request, new URL(request.url)),
   })

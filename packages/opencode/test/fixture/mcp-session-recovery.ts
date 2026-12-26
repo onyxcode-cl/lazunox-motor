@@ -6,6 +6,7 @@ const posts: Array<{ method: string; session: string | null }> = []
 let initializeCount = 0
 let pingCount = 0
 const server = Bun.serve({
+  hostname: "127.0.0.1",
   port: 0,
   async fetch(request) {
     if (request.method === "GET") return new Response(null, { status: 405 })

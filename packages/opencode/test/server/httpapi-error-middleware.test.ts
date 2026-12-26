@@ -1,4 +1,4 @@
-import { NodeHttpServer, NodeServices } from "@effect/platform-node"
+import { NodeServices } from "@effect/platform-node"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { describe, expect } from "bun:test"
 import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
@@ -7,8 +7,9 @@ import { HttpClient, HttpClientRequest, HttpRouter } from "effect/unstable/http"
 import { errorLayer } from "../../src/server/routes/instance/httpapi/middleware/error"
 import { NotFoundError } from "../../src/storage/storage"
 import { testEffect } from "../lib/effect"
+import { ServidorHttp } from "../lib/http-server"
 
-const it = testEffect(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer))
+const it = testEffect(Layer.mergeAll(ServidorHttp.layerTest, NodeServices.layer))
 
 function expectUnknownErrorBody(body: unknown) {
   expect(body).toMatchObject({

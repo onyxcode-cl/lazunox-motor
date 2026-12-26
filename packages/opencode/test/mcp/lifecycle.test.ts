@@ -116,6 +116,7 @@ function lifecycleServer(input?: { capabilities?: ServerCapabilities; instructio
 
       let current = await makeProtocol()
       const http = Bun.serve({
+        hostname: "127.0.0.1",
         port: 0,
         fetch(request) {
           state.requests.push(request.method)
@@ -154,6 +155,7 @@ function hangingLifecycleServer() {
       const requests: string[] = []
       let aborted = 0
       const http = Bun.serve({
+        hostname: "127.0.0.1",
         port: 0,
         fetch(request) {
           requests.push(request.method)
@@ -469,7 +471,9 @@ it.instance("connect and disconnect fail for unknown servers", () =>
 it.instance("unavailable remote server is marked failed without tools", () =>
   Effect.gen(function* () {
     const server = yield* Effect.acquireRelease(
-      Effect.sync(() => Bun.serve({ port: 0, fetch: () => new Response("unavailable", { status: 503 }) })),
+      Effect.sync(() =>
+        Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("unavailable", { status: 503 }) }),
+      ),
       (http) => Effect.promise(() => http.stop(true)),
     )
     const mcp = yield* MCP.Service

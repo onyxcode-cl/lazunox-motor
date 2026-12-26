@@ -1,5 +1,4 @@
 // Revisión RI1-B2: carrera confiar → quitar confianza con el InstanceStore real.
-import { NodeHttpServer } from "@effect/platform-node"
 import { afterEach, describe, expect } from "bun:test"
 import { FolderTrust } from "@opencode-ai/core/folder-trust"
 import { Context, Effect, Layer, Option } from "effect"
@@ -27,6 +26,7 @@ import { disposeAllInstances } from "../fixture/fixture"
 import { workspaceLayerWithRuntimeFlags } from "../fixture/workspace"
 import { testEffect } from "../lib/effect"
 import { registerDisposer } from "../../src/effect/instance-registry"
+import { ServidorHttp } from "../lib/http-server"
 
 const ws = workspaceLayerWithRuntimeFlags({})
 const apiLayer = HttpRouter.serve(
@@ -37,7 +37,7 @@ const apiLayer = HttpRouter.serve(
   ),
   { disableListenLog: true, disableLogger: true },
 ).pipe(
-  Layer.provideMerge(NodeHttpServer.layerTest),
+  Layer.provideMerge(ServidorHttp.layerTest),
   Layer.provide(Layer.mock(Auth.Service)({})),
   Layer.provide(Layer.mock(Config.Service)({})),
   Layer.provide(Layer.mock(MoveSession.Service)({})),

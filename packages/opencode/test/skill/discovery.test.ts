@@ -25,6 +25,7 @@ beforeAll(async () => {
   await rm(cacheDir, { recursive: true, force: true })
 
   server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       const url = new URL(req.url)
@@ -55,7 +56,7 @@ beforeAll(async () => {
     },
   })
 
-  CLOUDFLARE_SKILLS_URL = `http://localhost:${server.port}/.well-known/skills/`
+  CLOUDFLARE_SKILLS_URL = `http://127.0.0.1:${server.port}/.well-known/skills/`
 })
 
 afterAll(async () => {
@@ -94,7 +95,7 @@ describe("Discovery.pull", () => {
   it.live("returns empty array for invalid url", () =>
     Effect.gen(function* () {
       const discovery = yield* Discovery.Service
-      const dirs = yield* discovery.pull(`http://localhost:${server.port}/invalid-url/`)
+      const dirs = yield* discovery.pull(`http://127.0.0.1:${server.port}/invalid-url/`)
       expect(dirs).toEqual([])
     }),
   )
@@ -103,7 +104,7 @@ describe("Discovery.pull", () => {
     Effect.gen(function* () {
       // any url not explicitly handled in server returns 404 text "Not Found"
       const discovery = yield* Discovery.Service
-      const dirs = yield* discovery.pull(`http://localhost:${server.port}/some-other-path/`)
+      const dirs = yield* discovery.pull(`http://127.0.0.1:${server.port}/some-other-path/`)
       expect(dirs).toEqual([])
     }),
   )
@@ -159,7 +160,7 @@ describe("Discovery.pull", () => {
       mutableDownloadCount = 0
       mutableFiles = ["SKILL.md", "old.md"]
       const discovery = yield* Discovery.Service
-      const url = `http://localhost:${server.port}/mutable/`
+      const url = `http://127.0.0.1:${server.port}/mutable/`
 
       const first = yield* discovery.pull(url)
       expect(yield* Effect.promise(() => Bun.file(path.join(first[0], "SKILL.md")).text())).toBe("# Old")

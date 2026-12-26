@@ -1737,6 +1737,7 @@ trailingSlashWellKnown.it.instance("wellknown URL with trailing slash is normali
 test("remote well-known config can use FetchHttpClient layer", async () => {
   let fetchedUrl: string | undefined
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch: (request) => {
       fetchedUrl = request.url

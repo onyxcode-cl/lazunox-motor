@@ -641,6 +641,7 @@ describe("http-recorder", () => {
   test("records to disk when the cassette is missing", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "http-recorder-auto-record-"))
     using server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: () => new Response('{"reply":"recorded"}', { headers: { "content-type": "application/json" } }),
     })
@@ -662,6 +663,7 @@ describe("http-recorder", () => {
     const first = Promise.withResolvers<void>()
     const completed: string[] = []
     using server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: async (request) => {
         const name = new URL(request.url).pathname.slice(1)
@@ -705,6 +707,7 @@ describe("http-recorder", () => {
   test("returns the live response while persisting its redacted snapshot", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "http-recorder-live-response-"))
     using server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: () =>
         new Response(JSON.stringify({ access_token: "live-secret", safe: true }), {
@@ -730,7 +733,7 @@ describe("http-recorder", () => {
 
   test("reconstructs responses with null-body statuses", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "http-recorder-no-content-"))
-    using server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 204 }) })
+    using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 204 }) })
     const previous = process.env.CI
     delete process.env.CI
     try {
@@ -752,6 +755,7 @@ describe("http-recorder", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "http-recorder-binary-"))
     const expected = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0x80])
     using server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: () => new Response(expected, { headers: { "content-type": "image/png" } }),
     })
@@ -778,7 +782,11 @@ describe("http-recorder", () => {
   })
 
   test("UnsafeCassetteError fails the request when a recording would write a known secret", async () => {
-    using server = Bun.serve({ port: 0, fetch: () => new Response("Bearer abcdefghijklmnopqrstuvwxyz1234") })
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("Bearer abcdefghijklmnopqrstuvwxyz1234"),
+    })
     const url = `http://127.0.0.1:${server.port}/leaky`
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "http-recorder-unsafe-"))
 

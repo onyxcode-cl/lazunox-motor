@@ -1,5 +1,5 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
-import { NodeHttpServer, NodeServices } from "@effect/platform-node"
+import { NodeServices } from "@effect/platform-node"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { describe, expect } from "bun:test"
 import { Config, Context, Effect, FileSystem, Layer, Path } from "effect"
@@ -16,6 +16,7 @@ import { HEADER as FenceHeader } from "../../src/server/shared/fence"
 import { resetDatabase } from "../fixture/db"
 import { tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { ServidorHttp } from "../lib/http-server"
 
 // Flip the experimental workspaces flag so EventV2.run actually writes to
 // EventSequenceTable (the source of truth the fence middleware reads). Reset
@@ -46,7 +47,7 @@ const servedRoutes: Layer.Layer<never, Config.ConfigError, HttpServer.HttpServer
 
 const httpApiServerLayer = servedRoutes.pipe(
   Layer.provide(Socket.layerWebSocketConstructorGlobal),
-  Layer.provideMerge(NodeHttpServer.layerTest),
+  Layer.provideMerge(ServidorHttp.layerTest),
   Layer.provideMerge(NodeServices.layer),
 )
 

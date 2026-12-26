@@ -35,6 +35,7 @@ import { resetDatabase } from "../fixture/db"
 import { workspaceLayerWithRuntimeFlags } from "../fixture/workspace"
 import { tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { ServidorHttp } from "../lib/http-server"
 
 const testStateLayer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -52,7 +53,7 @@ const workspaceLayer = workspaceLayerWithRuntimeFlags({ experimentalWorkspaces: 
 const it = testEffect(
   Layer.mergeAll(
     testStateLayer,
-    NodeHttpServer.layerTest,
+    ServidorHttp.layerTest,
     NodeServices.layer,
     workspaceLayer,
     Socket.layerWebSocketConstructorGlobal,

@@ -53,6 +53,7 @@ function serveOAuthMcp(options: OAuthMcpOptions = {}) {
 
       await protocol.connect(transport)
       const http = Bun.serve({
+        hostname: "127.0.0.1",
         port: 0,
         async fetch(request) {
           const url = new URL(request.url)

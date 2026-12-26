@@ -78,6 +78,7 @@ function makeProvider(baseURL: string): Provider {
 test("discovers Modal workspace models", async () => {
   const requests: Array<{ authorization: string | null; path: string }> = []
   using server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       requests.push({
@@ -180,6 +181,7 @@ test("discovers Modal workspace models", async () => {
 
 test("hides Modal models when discovery fails", async () => {
   using server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch() {
       return new Response(null, { status: 503 })

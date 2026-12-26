@@ -1,4 +1,3 @@
-import { NodeHttpServer } from "@effect/platform-node"
 import { Session } from "@/session/session"
 import { describe, expect } from "bun:test"
 import { Effect, Layer } from "effect"
@@ -12,6 +11,7 @@ import {
   WorkspaceRoutingMiddleware,
 } from "../../src/server/routes/instance/httpapi/middleware/workspace-routing"
 import { testEffect } from "../lib/effect"
+import { ServidorHttp } from "../lib/http-server"
 
 const TestHttpApi = HttpApi.make("opencode-instance").addHttpApi(McpApi)
 const fakeSession = Layer.mock(Session.Service)({})
@@ -57,7 +57,7 @@ const it = testEffect(
       Layer.provide([passthroughAuthorization, passthroughInstanceContext, testWorkspaceRouting, fakeSession]),
     ),
     { disableListenLog: true, disableLogger: true },
-  ).pipe(Layer.provideMerge(NodeHttpServer.layerTest)),
+  ).pipe(Layer.provideMerge(ServidorHttp.layerTest)),
 )
 
 describe("mcp HttpApi OAuth", () => {

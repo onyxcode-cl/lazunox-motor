@@ -219,6 +219,7 @@ describe("plugin.codex", () => {
   test("sends token residency only to the ChatGPT Codex backend", async () => {
     const requests: Array<{ path: string; residency: string | null }> = []
     using server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
         requests.push({
@@ -390,6 +391,7 @@ describe("plugin.codex", () => {
     const apiRequests: { authorization: string | null; accountId: string | null; residency: string | null }[] = []
 
     using server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       async fetch(request) {
         const url = new URL(request.url)

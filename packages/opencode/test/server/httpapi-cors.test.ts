@@ -1,4 +1,4 @@
-import { NodeHttpServer, NodeServices } from "@effect/platform-node"
+import { NodeServices } from "@effect/platform-node"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { describe, expect } from "bun:test"
 import { Config, ConfigProvider, Effect, Layer } from "effect"
@@ -9,6 +9,7 @@ import { InstancePaths } from "../../src/server/routes/instance/httpapi/groups/i
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { resetDatabase } from "../fixture/db"
 import { testEffect } from "../lib/effect"
+import { ServidorHttp } from "../lib/http-server"
 
 const testStateLayer = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -36,7 +37,7 @@ const it = testEffect(
     testStateLayer,
     servedRoutes.pipe(
       Layer.provide(Socket.layerWebSocketConstructorGlobal),
-      Layer.provideMerge(NodeHttpServer.layerTest),
+      Layer.provideMerge(ServidorHttp.layerTest),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

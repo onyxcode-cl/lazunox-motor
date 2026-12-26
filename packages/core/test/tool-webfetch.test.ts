@@ -118,6 +118,7 @@ describe("WebFetchTool registration", () => {
     Effect.acquireUseRelease(
       Effect.sync(() =>
         Bun.serve({
+          hostname: "127.0.0.1",
           port: 0,
           fetch: (request) =>
             new URL(request.url).pathname === "/redirect"

@@ -639,6 +639,7 @@ function waitStreamingRequest(pathname: string) {
 
 beforeAll(() => {
   state.server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       const next = state.queue.shift()
