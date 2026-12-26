@@ -627,7 +627,10 @@ function isTitleRequest(body: unknown): boolean {
   if (!body || typeof body !== "object") return false
   const texto = JSON.stringify(body)
   // Lazunox: el fork cambió la instrucción del título (3de12f5, 14-nov-2026); se reconocen las dos.
-  return texto.includes("Generate a title for this conversation") || texto.includes("Generate only the final conversation title")
+  return (
+    texto.includes("Generate a title for this conversation") ||
+    texto.includes("Generate only the final conversation title")
+  )
 }
 
 namespace TestLLMServer {
@@ -807,5 +810,10 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         misses: Effect.sync(() => [...misses]),
       })
     }),
-  ).pipe(Layer.provide(HttpRouter.layer), Layer.provide(NodeHttpServer.layer(() => Http.createServer(), { port: 0 })))
+  ).pipe(
+    Layer.provide(HttpRouter.layer),
+    // Lazunox: solo en 127.0.0.1. Abierto en todas las interfaces, macOS puede darle un puerto que otro proceso ya tiene en 127.0.0.1, y las
+    // peticiones del motor las contesta ese otro proceso.
+    Layer.provide(NodeHttpServer.layer(() => Http.createServer(), { host: "127.0.0.1", port: 0 })),
+  )
 }
