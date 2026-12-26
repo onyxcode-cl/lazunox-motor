@@ -8,6 +8,8 @@ import { Effect } from "effect"
 import path from "node:path"
 import { ComprobacionCambio } from "@/session/comprobacion-cambio"
 import { MessageID, PartID, SessionID } from "@/session/schema"
+import { VerificadorEditado } from "@/session/verificador-editado"
+import { editDiff } from "@/tool/edit"
 import { it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
 
 const sessionID = SessionID.make("ses_discrepancia")
@@ -62,7 +64,7 @@ function seguir(...respuestas: Hecho[][]) {
     if (nota && destino) Object.assign(destino.state.metadata, { [ComprobacionCambio.NOTA]: nota })
     return nota
   })
-  return { r: ComprobacionCambio.resumir(mensajes), nota: notas.at(-1) }
+  return { r: ComprobacionCambio.resumir(mensajes), nota: notas.at(-1), mensajes }
 }
 
 const editar = (cuenta: string, archivo = "empaque.mjs", nombre = "cajas"): Hecho => ({
@@ -290,6 +292,114 @@ describe("la comprobación vive en un archivo y la orden no cambia", () => {
   const ver = (exit = 0) => orden("node ver.mjs", exit)
   const verPrueba = (exit = 0) => orden("node --test ver.test.mjs", exit)
   const TOCA = editar("Math.round((t * 1) / c)")
+
+  describe("dos éxitos con el mismo verificador", () => {
+    const inicial = [[SUBE], [escribe(barre(TECHO))], [ver()]]
+    const cambia = [[REDONDEA, escribe(barre(REDONDEO))], [ver()]]
+
+    test("si también cambia la cuenta esperada, avisa sin inventar un fallo ni pedir otro turno", () => {
+      const { r, nota } = seguir(...inicial, ...cambia, [ver()])
+      expect(r).toMatchObject({ estado: "por_confirmar", fallo: false })
+      expect(ComprobacionCambio.soloDuda(r)).toBe(true)
+      expect(ComprobacionCambio.siguiente(r, new Set())).toBeUndefined()
+      expect(nota).toBeUndefined()
+      expect(ComprobacionCambio.limite(r)).toContain("Ambas comprobaciones pasaron")
+      expect(ComprobacionCambio.limite(r)).not.toContain("falló")
+    })
+
+    test("también detecta un cambio de referencia en Python", () => {
+      const archivo = (expr: string): Hecho => ({
+        tool: "write",
+        input: { filePath: "/p/revisa.py", content: "from empaque import cajas\n" + barrePy(expr) },
+        metadata: {},
+        output: "",
+      })
+      const corre = () => orden("python3 revisa.py")
+      const { r } = seguir(
+        [editar("-(-t // c)", "empaque.py")],
+        [archivo("(a + b - 1) // b")],
+        [corre()],
+        [editar("int(t / c + 0.5)", "empaque.py"), archivo("(2 * a + b) // (2 * b)")],
+        [corre()],
+      )
+      expect(r).toMatchObject({ estado: "por_confirmar", fallo: false })
+      expect(ComprobacionCambio.siguiente(r, new Set())).toBeUndefined()
+    })
+
+    test("recuperar el criterio y comprobarlo sobre la última versión quita la duda", () => {
+      expect(seguir(...inicial, ...cambia, [SUBE], [escribe(barre(TECHO))], [ver()]).r.estado).toBe("suficiente")
+    })
+
+    test("conservar el criterio y añadir casos al cambiar el cálculo basta", () => {
+      const { r } = seguir(...inicial, [editar("Math.ceil((t * 1) / c)"), escribe(barre(TECHO, 100))], [ver()])
+      expect(r.estado).toBe("suficiente")
+    })
+
+    test("un cambio de referencia sin retocar el producto no genera esta duda", () => {
+      expect(seguir(...inicial, [escribe(barre("Math.ceil(x / y)"))], [ver()]).r.estado).toBe("suficiente")
+    })
+
+    test("dos archivos distintos no son dos versiones de la misma prueba", () => {
+      const { r } = seguir(...inicial, [REDONDEA, escribe(barre(REDONDEO), "otro.mjs")], [orden("node otro.mjs")])
+      expect(r.estado).toBe("suficiente")
+    })
+
+    test("cambiar otro módulo no basta para atribuirle un cambio de criterio", () => {
+      const otro = editar("Math.ceil(t / c)", "otro.mjs", "lotes")
+      const comprueba = enJs(barre(TECHO))
+      const verifica = orden(comprueba.replaceAll("cajas", "lotes").replace("empaque.mjs", "otro.mjs"))
+      const { r } = seguir(...inicial, [otro, escribe(barre("Math.ceil(x / y)"))], [ver()], [verifica])
+      expect(r.estado).toBe("suficiente")
+      const ambos = seguir(...inicial, ...cambia, [otro], [verifica]).r
+      expect(ambos.criteriosCambiados).toEqual(["empaque.mjs"])
+      expect(ComprobacionCambio.limite(ambos)).not.toContain("otro.mjs")
+    })
+
+    test("el aviso nunca oculta un fallo posterior", () => {
+      const { r } = seguir(...inicial, ...cambia, [escribe(barre(TECHO))], [ver(1)])
+      expect(r).toMatchObject({ estado: "fallida", fallo: true })
+      expect(ComprobacionCambio.siguiente(r, new Set())).toBe("contraejemplo")
+    })
+
+    test("al leer parches prevalece un fallo documentado sobre la duda entre dos éxitos", () => {
+      const dos = seguir(...inicial, ...cambia).r
+      const fallo = seguir([REDONDEA], [escribe(barre(TECHO))], [ver(1)]).r
+      const duda = seguir([REDONDEA], [escribe(barre(TECHO))], [ver(1)], [TOCA], [escribe(barre(REDONDEO))], [ver()]).r
+      expect(ComprobacionCambio.alLeer(dos, fallo)).toBe(fallo)
+      expect(ComprobacionCambio.alLeer(fallo, dos)).toBe(fallo)
+      expect(ComprobacionCambio.alLeer(duda, dos)).toBe(duda)
+      expect(ComprobacionCambio.alLeer(dos, duda)).toBe(duda)
+    })
+
+    test.each(["edit", "apply_patch"])("revertir el producto no convierte la prueba en producto con %s", (tool) => {
+      const filePath = "/p/revisa.py"
+      const antes = "from empaque import cajas\n" + barrePy("(a + b - 1) // b") + "\n"
+      const ahora = "from empaque import cajas\n" + barrePy("(2 * a + b) // (2 * b)") + "\n"
+      const patch = editDiff(filePath, antes, ahora).patch
+      const versiones = VerificadorEditado.versiones(antes, ahora)
+      const { r, mensajes } = seguir(
+        [editar("-(-t // c)", "empaque.py")],
+        [{ tool: "write", input: { filePath, content: antes }, metadata: { exists: false }, output: "" }],
+        [orden("python3 revisa.py")],
+        [
+          editar("int(t / c + 0.5)", "empaque.py"),
+          {
+            tool,
+            input: { filePath },
+            metadata:
+              tool === "edit"
+                ? { diff: patch, versiones }
+                : { files: [{ filePath, type: "update", patch, versiones }] },
+            output: "",
+          },
+        ],
+        [orden("python3 revisa.py")],
+      )
+      expect(r).toMatchObject({ estado: "por_confirmar", fallo: false, archivos: ["empaque.py"] })
+      const sin = ComprobacionCambio.resumir(mensajes, undefined, new Set([path.resolve("/p/empaque.py")]))
+      expect(sin.estado).toBe("no_aplica")
+    })
+  })
 
   const diagnostico = (instruccion: string, esperado = TECHO, tope = 60) =>
     `for (let x = 0; x <= ${tope}; x++) for (let y = 1; y <= 20; y++) {

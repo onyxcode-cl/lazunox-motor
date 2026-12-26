@@ -27,7 +27,7 @@ export type Estado =
   | "insuficiente"
   /** La comprobación es de una versión anterior del código. */
   | "anterior"
-  /** Antes falló y después del último cambio se comprobó algo, pero no consta que repita los casos que fallaron. */
+  /** La última comprobación no confirma lo que se exigía antes. */
   | "por_confirmar"
   | "fallida"
 
@@ -50,6 +50,8 @@ export interface Resultado {
    * `cambiado`: se editó el código y pasó otra que ya no exige lo mismo. No se pide nada más, pero la persona se entera.
    */
   otra?: "distinta" | "tapada" | "arranque" | "esperado" | "cambiado"
+  /** Cambiaron el cálculo y la referencia entre dos comprobaciones que pasaron. */
+  criteriosCambiados?: string[]
   /** Con `esperado`: la orden que falló llevaba también las pruebas del proyecto, y no consta que pasaran. */
   suite?: boolean
   /** Lo único que corrió sobre la versión final, si no llega a ser una comprobación del cambio. */
@@ -304,7 +306,8 @@ export function resumir(
   if (ediciones.some((e) => e.edicion)) {
     const porRuta = Map.groupBy(ediciones, (e) => path.normalize(e.archivo))
     const destinos = [...porRuta].flatMap(([ruta, historial]) =>
-      !revertidos.has(ruta) && CambioLogica.esCodigo(ruta) && !deComprobar(historial[0]!)
+      // Una reversión quita el módulo de lo pendiente, pero sigue siendo el destino de su prueba.
+      CambioLogica.esCodigo(ruta) && !deComprobar(historial[0]!)
         ? [{ ruta, nombres: [ProgramaComprobacion.modulo(ruta)] }]
         : [],
     )
@@ -578,6 +581,7 @@ export function resumir(
     return {
       ...datos,
       resultado: "visto" as const,
+      archivo: usados.length === 1 ? usados[0] : undefined,
       /** Terminó bien y nada tapa su resultado: lo que contiene, pasó. */
       limpia: !tapado && segmento.acredita,
       parada: parado,
@@ -616,6 +620,11 @@ export function resumir(
   const vigentes = new Set<string>()
   const funcionesDe = (temas: readonly string[]) => objetivos.flatMap((o) => (temas.includes(o.ruta) ? o.nombres : []))
   type Contrastes = Pick<Pendiente, "temas" | "programas" | "proyecto">
+  // El primer éxito sirve de referencia solo para el mismo guion y el mismo cálculo de este pedido.
+  const referencias = new Map<
+    string,
+    { prueba: Contrastes; paso: string; estado: "previa" | "cambio" | "confirmada" }
+  >()
   /** Un fallo se contrasta con cada orden posterior: sus programas se leen una vez. */
   const vistas = new Map<
     Contrastes,
@@ -641,9 +650,11 @@ export function resumir(
   /** O está escrito de otra forma, pero pasa por las mismas entradas que probaba el que falló. */
   const incluye = (ahora: Contrastes, antes: Contrastes) =>
     antes.programas.length > 0 && conFunciones(antes).every((v) => ProgramaAmpliado.incluye(conFunciones(ahora), v))
+  const locales = (ahora: Contrastes, antes: Contrastes) =>
+    [...conFunciones(ahora), ...conFunciones(antes)].flatMap((x) => x.funciones.map((f) => f.local))
   /** O es la misma, comparada igual de estricta, y solo cambia lo que se esperaba. */
   const discrepa = (ahora: Contrastes, antes: Contrastes) => {
-    const funciones = [...conFunciones(ahora), ...conFunciones(antes)].flatMap((x) => x.funciones.map((f) => f.local))
+    const funciones = locales(ahora, antes)
     return (
       antes.programas.length > 0 &&
       // Si es la misma y antes fallaba, lo que cambió fue otra cosa: cómo se lanzó, por ejemplo.
@@ -660,6 +671,28 @@ export function resumir(
       if (!VerificadorEditado.renombraIndices(antes.programas[0]!, ahora.programas[0]!)) return false
     }
     return conFunciones(antes).every((v) => ValorEsperado.mantiene(conFunciones(ahora), v))
+  }
+  const compararExitos = (r: Contrastes, archivo: string, c: Corrida, propia: boolean, bien: Set<string>) => {
+    const tema = r.temas[0]!
+    const calculo = logica.get(tema)!
+    if (calculo.nivel !== "calculo" || !bien.has(tema)) return
+    const anterior = !propia && c.inicio < calculo.fin
+    if (!anterior && !referencias.size) return
+    const clave = JSON.stringify([archivo, tema])
+    const ref = referencias.get(clave)
+    if (anterior) {
+      // Tras un fallo la cuenta puede haberse amoldado. No convertir ese éxito en la referencia.
+      if (ref || [...pendientes, ...dudosos.keys()].some((p) => p.temas.includes(tema))) return
+      if (entero(archivo, c.inicio)) referencias.set(clave, { prueba: r, paso: c.paso, estado: "previa" })
+      return
+    }
+    if (!ref || ref.estado === "confirmada" || ref.paso === c.paso) return
+    // Solo una diferencia comprobable genera la duda. Repetir la exigencia original sobre la versión final basta.
+    const previo = ref.prueba.programas[0]!
+    const final = r.programas[0]!
+    if (previo.codigo === final.codigo || repite(r, ref.prueba)) ref.estado = "confirmada"
+    else if (ref.estado === "previa" && ValorEsperado.cambia(final, previo, locales(r, ref.prueba)))
+      ref.estado = "cambio"
   }
   let contraste: string | undefined
   let anterior = false
@@ -744,6 +777,8 @@ export function resumir(
         motivos.delete(tema)
         if (vigente) vigentes.add(tema)
       }
+      if (r.resultado === "visto" && r.limpia && r.archivo && r.temas.length === 1 && r.programas.length === 1)
+        compararExitos(r, r.archivo, c, propia, bien)
       for (const p of dudosos.keys())
         if (
           r.resultado === "visto" &&
@@ -830,6 +865,12 @@ export function resumir(
   const formula = motivo === "copia" ? formulas.get(corto!) : undefined
   if (bien && !faltan.length) {
     const [duda] = dudosos.values()
+    if (!duda && referencias.size) {
+      const criteriosCambiados = [...referencias.values()].flatMap((ref) =>
+        ref.estado === "cambio" ? [path.basename(ref.prueba.temas[0]!)] : [],
+      )
+      if (criteriosCambiados.length) return { ...base, estado: "por_confirmar", otra: "cambiado", criteriosCambiados }
+    }
     return {
       ...base,
       estado: duda ? "por_confirmar" : "suficiente",
@@ -1008,7 +1049,7 @@ export function avisados(messages: readonly SessionV1.WithParts[]) {
 
 export const falta = (r: Resultado) => r.estado !== "no_aplica" && r.estado !== "suficiente"
 
-/** La versión final está comprobada, pero antes falló otra y no consta que esta exija lo mismo. La persona se entera; no se pide nada. */
+/** La versión final está comprobada, pero queda una duda sobre la exigencia anterior. */
 export const soloDuda = (r: Resultado) => !!r.otra && !r.fallo
 
 /**
@@ -1016,6 +1057,10 @@ export const soloDuda = (r: Resultado) => !!r.otra && !r.fallo
  * reescrito parece lógica sin comprobar: haría pedir otra comprobación en vez de lo que falta, o pedir donde solo había que avisar.
  */
 export function alLeer(directo: Resultado | undefined, leido: Resultado) {
+  // Un fallo documentado tiene prioridad sobre una duda entre dos ejecuciones exitosas.
+  if (directo?.criteriosCambiados && leido.fallo) return leido
+  if (leido.criteriosCambiados && (directo?.fallo || (directo?.otra === "cambiado" && !directo.criteriosCambiados)))
+    return directo
   if ((directo?.otra !== "cambiado" && directo?.otra !== "esperado") || !falta(leido)) return leido
   // Si ya consta que cambió lo esperado y no el código, reescribir la comprobación no es haberlo corregido.
   return soloDuda(leido) && directo.otra !== "esperado" ? leido : directo
@@ -1261,6 +1306,8 @@ const SOLO = {
 /** Lo que ve la persona cuando el pedido se cierra sin poder confirmar el cambio. */
 export function limite(r: Resultado) {
   const de = lista(r.archivos)
+  if (r.criteriosCambiados)
+    return `Aviso de Lazunox: al cambiar ${lista(r.criteriosCambiados)} también cambió lo que exigía la prueba. Ambas comprobaciones pasaron, pero falta confirmar que la versión final cumpla el criterio original.`
   if (r.otra && (r.estado === "fallida" || r.otra === "esperado" || r.otra === "cambiado"))
     return `Aviso de Lazunox: una comprobación de ${de} falló. Después ${SIN_CONFIRMAR[r.otra]}${
       r.suite ? " Tampoco consta que pasen las pruebas del proyecto." : ""
