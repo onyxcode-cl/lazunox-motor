@@ -28,7 +28,7 @@ const NOMBRE = o(
   "petici[oó]n",
   "instrucci[oó]n",
 )
-const PARADO = o("detenid[oa]", "parad[oa]", "cancelad[oa]", "interrumpid[oa]", "pausad[oa]")
+const PARADO = o("detenid[oa]", "parad[oa]", "cancelad[oa]", "interrumpid[oa]", "pausad[oa]", "suspendid[oa]")
 const PARTICIPIO = o(PARADO, "pendiente")
 const PARE = o(
   "detuve",
@@ -70,13 +70,15 @@ const RELATIVO = o(
 const EL = "(?:(?:el|la|mi|tu|es[ea]|est[ea]|aquel|aquella) )?"
 const nombrada = (que: string) => `${EL}(?:(?:[uú]ltim[oa]|mism[oa]) )?${NOMBRE} ${que}`
 const DETUVE_EN = "(?:stopped|paused|cancell?ed|interrupted)"
-const TAREA_EN = "(?:task|request|work|job)"
+const TAREA_EN = "(?:task|request|work|job|assignment)"
 
 /**
  * Cada manera de nombrar algo se cambia por una letra antes de mirar la orden: así la gramática de las órdenes es corta y rápida. El texto ya
  * está en minúsculas, de modo que una mayúscula solo puede ser una de estas. De arriba abajo, de lo más concreto a lo más vago.
  */
 const NOMBRES = {
+  // El artículo portugués distingue «o pedido» del español «pedido» y sus complementos.
+  B: "o pedido",
   // «Lo que detuve», «eso que dejé a medias».
   P: o(`lo ${o(PARADO, QUE_PARE)}`, `(?:eso|esto|aquello) ${QUE_PARE}`),
   // «La tarea que detuve», «el trabajo cancelado».
@@ -90,10 +92,10 @@ const NOMBRES = {
   // Lo demás que puede señalar a lo detenido, según el verbo.
   O: o(
     `(?:eso|esto|ello|aquello) ${RELATIVO}`,
-    `lo ${o("mismo", "anterior", "de antes", "pendiente", RELATIVO)}`,
+    `lo ${o("mismo", "anterior", "de antes", "pendiente", "que (?:falta|queda)", RELATIVO)}`,
     nombrada(o("pendiente" + quiza(RELATIVO), RELATIVO)),
   ),
-  E: "eso",
+  E: "eso(?: mismo)?",
   L: "ello",
   T: `(?:el|la|es[ea]) ${NOMBRE}`,
   V: o("esto", "aquello", `${EL}(?:(?:[uú]ltim[oa]|mism[oa]) )?${NOMBRE}`),
@@ -135,7 +137,7 @@ const DETENIDO = "[PQH]"
 const COSA_EN = "[XYZI]"
 const DETENIDO_EN = "[XY]"
 const DONDE = o(
-  "(?:desde |en |de )?donde (?:(?:te )?quedaste|(?:nos )?quedamos|ibas|estabas|est[aá]bamos|(?:l[oa] )?(?:dejaste|dejamos))",
+  "(?:(?:desde|en|de) (?:el punto (?:en )?)?)?donde (?:(?:te )?quedaste|(?:nos )?quedamos|ibas|estabas|est[aá]bamos|(?:l[oa] )?(?:dejaste|dejamos))",
   `desde (?:ah[ií]|donde (?:qued[oó]|(?:l[oa] |te )?${DETUVE}|se (?:detuvo|cort[oó]|interrumpi[oó]|par[oó])))`,
   "en H",
 )
@@ -144,7 +146,7 @@ const TRABAJANDO = o("trabajando", "haci[eé]ndolo", `haciendo ${COSA}`) + quiza
 
 const DONDE_EN = "(?:from there|(?:from )?where (?:you|we) (?:left|stopped)(?: off)?)"
 
-const POR_FAVOR = o("por ?favor", "porfa(?:vor|vorcito|s)?", "porfis", "please")
+const POR_FAVOR = o("por ?favor", "porfa(?:vor|vorcito|s)?", "porfis", "xfa", "please", "pls")
 const E = `(?:(?: ,)? ${POR_FAVOR}(?: ,)?| al ?tiro)? `
 
 const OTRA = o("de nuevo", "otra vez", "nuevamente")
@@ -165,16 +167,24 @@ const HACER = o(
 const SEGUIR = o(
   `(?:retomar|reanudar) ${COSA}`,
   "(?:retomar|reanudar)l[oa]",
-  `(?:continuar|reactivar|(?:continuar|seguir|proseguir) con) ${DETENIDO}`,
+  `(?:continuar|reactivar|(?:continuar|seguir|proseguir) con|(?:volver a )?trabajar en) ${DETENIDO}`,
   `(?:continuar|seguir|proseguir) ${DONDE}`,
   `volver ${ADONDE}`,
 )
 const SEGUIR_EN = o(
-  `(?:resume|continue(?: with)?|(?:carry on|go on|keep going|proceed) with|(?:go back|get back|return) to|(?:keep|continue) working on) ${DETENIDO_EN}`,
+  `(?:resume|continue(?: with)?|(?:carry on|go on|keep going|proceed) with|(?:go back|get back|return) to|(?:keep|continue|resume) working on|pick (?:back )?up) ${DETENIDO_EN}`,
   `get back to I|(?:go|get) back to working on ${DETENIDO_EN}`,
 )
 
 const Y_TERMINALA = "(?: y (?:term[ií]nal[oa]|ac[aá]bal[oa]|compl[eé]tal[oa]))?"
+
+// En portugués «pode continuar» también pregunta por capacidad. Se exige un punto de regreso o la tarea interrumpida.
+const TAREFA = "(?:a tarefa|o trabalho|B)"
+const VOLTAR = o(
+  "(?:de )?onde (?:paramos|voc[eê] parou|parou|ficamos)",
+  `(?:com )?(?:${TAREFA}|o) que (?:eu )?(?:parei|pausei|interrompi|cancelei)`,
+  `(?:com )?${TAREFA} (?:interrompid[oa]|pausad[oa]|cancelad[oa])`,
+)
 
 /** Formas que solo pueden ser una orden, o que con ese complemento se leen como una. */
 const CLARAS = [
@@ -207,6 +217,7 @@ const CLARAS = [
   `(?:haz|hacé|hagan?|hagamos|haced|hacer)${E}${PARADA}`,
   `ejecut(?:á|en|emos|ad|ar)${E}${PARADA}`,
   `reactiv(?:a|á|e|en|emos|ad|ar)${E}${PARADA}`,
+  `(?:pon|ponga|pongan|pongamos) en marcha ${PARADA}`,
   `(?:termin|acab|complet)(?:a|á|en|emos|ad|ar)${E}P`,
   `${PARADA}(?: ,)? (?:hazl[oa]|hacel[oa]|h[aá]ganl[oa]|h[aá]gal[oa]|react[ií]v[ae]n?l[oa])`,
   // Deseo y permiso.
@@ -219,8 +230,11 @@ const CLARAS = [
     `(?:termine[sn]?|acabe[sn]?|complete[sn]?) P`,
   )}`,
   `(?:puedes|pod[eé]s|pod[eé]is) ${SEGUIR}`,
+  `(?:(?:te|les) autorizo a|(?:(?:te|les) doy|tienes|tienen) permiso para) ${o("continuar|seguir|proseguir|retomar|reanudar", SEGUIR)}`,
+  `te doy permiso para que (?:sigas|contin[uú]es|retomes|reanudes)(?: ${o(CON, COSA)})?`,
   // «Ya puedes» da permiso ahora. Sin esa señal se conserva la lectura prudente de una posible pregunta.
-  `(?:ya|ahora s[ií]) (?:puedes|pod[eé]s|pod[eé]is) ${o("(?:continuar|seguir|proseguir)(?: con A)?", SEGUIR)}`,
+  `(?:ya|ahora(?: s[ií])?) (?:puedes|pod[eé]s|pod[eé]is) ${o("(?:continuar|seguir|proseguir)(?: con A)?", "retomar|reanudar", SEGUIR)}`,
+  `(?:ya|ahora(?: s[ií])?) pueden ${SEGUIR}`,
   `(?:quiero|necesito|(?:te|les?) pido) que (?:l[oa] )?(?:siga[sn]?|prosiga[sn]?|contin[uú]e[sn]?|retome[sn]?|reanude[sn]?)(?: ${o(CON, COSA, TRABAJANDO)})?`,
   `(?:lets )?(?:continue|carry on|go on|keep going)(?: (?:with )?${COSA_EN})?(?: ${DONDE_EN})?`,
   `(?:lets )?keep working(?: on ${COSA_EN})?`,
@@ -231,7 +245,10 @@ const CLARAS = [
   `(?:lets )?(?:finish|complete|do) X`,
   `i (?:want|need|would like) (?:you )?to ${SEGUIR_EN}`,
   `i (?:want|need|would like) you to (?:finish|complete|do) X`,
-  `you (?:can|may) (?:now )?${o("continue", "resume", "carry on", "go on", "keep going", SEGUIR_EN)}`,
+  `(?:now )?you (?:can|may) (?:now )?${o("continue", "resume", "carry on", "go on", "keep going", SEGUIR_EN)}`,
+  `(?:continu[ae]|retom[ae]|prossiga|siga|(?:pode|vamos) (?:continuar|retomar|prosseguir)) ${VOLTAR}`,
+  `(?:retom[ea]|(?:continue|siga|prossiga) com) ${TAREFA}`,
+  "(?:prossiga|proceed)",
   `i (?:want|need|would like) you to (?:continue|carry on|go on|keep going|resume)(?: (?:with )?${COSA_EN})?(?: ${DONDE_EN})?`,
 ]
 
@@ -254,8 +271,10 @@ const PEGADAS = o(
   `s[ií] ${PUES}`,
   "sí",
   `ya ${PUES}`,
-  `(?:ok|okey|okay|dale|vale|bueno)${quiza(PUES)}`,
+  `(?:ok|okey|okay|dale|vale|bueno)${quiza("nom[aá]s")}`,
   "mejor",
+  PUES,
+  "entonces",
   "yes",
   "yeah",
   "yep",
@@ -263,7 +282,11 @@ const PEGADAS = o(
   "go ahead(?: and)?",
   POR_FAVOR,
 )
-const SIN_QUERER = "(?:(?:l[oa]|te) detuve (?:sin querer|por error)|i stopped (?:I|you) by (?:mistake|accident))"
+const SIN_QUERER = o(
+  "(?:(?:l[oa]|te) detuve|(?:apret[eé]|puls[eé]|le di a) (?:detener|parar|cancelar)) (?:sin querer|por error)",
+  "i stopped (?:I|you) by (?:mistake|accident)",
+  "parei sem querer",
+)
 /** Sin una pausa detrás dirían otra cosa: «si sigue…» es una condición, y «ya sigue», «oye sigue» o «Claude sigue» cuentan algo. */
 const SUELTAS = o(
   "si",
@@ -275,9 +298,8 @@ const SUELTAS = o(
   "listo",
   "perfecto",
   "claro",
-  "pues",
   "gracias",
-  "perd[oó]n",
+  "perd[oó]n(?: por la interrupci[oó]n)?",
   "disculpa",
   "vamos",
   "venga",
@@ -289,11 +311,13 @@ const SUELTAS = o(
   SIN_QUERER,
   "thanks",
   "sorry",
+  "wrong button",
   "alright",
   LLAMADO,
 )
 const COLETILLA = o(
   PUES,
+  "entonces",
   "ya",
   "ahora(?: mismo)?",
   "al ?tiro",
@@ -320,14 +344,14 @@ const SENAL = new RegExp(`(?:^| )(?:${POR_FAVOR}|dale)(?: |$)`, "u")
 /** Solo letras y pausas. Comillas, signos de pregunta, dos puntos, cifras o marcas de código traen algo más que una orden. */
 const AJENO = /[^\p{L}\s.,!¡…]/u
 const GESTOS = /(?:👍|👌|🙏|🙂|😊)\p{Emoji_Modifier}?\uFE0F?/gu
+// Las dos decisiones deben leer el mismo texto aunque haya gestos entre palabras.
+const sinGestos = (texto: string) => texto.normalize("NFC").replace(GESTOS, " ")
 
 export function pideRetomar(texto: string) {
   // Un renglón con sangría es un bloque de código en Markdown.
   if (texto.length > 160 || /^(?: {4}|\t)/m.test(texto)) return false
-  const llano = texto
-    .normalize("NFC")
+  const llano = sinGestos(texto)
     .toLowerCase()
-    .replace(GESTOS, " ")
     .replace(/\blet['’]s\b/g, "lets")
     .replace(/\bi['’]d\b/g, "i would")
   if (AJENO.test(llano)) return false
@@ -344,6 +368,6 @@ export function pideRetomar(texto: string) {
  * «continúa» a secas, o un «volvamos a lo que estábamos haciendo», entonces, es seguir con eso otro. Solo tiene sentido para lo que `pideRetomar` acepta.
  */
 export const senalaLoDetenido = (texto: string) =>
-  /ret[oó]m|rean[uú]d|react[ií]v|resume|detuv|det[ei]n|par[eéa]|cancel|cort[eéaó]|interr[uú]mp|paus|anul|suspend|fren[eé]|stopped/iu.test(
-    texto.normalize("NFC"),
+  /ret[oó]m|rean[uú]d|react[ií]v|resume(?!\s+(?:that|this|it)\b)|detuv|det[ei]n|\bpar(?:[eéóo]|ei|ad[oa]|ar(?:te|l[ao])?)(?!\p{L})|cancel|cort[eéaó]|interr(?:[uú]mp|upted|omp)|paus|anul|suspend|fren[eé]|stopped/iu.test(
+    sinGestos(texto),
   )
