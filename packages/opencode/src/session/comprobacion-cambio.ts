@@ -388,7 +388,8 @@ export function resumir(
       return {
         p,
         codigo,
-        contrasta: CONTRASTA.test(codigo),
+        // Lo que no puede fallar no contrasta. Si falló, algo comparaba.
+        contrasta: CONTRASTA.test(c.exit === 0 ? ProgramaComprobacion.exigible(p, codigo) : codigo),
         temas: ProgramaComprobacion.ejerce(p, objetivos, proyecto, codigo),
       }
     })

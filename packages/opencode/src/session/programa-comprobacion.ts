@@ -67,6 +67,30 @@ export const limpio = (p: Programa) =>
     p.python ? "x.py" : "x.js",
   )
 
+/** Comparar algo consigo mismo: `equal(X, X)`, `expect(X).toBe(X)`, `assert X == X`. No puede fallar, así que no compara nada. */
+const CONSIGO = [
+  /\b(?:assert|(?:\w+\.)?\w*(?:[eE]qual|Same)\w*)\(\s*(\S[^\n;]{0,200}?)\s*(?:,|===?)\s*\1(?=\s*[,)])/g,
+  /\bexpect\(\s*(\S[^\n;]{0,200}?)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\(\s*\1(?=\s*\))/g,
+  /\bassert\s+(\S[^\n;]{0,200}?)\s*(?:==|\bis\b)\s*\1(?=\s*(?:$|[,;#]))/gm,
+]
+const IMPORTA =
+  /\bimport\b[^\n;()]*?\bfrom\s*""|\b(?:const|let|var)\s+[^\n;=]+=\s*(?:await\s+)?(?:require|import)\s*\([^()\n]*\)|^\s*(?:import|from)\s[^\n;]*/gm
+const cuadra = (texto: string) =>
+  [...texto].reduce((n, c) => (n < 0 ? n : n + ("([{".includes(c) ? 1 : ")]}".includes(c) ? -1 : 0)), 0) === 0
+
+/** El programa sin las comparaciones que no pueden hacerlo fallar. `codigo` es el mismo programa ya limpio. */
+export function exigible(p: Programa, codigo = limpio(p)) {
+  // Se mira con los textos puestos: dos llamadas con textos distintos no son la misma.
+  const crudo = CONSIGO.reduce(
+    (texto, forma) =>
+      texto.replace(forma, (todo, x: string) => (cuadra(x) && !/^\w*(?:\.\w*)?not/i.test(todo) ? "(0" : todo)),
+    p.codigo,
+  )
+  if (crudo === p.codigo) return codigo
+  // Lo que queda en la importación es el nombre de la herramienta, no una comparación.
+  return limpio({ ...p, codigo: crudo }).replace(IMPORTA, "")
+}
+
 /** Nombres de `a, { b, c as d }`, `{ a: b }`, `* as x` o `a as b`: el local y el que tiene en su archivo. */
 const parejas = (enlace: string) =>
   enlace

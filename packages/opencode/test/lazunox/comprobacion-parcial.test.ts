@@ -161,3 +161,45 @@ describe("una ejecución filtrada por nombre", () => {
     expect(estado(py, nombrada, corrige, [orden("pytest test_viejo.py")]).fallo).toBe(false)
   })
 })
+
+const enJs = (cuerpo: string, exit = 0) =>
+  orden(
+    `node --input-type=module - <<'JS'\nimport assert from "node:assert"\nimport { tarifa } from "./tarifa.mjs"\nfor (let i = 0; i < 99; i++) for (let j = 1; j < 20; j++) {\n  ${cuerpo}\n}\nJS`,
+    { exit },
+    exit ? DIFERENCIA : "bien",
+  )
+const enPy = (cuerpo: string) =>
+  orden(
+    `python3 - <<'PY'\nfrom tarifa import tarifa\nfor i in range(99):\n    for j in range(1, 20):\n        ${cuerpo}\nPY`,
+    {},
+    "bien",
+  )
+
+describe("comparar algo consigo mismo", () => {
+  test.each([
+    "assert.equal(tarifa(i, j), tarifa(i, j))",
+    "assert.strictEqual(tarifa(i, j), tarifa(i, j), `${i}/${j}`)",
+    "assert(tarifa(i, j) === tarifa(i, j))",
+    "expect(tarifa(i, j)).toBe(tarifa(i, j))",
+  ])("no contrasta: %s", (cuerpo) =>
+    expect(estado(js, [enJs(cuerpo)])).toMatchObject({ estado: "insuficiente", motivo: "contraste" }),
+  )
+  test.each(["assert tarifa(i, j) == tarifa(i, j)", "assert tarifa(i, j) == tarifa(i, j), (i, j)"])(
+    "tampoco en Python: %s",
+    (cuerpo) => expect(estado(py, [enPy(cuerpo)])).toMatchObject({ estado: "insuficiente", motivo: "contraste" }),
+  )
+  test.each([
+    "assert.equal(tarifa(i, j), suma(i, j))",
+    "assert.equal(tarifa(i, j), tarifa(j, i))",
+    "assert.equal(tarifa(i, j), tarifa(i, j - 1) + j)",
+    "assert.equal(suma(i, suma(i, j)), tarifa(i, j))",
+    "assert.equal(tarifa(i, 'a'), tarifa(i, 'b'))",
+    "assert.equal(tarifa(i, j), tarifa(i, j)); assert.equal(tarifa(i, j), suma(i, j))",
+  ])("una relación entre dos cuentas distintas sí: %s", (cuerpo) =>
+    expect(estado(js, [enJs(cuerpo)]).motivo).not.toBe("contraste"),
+  )
+  test("en Python una comparación encadenada sí contrasta", () =>
+    expect(estado(py, [enPy("assert tarifa(i, j) == tarifa(i, j) == suma(i, j)")]).motivo).not.toBe("contraste"))
+  test("si la orden falló, el fallo cuenta", () =>
+    expect(estado(js, [enJs("assert.equal(tarifa(i, j), tarifa(i, j))", 1)]).fallo).toBe(true))
+})
