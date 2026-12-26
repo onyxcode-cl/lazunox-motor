@@ -111,6 +111,7 @@ export const InitPayload = Schema.Struct({
 })
 // Lazunox: providerID/modelID ahora son opcionales (sin ellos se usa el modelo de la sesión: la app llamaba sin modelo y recibía 400).
 // `upTo` = «compactar hasta aquí»: id de un mensaje de la persona; todo lo anterior se resume y desde él se conserva íntegro.
+// `freeOnly`: true = solo tarifa cero; false = pago elegido, solo para este resumen y con el modelo de la petición; ausente = hereda el límite.
 export const SummarizePayload = Schema.Struct({
   providerID: Schema.optional(ProviderV2.ID),
   modelID: Schema.optional(ModelV2.ID),

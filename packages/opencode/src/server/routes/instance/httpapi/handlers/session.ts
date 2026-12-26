@@ -376,7 +376,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         model,
         auto: ctx.payload.auto ?? false,
         tail: ctx.payload.upTo,
-        freeOnly: ctx.payload.freeOnly,
+        // Sin modelo en la petición no hay elección que levante el límite heredado.
+        freeOnly: ctx.payload.modelID === undefined && !ctx.payload.freeOnly ? undefined : ctx.payload.freeOnly,
       })
       yield* promptSvc.loop({ sessionID })
       return true
