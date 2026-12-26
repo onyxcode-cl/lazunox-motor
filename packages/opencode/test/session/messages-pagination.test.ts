@@ -5,6 +5,8 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Effect, Option } from "effect"
 import { Session as SessionNs } from "@/session/session"
 import { MessageV2 } from "../../src/session/message-v2"
+import { SessionSummary } from "../../src/session/summary"
+import { agrupar, arbolesDe } from "../../src/session/turnos"
 import { MessageID, PartID, type SessionID } from "../../src/session/schema"
 
 import { NotFoundError } from "@/storage/storage"
@@ -128,6 +130,103 @@ const addCompactionPart = Effect.fn("Test.addCompactionPart")(function* (
     auto: true,
     tail_start_id: tailStartID,
   } as any)
+})
+
+const summary = testEffect(
+  LayerNode.compile(LayerNode.group([SessionSummary.node, SessionNs.node, MessageV2.node, SessionProjector.node])),
+)
+
+summary.instance("lee solo el diff de la persona en la sesión solicitada", () =>
+  withSession(({ session, sessionID }) =>
+    withSession(({ sessionID: other }) =>
+      Effect.gen(function* () {
+        const summaries = yield* SessionSummary.Service
+        const messageID = yield* addUser(sessionID, "Pedido")
+        const info = yield* MessageV2.getInfo({ sessionID, messageID })
+        if (info.role !== "user") throw new Error("Falta el pedido")
+        const change = { file: "a.ts", additions: 1, deletions: 0, patch: "+x" }
+        yield* session.updateMessage({ ...info, summary: { diffs: [change] } })
+        const assistant = yield* addAssistant(sessionID, messageID)
+        expect(yield* summaries.diff({ sessionID, messageID })).toEqual([change])
+        expect(yield* summaries.diff({ sessionID: other, messageID })).toEqual([])
+        expect(yield* summaries.diff({ sessionID, messageID: assistant })).toEqual([])
+        expect(yield* summaries.diff({ sessionID })).toEqual([])
+      }),
+    ),
+  ),
+)
+
+describe("MessageV2.snapshotTurn", () => {
+  it.instance("conserva todas las instantáneas del pedido aun con varios turnos intercalados", () =>
+    withSession(({ session, sessionID }) =>
+      Effect.gen(function* () {
+        const id = yield* addUser(sessionID, "Pedido")
+        const start = yield* addAssistant(sessionID, id)
+        yield* session.updatePart({
+          sessionID,
+          messageID: start,
+          id: PartID.ascending(),
+          type: "step-start",
+          snapshot: "a",
+        })
+        yield* session.updatePart({ sessionID, messageID: start, id: PartID.ascending(), type: "text", text: "salida" })
+        const other = yield* addUser(sessionID, "Otro")
+        const unrelated = yield* addAssistant(sessionID, other)
+        yield* session.updatePart({
+          sessionID,
+          messageID: unrelated,
+          id: PartID.ascending(),
+          type: "step-start",
+          snapshot: "x",
+        })
+        const finish = yield* addAssistant(sessionID, id)
+        yield* session.updatePart({
+          sessionID,
+          messageID: finish,
+          id: PartID.ascending(),
+          type: "patch",
+          hash: "b",
+          files: ["index.ts"],
+        })
+        yield* session.updatePart({
+          sessionID,
+          messageID: finish,
+          id: PartID.ascending(),
+          type: "step-finish",
+          snapshot: "c",
+          cost: 0,
+          reason: "stop",
+          tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+        })
+        const all = yield* session.messages({ sessionID })
+        const current = yield* MessageV2.snapshotTurn({ sessionID, messageID: id })
+        expect(current.map((m) => m.info.id)).toEqual([id, start, finish])
+        expect(current.flatMap((m) => m.parts.map((p) => p.type))).toEqual(["step-start", "patch", "step-finish"])
+        expect(arbolesDe(agrupar(current)[0])).toEqual(arbolesDe(agrupar(all)[0]))
+        expect(yield* MessageV2.snapshotTurn({ sessionID, messageID: start })).toEqual([])
+        expect(yield* MessageV2.getInfo({ sessionID, messageID: id })).toEqual(all[0].info)
+      }),
+    ),
+  )
+
+  it.instance("no mezcla sesiones ni pierde el final de un turno de más de cien mensajes", () =>
+    withSession(({ sessionID }) =>
+      withSession(({ sessionID: other }) =>
+        Effect.gen(function* () {
+          const messageID = yield* addUser(sessionID)
+          const ids = [messageID]
+          for (let i = 0; i < 101; i++) ids.push(yield* addAssistant(sessionID, messageID))
+          yield* addAssistant(other, messageID)
+          const current = yield* MessageV2.snapshotTurn({ sessionID, messageID })
+          expect(current.map((m) => m.info.id)).toEqual(ids)
+          expect(yield* MessageV2.snapshotTurn({ sessionID: other, messageID })).toEqual([])
+          expect(Option.isNone(yield* MessageV2.getInfo({ sessionID: other, messageID }).pipe(Effect.option))).toBe(
+            true,
+          )
+        }),
+      ),
+    ),
+  )
 })
 
 describe("MessageV2.page", () => {

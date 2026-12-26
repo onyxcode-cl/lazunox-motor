@@ -190,17 +190,22 @@ const older = (row: Cursor) =>
 const newer = (row: Cursor) =>
   or(gt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), gt(MessageTable.id, row.id)))
 
-function hydrate(db: Database.Interface["db"], rows: (typeof MessageTable.$inferSelect)[], partType?: Part["type"]) {
+function hydrate(
+  db: Database.Interface["db"],
+  rows: (typeof MessageTable.$inferSelect)[],
+  partType?: Part["type"] | Part["type"][],
+) {
   const ids = rows.map((row) => row.id)
   const partByMessage = new Map<string, Part[]>()
   return Effect.gen(function* () {
     if (ids.length > 0) {
       // La página y su cursor dependen de los mensajes. Solo se filtran las partes que SQLite devuelve a JS.
       const messages = inArray(PartTable.message_id, ids)
+      const type = sql`json_extract(${PartTable.data}, '$.type')`
       const partRows = yield* db
         .select()
         .from(PartTable)
-        .where(partType ? and(messages, sql`json_extract(${PartTable.data}, '$.type') = ${partType}`) : messages)
+        .where(partType ? and(messages, inArray(type, Array.isArray(partType) ? partType : [partType])) : messages)
         .orderBy(PartTable.message_id, PartTable.id)
         .all()
         .pipe(Effect.orDie)
@@ -738,7 +743,36 @@ export function parts(messageID: MessageID) {
   })
 }
 
-export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+/** Solo para conservar instantáneas. Las respuestas de un turno pueden estar intercaladas con otros pedidos. */
+export const snapshotTurn = Effect.fn("MessageV2.snapshotTurn")(function* (input: {
+  sessionID: SessionID
+  messageID: MessageID
+}) {
+  const { db } = yield* Database.Service
+  const rows = yield* db
+    .select()
+    .from(MessageTable)
+    .where(
+      and(
+        eq(MessageTable.session_id, input.sessionID),
+        or(
+          eq(MessageTable.id, input.messageID),
+          sql`json_extract(${MessageTable.data}, '$.parentID') = ${input.messageID} AND json_extract(${MessageTable.data}, '$.role') = 'assistant'`,
+        ),
+      ),
+    )
+    .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
+    .all()
+    .pipe(Effect.orDie)
+  if (!rows.some((row) => row.id === input.messageID && row.data.role === "user")) return []
+  const result: WithParts[] = []
+  for (let i = 0; i < rows.length; i += 100) {
+    result.push(...(yield* hydrate(db, rows.slice(i, i + 100), ["step-start", "step-finish", "patch"])))
+  }
+  return result
+})
+
+export const getInfo = Effect.fn("MessageV2.getInfo")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
   const { db } = yield* Database.Service
   const row = yield* db
     .select()
@@ -747,8 +781,12 @@ export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: Ses
     .get()
     .pipe(Effect.orDie)
   if (!row) return yield* new NotFoundError({ message: `Message not found: ${input.messageID}` })
+  return info(row)
+})
+
+export const get = Effect.fn("MessageV2.get")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
   return {
-    info: info(row),
+    info: yield* getInfo(input),
     parts: yield* parts(input.messageID),
   }
 })
