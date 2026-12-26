@@ -150,8 +150,63 @@ it.instance(
   { git: true },
 )
 
-// Un git que falla UNA vez en la orden indicada y después funciona: así se ve un fallo pasajero (antivirus, bloqueo, falta de memoria).
 const posix = process.platform !== "win32" ? it.instance : it.instance.skip
+
+posix(
+  "consulta info/exclude una vez por captura y vuelve a incluir archivos al quitar la regla o reducir su tamaño",
+  Effect.gen(function* () {
+    const dir = (yield* TestInstance).directory
+    const snap = yield* Snapshot.Service
+    const antes = (yield* snap.track())!
+    yield* escribir(dir, {
+      ".git/info/exclude": "omitido.txt\n",
+      "omitido.txt": "por regla\n",
+      "grande.txt": new Uint8Array(2 * 1024 * 1024 + 1),
+      "normal.txt": "visible\n",
+    })
+
+    const real = Bun.which("git")!
+    const previo = process.env.PATH
+    const [primera, segunda, tercera] = yield* Effect.acquireUseRelease(
+      Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "lzx-git-consultas-"))),
+      (falso) =>
+        Effect.gen(function* () {
+          const guion = `#!/bin/sh
+case "$*" in
+  *rev-parse*--git-path*info/exclude*) printf x >> "${falso}/consultas";;
+  *check-ignore*) if [ -f "${falso}/cambiar" ]; then rm "${falso}/cambiar"; : > "${dir}/.git/info/exclude"; fi;;
+esac
+exec "${real}" "$@"
+`
+          yield* Effect.promise(() => fs.writeFile(path.join(falso, "git"), guion, { mode: 0o755 }))
+          process.env.PATH = `${falso}:${previo}`
+          const inicial = yield* snap.capturar()
+          expect(yield* leer(falso, "consultas")).toBe("x")
+          yield* escribir(dir, { ".git/info/exclude": "", "grande.txt": "corto\n" })
+          const final = yield* snap.capturar()
+          expect(yield* leer(falso, "consultas")).toBe("xx")
+          // Retirar la regla después de enumerar obliga a leer una vez más los candidatos.
+          yield* escribir(dir, { ".git/info/exclude": "oculto.txt\n", "oculto.txt": "nuevo", "normal.txt": "editado" })
+          yield* escribir(falso, { cambiar: "" })
+          const concurrente = yield* snap.capturar()
+          expect(yield* leer(falso, "consultas")).toBe("xxxx")
+          return [inicial, final, concurrente] as const
+        }),
+      (falso) =>
+        Effect.promise(async () => {
+          process.env.PATH = previo
+          await fs.rm(falso, { recursive: true, force: true })
+        }),
+    )
+    expect(primera.completa && segunda.completa && tercera.completa).toBe(true)
+    expect(nombres((yield* snap.patchHasta(antes, primera)).files)).toEqual(["normal.txt"])
+    expect(nombres((yield* snap.patchHasta(primera.hash!, segunda)).files)).toEqual(["grande.txt", "omitido.txt"])
+    expect(nombres((yield* snap.patchHasta(segunda.hash!, tercera)).files)).toEqual(["normal.txt", "oculto.txt"])
+  }),
+  { git: true },
+)
+
+// Un git que falla UNA vez en la orden indicada y después funciona: así se ve un fallo pasajero (antivirus, bloqueo, falta de memoria).
 for (const orden of ["diff-files", "ls-files", "add", "rm"]) {
   posix(
     `un fallo pasajero de «git ${orden}» no se lee como «no cambió nada»`,

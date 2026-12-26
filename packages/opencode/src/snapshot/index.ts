@@ -279,21 +279,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const result = yield* git(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
             cwd: state.worktree,
           })
-          const file = result.text.trim()
-          if (!file) return
-          if (!(yield* exists(file))) return
-          return file
+          return result.code === 0 ? result.text.trim() || undefined : undefined
         })
 
-        const sync = Effect.fnUntraced(function* (list: string[] = []) {
-          const file = yield* excludes()
+        const sync = Effect.fnUntraced(function* (rules: string, list: string[] = []) {
           const target = path.join(state.gitdir, "info", "exclude")
-          const text = [
-            file ? (yield* read(file)).trimEnd() : "",
-            ...list.map((item) => `/${item.replaceAll("\\", "/")}`),
-          ]
-            .filter(Boolean)
-            .join("\n")
+          const text = [rules, ...list.map((item) => `/${item.replaceAll("\\", "/")}`)].filter(Boolean).join("\n")
           yield* fs.ensureDir(path.join(state.gitdir, "info")).pipe(Effect.orDie)
           yield* fs.writeFileString(target, text ? `${text}\n` : "").pipe(Effect.orDie)
         })
@@ -338,9 +329,13 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
-        /** Pone al día el índice. Devuelve si pudo medir toda la carpeta. */
-        const add = Effect.fnUntraced(function* () {
-          yield* sync()
+        const updateIndex = Effect.fnUntraced(function* () {
+          // Solo se reutiliza la ruta durante esta captura. La primera escritura retira los
+          // archivos grandes de la lista anterior por si ahora son pequeños.
+          const file = yield* excludes()
+          if (!file) return
+          const rules = (yield* read(file)).trimEnd()
+          yield* sync(rules)
           const [diff, other] = yield* Effect.all(
             [
               git([...quote, ...args(["diff-files", "--name-only", "-z", "--", "."])], {
@@ -400,9 +395,16 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             )).filter((item): item is string => Boolean(item)),
           )
           const block = new Set(untracked.filter((item) => large.has(item)))
-          yield* sync(Array.from(block))
+          // El proyecto puede editar sus exclusiones mientras enumeramos los archivos.
+          if ((yield* read(file)).trimEnd() !== rules) return
+          if (block.size) yield* sync(rules, Array.from(block))
           // Stage only the allowed candidate paths so snapshot updates stay scoped.
           return (yield* stage(allow.filter((item) => !block.has(item)))) && completa
+        })
+
+        /** Reintenta una vez si cambian las reglas o no se pudo determinar su ruta. */
+        const add = Effect.fnUntraced(function* () {
+          return (yield* updateIndex()) ?? (yield* updateIndex()) ?? false
         })
 
         const cleanup = Effect.fnUntraced(function* () {
