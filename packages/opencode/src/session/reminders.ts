@@ -108,6 +108,26 @@ function avisadasAntes(messages: readonly SessionV1.WithParts[], userID: Message
     }, new Set<string>())
 }
 
+/** Copia para el modelo con una nota al final del resultado de una herramienta. Lo guardado no cambia. */
+function conNota(messages: SessionV1.WithParts[], part: SessionV1.ToolPart, nota: string) {
+  const last = messages.at(-1)
+  if (!last || part.state.status !== "completed") return messages
+  const state = { ...part.state, output: part.state.output + "\n\n" + nota }
+  const parts = last.parts.map((item) => (item === part ? { ...part, state } : item))
+  return [...messages.slice(0, -1), { ...last, parts }]
+}
+
+/** Para un ayudante: solo la precisión de lo que editó. Las comprobaciones y el plan son de la conversación principal. */
+export function anotarPrecision(messages: SessionV1.WithParts[], userID: MessageID) {
+  const last = messages.at(-1)
+  if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
+  if (!precisionDelLote(last.parts)) return messages
+  const precision = precisionDelLote(last.parts, avisadasVigentes(avisadasAntes(messages, userID), last.parts))
+  return precision
+    ? conNota(messages, precision.part, textoParaElModelo(precision.part.tool, precision.aviso))
+    : messages
+}
+
 /** Solo anota el resultado de este paso en la copia para el modelo. Nunca abre un turno adicional. */
 export function recordarComprobacion(
   messages: SessionV1.WithParts[],
@@ -144,9 +164,7 @@ export function recordarComprobacion(
           ? textoParaElModelo(part.tool, plan.texto)
           : undefined
   if (!aviso) return messages
-  const state = { ...part.state, output: part.state.output + "\n\n" + aviso }
-  const parts = last.parts.map((item) => (item === part ? { ...part, state } : item))
-  return [...messages.slice(0, -1), { ...last, parts }]
+  return conNota(messages, part, aviso)
 }
 
 const terminales = new Set(["bash", "shell", "shell_wait"])
@@ -162,6 +180,10 @@ export const TODO_CLOSE =
 
 export function tracksTodos(session: Pick<Session.Info, "parentID" | "permission">, agent: string) {
   return session.parentID === undefined && agent !== "plan" && !marcaModoPlan(session.permission)
+}
+
+export function esAyudante(session: Pick<Session.Info, "parentID" | "permission">, agent: string) {
+  return session.parentID !== undefined && agent !== "plan" && !marcaModoPlan(session.permission)
 }
 
 /** Estado del bucle principal, fuera del historial que puede eliminar la compactación. */

@@ -2803,10 +2803,13 @@ const layer = Layer.effect(
             }
             if (!closeTodo && lastUser.format?.type !== "json_schema")
               yield* anotarComprobacion({ session, agent, lastUser, msgs, restantes: maxSteps - pasos + 1, leidos })
-            const recordar = trackTodo && !closeTodo && !isLastStep && lastUser.format?.type !== "json_schema"
-            const history = recordar
-              ? todoProgress.anotar(msgs, lastUser.id)
-              : msgs
+            const recordar = !closeTodo && !isLastStep && lastUser.format?.type !== "json_schema"
+            const history =
+              recordar && trackTodo
+                ? todoProgress.anotar(msgs, lastUser.id)
+                : recordar && SessionReminders.esAyudante(session, agent.name)
+                  ? SessionReminders.anotarPrecision(msgs, lastUser.id)
+                  : msgs
             const modelMsgs = yield* MessageV2.toModelMessagesEffect(history, model)
             // Lazunox (Q1.1): mientras haya conectores MCP conectando, nota efímera al final (no se guarda ni toca el sistema fijo: la caché del inicio se conserva).
             // Solo se nombran los conectores cuyas herramientas el agente podría ver: misma comprobación que oculta las herramientas MCP

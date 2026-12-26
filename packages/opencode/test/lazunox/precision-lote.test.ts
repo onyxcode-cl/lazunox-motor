@@ -2,9 +2,12 @@ import { expect } from "bun:test"
 import { Effect, Fiber } from "effect"
 import path from "path"
 import { Permission } from "../../src/permission"
+import { SessionReminders } from "../../src/session/reminders"
+import { SessionPrompt } from "../../src/session/prompt"
+import { Session } from "../../src/session/session"
 import { Todo } from "../../src/session/todo"
 import { reply } from "../lib/llm-server"
-import { it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
+import { conEntorno, it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
 
 const nota = "Precisión en Math.floor"
 const cuenta = (inputs: Record<string, unknown>[]) =>
@@ -93,4 +96,38 @@ it.instance("precisión: ni una edición rechazada ni un turno detenido dejan un
     expect(avisos.slice(previas).length).toBeGreaterThan(0)
     expect(avisos.slice(previas).every((n) => n === 0)).toBe(true)
   }),
+)
+
+it.instance("precisión en un ayudante que edita: solo ese aviso; en modo plan, ninguno", () =>
+  conEntorno("LAZUNOX_COMPROBAR_EDICION", "1", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const permission = [{ permission: "*", pattern: "*", action: "allow" as const }]
+      const padre = yield* sessions.create({ title: "Padre", permission })
+      const hija = yield* sessions.create({ parentID: padre.id, title: "Hija", permission })
+      yield* prompt.prompt({
+        sessionID: hija.id,
+        agent: "general",
+        noReply: true,
+        parts: [{ type: "text", text: "guarda el cálculo" }],
+      })
+      const filePath = path.join(dir, "juego.js")
+      yield* llm.push(
+        reply().tool("write", { filePath, content: `function puntos(a, b) {\n${mala}\n}\n` }),
+        reply().tool("write", { filePath: path.join(dir, "nota.txt"), content: "nota" }),
+        reply().tool("bash", { command: "node --test ausente.test.mjs", description: "Prueba ausente" }),
+        reply().text("Listo.").stop(),
+      )
+      yield* prompt.loop({ sessionID: hija.id })
+      const inputs = yield* llm.inputs
+      expect(SessionReminders.esAyudante(hija, "general")).toBe(true)
+      expect(SessionReminders.esAyudante(hija, "plan")).toBe(false)
+      expect(SessionReminders.esAyudante(padre, "build")).toBe(false)
+      expect(cuenta(inputs)).toEqual([0, 1, 0, 0])
+      expect(JSON.stringify(inputs)).not.toContain("La comprobación terminó con código")
+      expect(JSON.stringify(inputs)).not.toContain("Tras el último cambio y antes de terminar")
+    }),
+  ),
 )
