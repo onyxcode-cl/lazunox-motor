@@ -82,7 +82,10 @@ const NOMBRES = {
   // «Lo que detuve», «eso que dejé a medias».
   P: o(`lo ${o(PARADO, QUE_PARE)}`, `(?:eso|esto|aquello) ${QUE_PARE}`),
   // «La tarea que detuve», «el trabajo cancelado».
-  Q: nombrada(o(PARADO + quiza(RELATIVO), QUE_PARE)),
+  Q: o(
+    nombrada(o(PARADO + quiza(RELATIVO), QUE_PARE)),
+    `${EL}(?:operaci[oó]n|actividad|labor|cuesti[oó]n) ${QUE_PARE}`,
+  ),
   // «Lo que estabas haciendo».
   H: o(`(?:lo|eso|esto|aquello) ${QUE_HACIAS}`, nombrada(QUE_HACIAS)),
   // «Lo que estaba haciendo»: usted, o la propia persona.
@@ -344,14 +347,36 @@ const SENAL = new RegExp(`(?:^| )(?:${POR_FAVOR}|dale)(?: |$)`, "u")
 /** Solo letras y pausas. Comillas, signos de pregunta, dos puntos, cifras o marcas de código traen algo más que una orden. */
 const AJENO = /[^\p{L}\s.,!¡…]/u
 const GESTOS = /(?:👍|👌|🙏|🙂|😊)\p{Emoji_Modifier}?\uFE0F?/gu
-// Las dos decisiones deben leer el mismo texto aunque haya gestos entre palabras.
-const sinGestos = (texto: string) => texto.normalize("NFC").replace(GESTOS, " ")
+// La explicación inicial no autoriza nada por sí sola. Debe seguir una orden completa, sin descartar su final.
+// Tampoco identifica el pedido previo tras un cambio de tema. En «no quería detenerte, sigue» manda «sigue».
+const CORTE = "(?:detener|cancelar|interrumpir|parar)(?:te|l[oa])"
+const RECTIFICACION = new RegExp(
+  "^(?:(?:perd[oó]n|disculp[ae]), +)?" +
+    o(
+      "no (?:pares|te detengas|l[oa] dejes a medias)",
+      `(?:no, )?no (?:quise|quer[ií]a|era mi intenci[oó]n) ${CORTE}`,
+      "me equivoqu[eé]" + quiza(`al ${CORTE}`),
+      "(?:do(?: not|n['’]t) stop|i did(?: not|n['’]t) mean to (?:stop|interrupt) you)",
+    ) +
+    "[,;.:!…] +",
+  "u",
+)
+// El chat conserva el texto original. Las dos decisiones leen la misma versión normalizada.
+const ordenDicha = (texto: string) =>
+  texto
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(GESTOS, " ")
+    .trim()
+    .replace(RECTIFICACION, "")
+    .replace(/(\p{L}{3})([aeiouáéíóú])\2+(?!\p{L})/gu, "$1$2")
+    .replace(/\bq(?=\s)/g, "que")
+    .replace(/\r?\n(?=con )/g, " ")
 
 export function pideRetomar(texto: string) {
   // Un renglón con sangría es un bloque de código en Markdown.
   if (texto.length > 160 || /^(?: {4}|\t)/m.test(texto)) return false
-  const llano = sinGestos(texto)
-    .toLowerCase()
+  const llano = ordenDicha(texto)
     .replace(/\blet['’]s\b/g, "lets")
     .replace(/\bi['’]d\b/g, "i would")
   if (AJENO.test(llano)) return false
@@ -369,5 +394,5 @@ export function pideRetomar(texto: string) {
  */
 export const senalaLoDetenido = (texto: string) =>
   /ret[oó]m|rean[uú]d|react[ií]v|resume(?!\s+(?:that|this|it)\b)|detuv|det[ei]n|\bpar(?:[eéóo]|ei|ad[oa]|ar(?:te|l[ao])?)(?!\p{L})|cancel|cort[eéaó]|interr(?:[uú]mp|upted|omp)|paus|anul|suspend|fren[eé]|stopped/iu.test(
-    sinGestos(texto),
+    ordenDicha(texto),
   )
