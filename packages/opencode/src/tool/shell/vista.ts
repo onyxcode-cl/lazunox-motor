@@ -17,7 +17,7 @@ export function vistaModelo(texto: string, archivo: string, original: string, li
   return (
     cabecera +
     principioUtf8(limpio, 2048) +
-    "\n\n[Middle omitted. Inspect the saved file for exact values.]\n\n" +
+    "\n\n[Middle omitted. The start is above and the end follows. Reuse complete visible records. Consult the saved file for missing data or required checks.]\n\n" +
     finalUtf8(limpio, 6144) +
     texto.slice(longitud)
   )
