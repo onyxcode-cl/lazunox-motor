@@ -110,11 +110,12 @@ function ejemplo(expr: NonNullable<ReturnType<typeof leerLinea>>) {
 const literales =
   /"(?:[^"\\]|\\.)*("?)|'(?:[^'\\]|\\.)*('?)|`(?:[^`\\$]|\\.|\$(?!\{)|\$\{[^`{}]*\})*(`?)|\/\/.*|\/\*.*?(?:(\*\/)|$)/gs
 
-const forma = (linea: string) => linea.trim()
+// Un formateador puede cambiar espacios y puntuación final entre dos cambios.
+const forma = (linea: string) => linea.replace(/[\s;,]/g, "")
 
 /**
  * Fórmulas que el cambio agrega (`nuevas`), las que contiene al terminar (`puestas`) y las que quita.
- * Una línea movida o con otra sangría no es nueva. Si queda una plantilla abierta no se sabe qué es código: no hay nuevas.
+ * Una línea movida o con otro formato no es nueva. Si queda una plantilla abierta no se sabe qué es código: no hay nuevas.
  */
 function leerCambio(texto: string, diff: boolean) {
   const nuevas = new Map<string, string>()
@@ -156,7 +157,7 @@ function leerCambio(texto: string, diff: boolean) {
   return { nuevas: dudoso ? [] : [...nuevas].filter(([clave]) => !quitadas.has(clave)), puestas, quitadas }
 }
 
-/** Archivos de código que cambió una herramienta. */
+/** Archivos de código que cambió una herramienta. `origen` es la ruta anterior de un archivo movido. */
 function cambiosDe(part: SessionV1.Part) {
   if (
     part.type !== "tool" ||
@@ -183,13 +184,32 @@ function cambiosDe(part: SessionV1.Part) {
       const ruta = archivo?.movePath ?? archivo?.filePath
       if (typeof ruta !== "string" || typeof archivo.patch !== "string") return []
       const texto: string = archivo.patch
-      return [{ ruta, texto }]
+      return [{ ruta, origen: archivo.movePath ? String(archivo.filePath) : undefined, texto }]
     }),
   }
 }
 
 const esCodigo = (ruta: string) => /\.[cm]?[jt]sx?$/i.test(ruta)
 const TOPE = 32768
+
+/** Claves ya avisadas cuya fórmula sigue en el archivo después de este lote: si se quita y vuelve, se avisa de nuevo. */
+export function avisadasVigentes(avisadas: ReadonlySet<string>, parts: readonly SessionV1.Part[]) {
+  const vigentes = new Set(avisadas)
+  for (const part of parts) {
+    if (!vigentes.size) break
+    const cambio = cambiosDe(part)
+    for (const { ruta, texto } of cambio?.archivos ?? []) {
+      const claves = [...vigentes].filter((clave) => clave.startsWith(ruta + "\n"))
+      if (!claves.length || texto.length > TOPE) continue
+      const { puestas, quitadas } = leerCambio(texto, !cambio!.completo)
+      for (const clave of claves) {
+        const linea = clave.slice(ruta.length + 1)
+        if (!puestas.has(linea) && (cambio!.completo || quitadas.has(linea))) vigentes.delete(clave)
+      }
+    }
+  }
+  return vigentes
+}
 
 /**
  * Solo lee texto de cambios locales completados. Una observación por lote, nunca una orden.
@@ -206,18 +226,19 @@ export function precisionDelLote(parts: readonly SessionV1.Part[], avisadas?: Re
     const cambio = cambiosDe(parts[i]!)
     if (!cambio) continue
     cambios--
-    for (const { ruta, texto } of cambio.archivos) {
+    for (const { ruta, origen, texto } of cambio.archivos) {
       const despues = esCodigo(ruta) ? (posteriores.get(ruta) ?? new Set<string>()) : true
       // Sin tramos o sin leerlo entero no se sabe qué conserva de los cambios anteriores.
       const reemplaza =
         despues === true || cambio.completo || texto.length > presupuesto || (texto !== "" && !texto.includes("\n@@ "))
       posteriores.set(ruta, reemplaza || despues)
+      if (origen) posteriores.set(origen, reemplaza || despues)
       if (despues === true || texto.length > presupuesto || !texto.includes("Math.")) continue
       presupuesto -= texto.length
       const { nuevas, puestas, quitadas } = leerCambio(texto, !cambio.completo)
       for (const [linea, original] of nuevas) {
         const clave = ruta + "\n" + linea
-        if (despues.has(linea) || avisadas?.has(clave) || halladas.has(clave)) continue
+        if (despues.has(linea) || (cambio.completo && avisadas?.has(clave)) || halladas.has(clave)) continue
         const expr = leerLinea(original)
         if (!expr || --intentos < 0) continue
         const aviso = ejemplo(expr)

@@ -70,6 +70,18 @@ describe("precisión: varios cambios en un lote", () => {
     expect(aviso(editar(`${mala}\n`, `if (a) {\n  ${mala}\n}\n`))).toBeUndefined()
   })
 
+  test("la corrección cuenta aunque el formateador cambie espacios o el archivo se mueva", () => {
+    expect(
+      aviso(escribir("return Math.floor(a*0.29)\n"), editar("return Math.floor(a * 0.29);\n", "return 1;\n")),
+    ).toBeUndefined()
+    const mover = (antes: string, despues: string) =>
+      parchear({ filePath: "/p/a.ts", movePath: "/p/b.ts", patch: editDiff("/p/a.ts", antes, despues).patch })
+    const primera = editar("x\n", mala + "\n")
+    expect(aviso(primera, mover(mala + "\n", sana + "\n"))).toBeUndefined()
+    expect(aviso(primera, mover(mala + "\n", `${mala}\ny\n`), editar(`${mala}\ny\n`, "y\n", "/p/b.ts"))).toBeUndefined()
+    expect(aviso(primera, parchear({ filePath: "/p/a.ts", movePath: "/p/b.ts", patch: "" }))).toContain("Math.floor")
+  })
+
   test("un archivo movido se reconoce por su destino", () => {
     const patch = editDiff("/p/a.txt", "x\n", mala + "\n").patch
     expect(aviso(parchear({ filePath: "/p/a.txt", movePath: "/p/a.ts", patch }))).toContain("Math.floor")
@@ -109,6 +121,14 @@ describe("precisión: turno", () => {
     expect(pasos([escribir(mala)], [escribir(`// nota\n${mala}`)])).toEqual([])
     expect(pasos([escribir(mala)], [escribir(`${mala}\n${otra}`)])).toEqual(["Precisión en Math.ceil"])
     expect(pasos([escribir(mala)], [escribir(mala, "/p/b.ts")])).toEqual(["Precisión en Math.floor"])
+  })
+
+  test("una fórmula corregida que vuelve, o agregada otra vez con edit, se avisa", () => {
+    const quitar = editar(mala + "\n", "return 1\n")
+    expect(pasos([escribir(mala)], [quitar], [editar("return 1\n", mala + "\n")])).toHaveLength(1)
+    expect(pasos([escribir(mala)], [quitar], [escribir(mala)])).toHaveLength(1)
+    expect(pasos([escribir(mala)], [escribir(sana)], [escribir(mala)])).toHaveLength(1)
+    expect(pasos([escribir(mala)], [editar(`${mala}\nx\n`, `${mala}\n${mala}\n`)])).toHaveLength(1)
   })
 
   test("un fallo que ocupó el lote no cuenta como aviso dado", () => {
