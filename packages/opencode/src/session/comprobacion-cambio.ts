@@ -884,7 +884,7 @@ export const soloDuda = (r: Resultado) => !!r.otra && !r.fallo
  * reescrito parece lógica sin comprobar: haría pedir otra comprobación en vez de lo que falta, o pedir donde solo había que avisar.
  */
 export function alLeer(directo: Resultado | undefined, leido: Resultado) {
-  if (!directo?.otra || !falta(leido)) return leido
+  if ((directo?.otra !== "cambiado" && directo?.otra !== "esperado") || !falta(leido)) return leido
   // Si ya consta que cambió lo esperado y no el código, reescribir la comprobación no es haberlo corregido.
   return soloDuda(leido) && directo.otra !== "esperado" ? leido : directo
 }

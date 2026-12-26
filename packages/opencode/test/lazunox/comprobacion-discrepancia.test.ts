@@ -340,6 +340,7 @@ test("leer los parches no tapa la discrepancia ni convierte una duda en otro enc
   expect(ComprobacionCambio.alLeer(esperado, cambiado)).toBe(esperado)
   expect(ComprobacionCambio.alLeer(cambiado, sinComprobar)).toBe(cambiado)
   expect(ComprobacionCambio.alLeer(distinta, cambiado)).toBe(cambiado)
+  expect(ComprobacionCambio.alLeer(distinta, sinComprobar)).toBe(sinComprobar)
   expect(ComprobacionCambio.alLeer(distinta, hecha)).toBe(hecha)
   expect(ComprobacionCambio.alLeer(sinComprobar, hecha)).toBe(hecha)
   expect(ComprobacionCambio.alLeer(undefined, sinComprobar)).toBe(sinComprobar)
@@ -407,7 +408,7 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
     30000,
   )
   /** `node ver.mjs` falla, se reescribe el archivo, con el código corregido o no, y se repite la misma orden. */
-  const conArchivo = (primera: string, segunda: string, arregla: boolean) =>
+  const conArchivo = (primera: string, segunda: string, arregla: boolean, otro = false) =>
     Effect.gen(function* () {
       const { dir, llm } = yield* useServerConfig()
       const codigo = path.join(dir, "empaque.mjs")
@@ -416,6 +417,9 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
         `import assert from 'node:assert/strict'\nimport { cajas } from './empaque.mjs'\n${barre(cuenta)}\n`
       yield* Effect.promise(() => Bun.write(codigo, "export function cajas(t, c) {\n  return Math.floor(t / c)\n}\n"))
       const s = yield* sesionConPeticion("Corrige el cálculo. Una caja empezada cuenta entera.")
+      const envio = path.join(dir, "envio.mjs")
+      yield* Effect.promise(() => Bun.write(envio, "export function coste(kg) {\n  return kg * 2\n}\n"))
+      if (otro) yield* llm.tool("edit", { filePath: envio, oldString: "kg * 2", newString: "kg * 3 + 1" })
       yield* llm.tool("edit", { filePath: codigo, oldString: "floor", newString: "round" })
       yield* llm.tool("write", { filePath: ver, content: contenido(primera) })
       yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
@@ -433,7 +437,8 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
         ),
         peticiones: yield* llm.calls,
         marcas: textos.flatMap((p) => p.metadata?.[ComprobacionCambio.MARCA] ?? []),
-        pedido: textos.find((p) => p.metadata?.[ComprobacionCambio.MARCA] === "contraejemplo")?.text,
+        pedido: textos.find((p) => /^(?:pedir|contraejemplo)$/.test(String(p.metadata?.[ComprobacionCambio.MARCA])))
+          ?.text,
         aviso: textos.findLast((p) => p.text.includes("Aviso de Lazunox"))?.text,
       }
     })
@@ -445,6 +450,19 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
         expect(visto).toMatchObject({ salidas: [1, 0], peticiones: 7, marcas: ["contraejemplo", "limite"] })
         expect(visto.pedido).toContain("No repitas ninguna de las dos")
         expect(visto.aviso).toContain("cuál de los dos valores es el correcto")
+      }),
+    { git: true },
+    30000,
+  )
+  it.instance(
+    "con otro cálculo sin probar, la discrepancia no tapa que falta ese archivo",
+    () =>
+      Effect.gen(function* () {
+        const visto = yield* conArchivo(TECHO, REDONDEO, false, true)
+        expect(visto.salidas).toEqual([1, 0])
+        expect(visto.pedido).toContain("`envio.mjs`")
+        expect(visto.pedido).toContain("falta una comprobación independiente")
+        expect(visto.aviso).toContain("`envio.mjs`")
       }),
     { git: true },
     30000,
