@@ -2,7 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Effect, Layer, Context } from "effect"
+import { Effect, Layer, Context, Semaphore } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
@@ -339,10 +339,39 @@ const layer: Layer.Layer<
       return yield* Effect.promise(() => fsp.realpath(directorio).catch(() => path.resolve(directorio)))
     })
 
+    // Tope compartido entre lecturas de herramientas simultáneas. Las reglas se consumen en el orden
+    // de las carpetas y el listado, nunca según cuál de los archivos se leyó antes.
+    const limite = 4
+    const lecturas = yield* Semaphore.make(limite)
+    const recorrerReglas = Effect.fnUntraced(function* (
+      raiz: string,
+      carpetas: string[],
+      visitar?: (regla: ReglaEnDisco) => void,
+    ) {
+      const vistas = new Set<string>()
+      for (const carpeta of carpetas) {
+        const archivos = yield* Effect.promise(() => listarArchivosRegla(raiz, path.join(raiz, carpeta)))
+        for (let i = 0; i < archivos.length; i += limite) {
+          const lote = yield* Effect.forEach(
+            archivos.slice(i, i + limite),
+            (archivo) => lecturas.withPermits(1)(Effect.promise(() => leerRegla(raiz, archivo))),
+            { concurrency: limite },
+          )
+          for (const regla of lote) {
+            if (!regla || vistas.has(regla.real)) continue
+            vistas.add(regla.real)
+            visitar?.(regla)
+          }
+        }
+      }
+      return vistas.size
+    })
+
     const reglas = Effect.fn("Instruction.reglas")(function* (
       messages: SessionV1.WithParts[],
       filepath: string,
       messageID: MessageID,
+      rutas?: Set<string>,
     ) {
       const vacio = [] as { filepath: string; content: string; regla: true }[]
       if (!ReglasRuta.activo()) return vacio
@@ -354,22 +383,13 @@ const layer: Layer.Layer<
       if (!destino || !dentro(raiz, destino) || destino === raiz) return vacio
       const rel = path.relative(raiz, destino).split(path.sep).join("/")
 
-      const candidatas = yield* Effect.promise(async () => {
-        const out: ReglaEnDisco[] = []
-        const vistas = new Set<string>()
-        for (const carpeta of carpetas) {
-          for (const archivo of await listarArchivosRegla(raiz, path.join(raiz, carpeta))) {
-            const regla = await leerRegla(raiz, archivo)
-            if (!regla || vistas.has(regla.real) || regla.real === destino) continue
-            vistas.add(regla.real)
-            if (ReglasRuta.coincide(rel, regla.patrones)) out.push(regla)
-          }
-        }
-        return out
+      const candidatas: ReglaEnDisco[] = []
+      yield* recorrerReglas(raiz, carpetas, (regla) => {
+        if (regla.real !== destino && ReglasRuta.coincide(rel, regla.patrones)) candidatas.push(regla)
       })
       if (candidatas.length === 0) return vacio
 
-      const sys = yield* systemPaths().pipe(Effect.orElseSucceed(() => new Set<string>()))
+      const sys = rutas ?? (yield* systemPaths().pipe(Effect.orElseSucceed(() => new Set<string>())))
       const already = extract(messages, raiz)
       const s = yield* InstanceState.get(state)
       const previo = reglasDelTurno(messages)
@@ -386,11 +406,7 @@ const layer: Layer.Layer<
         if (sys.has(regla.real) || already.has(regla.real) || set.has(regla.real)) continue
         const contenido = ReglasRuta.formatear(regla.real, regla.cuerpo)
         const tamano = Buffer.byteLength(contenido, "utf-8")
-        if (
-          uso.n + previo.cuantas >= ReglasRuta.REGLAS_TURNO_MAX ||
-          uso.bytes + previo.bytes + tamano > tope
-        )
-          break
+        if (uso.n + previo.cuantas >= ReglasRuta.REGLAS_TURNO_MAX || uso.bytes + previo.bytes + tamano > tope) break
         set.add(regla.real)
         uso.bytes += tamano
         uso.n += 1
@@ -429,20 +445,7 @@ const layer: Layer.Layer<
       if (!ReglasRuta.activo()) return 0
       const raiz = yield* raizReal()
       const carpetas = yield* carpetasDeReglas()
-      return yield* Effect.promise(async () => {
-        let n = 0
-        const vistas = new Set<string>()
-        for (const carpeta of carpetas) {
-          for (const archivo of await listarArchivosRegla(raiz, path.join(raiz, carpeta))) {
-            const leida = await leerRegla(raiz, archivo)
-            if (leida && !vistas.has(leida.real)) {
-              vistas.add(leida.real)
-              n++
-            }
-          }
-        }
-        return n
-      })
+      return yield* recorrerReglas(raiz, carpetas)
     })
 
     const resolve = Effect.fn("Instruction.resolve")(function* (
@@ -450,44 +453,32 @@ const layer: Layer.Layer<
       filepath: string,
       messageID: MessageID,
     ) {
-      const sys = yield* systemPaths()
-      const already = extract(messages, path.resolve(yield* InstanceState.directory))
+      const root = path.resolve(yield* InstanceState.directory)
+      const already = extract(messages, root)
       const results: { filepath: string; content: string; regla?: boolean }[] = []
       const s = yield* InstanceState.get(state)
-      const root = path.resolve(yield* InstanceState.directory)
-
       const target = path.resolve(filepath)
-      let current = path.dirname(target)
-
-      // Walk upward from the file being read and attach nearby instruction files once per message.
-      while (current.startsWith(root) && current !== root) {
-        const found = yield* find(current)
-        if (!found || found === target || sys.has(found) || already.has(found)) {
-          current = path.dirname(current)
-          continue
-        }
-
+      // Se buscan los nombres en paralelo; reclamar y adjuntar sigue en orden, del más cercano al más lejano.
+      const padres: string[] = []
+      for (let dir = path.dirname(target); dir !== root && dentro(root, dir); dir = path.dirname(dir)) padres.push(dir)
+      const [sys, archivos] = yield* Effect.all([systemPaths(), Effect.forEach(padres, find, { concurrency: 4 })], {
+        concurrency: 2,
+      })
+      for (const found of archivos) {
+        if (!found || found === target || sys.has(found) || already.has(found)) continue
         let set = s.claims.get(messageID)
         if (!set) {
           set = new Set()
           s.claims.set(messageID, set)
         }
-        if (set.has(found)) {
-          current = path.dirname(current)
-          continue
-        }
-
+        if (set.has(found)) continue
         set.add(found)
         const content = yield* read(found)
-        if (content) {
-          results.push({ filepath: found, content: `Instructions from: ${found}\n${content}` })
-        }
-
-        current = path.dirname(current)
+        if (content) results.push({ filepath: found, content: `Instructions from: ${found}\n${content}` })
       }
 
       // Lazunox (4D): además, las reglas por ruta que coinciden con el archivo.
-      results.push(...(yield* reglas(messages, filepath, messageID)))
+      results.push(...(yield* reglas(messages, filepath, messageID, sys)))
       return results
     })
 

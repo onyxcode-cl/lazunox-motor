@@ -188,6 +188,79 @@ describe("reglas por ruta: con archivos reales", () => {
     ),
   )
 
+  it.live("las lecturas simultáneas comparten el tope y respetan el orden de las carpetas y de cada listado", () =>
+    conArchivos(
+      {
+        ".opencode/rules/00.md": "sin encabezado",
+        ...Object.fromEntries(
+          Array.from({ length: 6 }, (_, i) => [
+            `.opencode/rules/b${i}.md`,
+            regla("src/**", i === 0 ? "inicio".repeat(650) : String(i)),
+          ]),
+        ),
+        ".claude/rules/00.md": regla("docs/**", "otra ruta"),
+        ".claude/rules/01.md": regla("src/**", "primera"),
+        ".claude/rules/02.md": regla("src/**", "segunda"),
+        ".claude/rules/03.md": regla("src/**", "tercera"),
+        "src/a.ts": "a",
+        "src/b.ts": "b",
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const id = nuevoMensaje()
+          const entregas = yield* Effect.forEach(
+            ["a.ts", "b.ts"],
+            (file) => svc.resolve([], path.join(dir, "src", file), id),
+            { concurrency: 2 },
+          )
+          expect(entregas.flat().map((r) => path.basename(r.filepath))).toEqual([
+            "b0.md",
+            "b1.md",
+            "b2.md",
+            "b3.md",
+            "b4.md",
+            "b5.md",
+            "01.md",
+            "02.md",
+          ])
+          expect(yield* svc.contarReglas()).toBe(10)
+          yield* escribir(path.join(dir, ".opencode/rules/b0.md"), regla("src/**", "texto actualizado"))
+          const siguiente = yield* svc.resolve([], path.join(dir, "src/a.ts"), nuevoMensaje())
+          expect(siguiente[0]?.content).toContain("texto actualizado")
+        }),
+    ),
+  )
+
+  it.live("prioriza la guía más cercana y respeta AGENTS.md, CLAUDE.md y CONTEXT.md por directorio", () =>
+    conArchivos(
+      {
+        "src/CONTEXT.md": "lejana",
+        "src/lib/CLAUDE.md": "intermedia",
+        "src/lib/CONTEXT.md": "ignorar",
+        "src/lib/modelo/AGENTS.md": "cercana",
+        "src/lib/modelo/CLAUDE.md": "ignorar",
+        "src/lib/modelo/CONTEXT.md": "ignorar",
+        "src/lib/modelo/tipos/a.ts": "a",
+        ".opencode/rules/ts.md": regla("src/**", "última"),
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const id = nuevoMensaje()
+          const archivo = path.join(dir, "src/lib/modelo/tipos/a.ts")
+          const resultados = yield* svc.resolve([], archivo, id)
+          expect(resultados.map((r) => path.basename(r.filepath))).toEqual([
+            "AGENTS.md",
+            "CLAUDE.md",
+            "CONTEXT.md",
+            "ts.md",
+          ])
+          expect(yield* svc.resolve([], archivo, id)).toEqual([])
+        }),
+    ),
+  )
+
   it.live("también al editar o escribir: un archivo que aún no existe coincide", () =>
     conArchivos({ ".opencode/rules/nuevo.md": regla("src/nuevo/**", "Regla de carpeta nueva.") }, (dir) =>
       Effect.gen(function* () {
