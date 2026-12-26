@@ -78,6 +78,57 @@ const IMPORTA =
 const cuadra = (texto: string) =>
   [...texto].reduce((n, c) => (n < 0 ? n : n + ("([{".includes(c) ? 1 : ")]}".includes(c) ? -1 : 0)), 0) === 0
 
+const COMPARA = /\b(?:assert\w*|expect|throw|raise)\b/g
+const borra = (texto: string) => texto.replace(COMPARA, (m) => " ".repeat(m.length))
+const DADO = String.raw`\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)`
+/** Un `catch` que solo imprime, sigue o no hace nada. Contar, guardar o salir con error deja decidir después. */
+const CALLA = new RegExp(
+  String.raw`\}\s*catch\s*(?:\([^()]*\)\s*)?\{(?:[\s;]|\bcontinue\b|\bbreak\b|\bconsole\.\w+${DADO})*\}`,
+  "g",
+)
+const CALLA_PYTHON = new RegExp(String.raw`^(?:[\s;]|\bpass\b|\bcontinue\b|\bbreak\b|\bprint${DADO})*$`)
+const ATRAPA = /^except\b\s*(?:$|.*\b(?:AssertionError|Exception|BaseException)\b)/
+/** El cuerpo de una prueba corre después: el `try` que la declara no atrapa lo que falle dentro. */
+const APLAZA = /\b(?:test|it|describe|suite)(?:\.\w+)*\s*\(/
+
+const abertura = (texto: string, cierra: number) => {
+  let hondo = 0
+  for (let i = cierra; i >= 0; i--) {
+    if (texto[i] === "}") hondo++
+    if (texto[i] === "{" && --hondo === 0) return i
+  }
+  return -1
+}
+
+/** Sin las comparaciones cuyo fallo se atrapa y se calla: el programa termina bien también cuando no coinciden. */
+function sinCalladas(codigo: string, python: boolean) {
+  if (!python)
+    return [...codigo.matchAll(CALLA)].reduce((texto, m) => {
+      const abre = abertura(texto, m.index)
+      const cuerpo = texto.slice(abre, m.index)
+      if (abre < 0 || !/\btry\s*$/.test(texto.slice(0, abre)) || APLAZA.test(cuerpo)) return texto
+      return texto.slice(0, abre) + borra(cuerpo) + texto.slice(m.index)
+    }, codigo)
+  const lineas = codigo.split("\n")
+  const sangria = (i: number) => (lineas[i]!.trim() ? lineas[i]!.search(/\S/) : Infinity)
+  const fin = (i: number) => {
+    const sigue = lineas.findIndex((_, j) => j > i && sangria(j) <= sangria(i))
+    return sigue < 0 ? lineas.length : sigue
+  }
+  const calladas = lineas.flatMap((linea, i) => {
+    if (!/^\s*try\s*:/.test(linea)) return []
+    const cierra = fin(i)
+    // Manda el primer `except` que atrapa una comparación fallida.
+    const ramas = [cierra]
+    while (/^\s*except\b/.test(lineas[ramas.at(-1)!] ?? "")) ramas.push(fin(ramas.at(-1)!))
+    const rama = ramas.slice(0, -1).findIndex((r) => ATRAPA.test(lineas[r]!.trim().replace(/:.*$/, "")))
+    if (rama < 0) return []
+    const hace = [lineas[ramas[rama]!]!.replace(/^[^:]*:/, ""), ...lineas.slice(ramas[rama]! + 1, ramas[rama + 1])]
+    return CALLA_PYTHON.test(hace.join("\n")) ? [[i, cierra] as const] : []
+  })
+  return lineas.map((l, i) => (calladas.some(([de, a]) => i >= de && i < a) ? borra(l) : l)).join("\n")
+}
+
 /** El programa sin las comparaciones que no pueden hacerlo fallar. `codigo` es el mismo programa ya limpio. */
 export function exigible(p: Programa, codigo = limpio(p)) {
   // Se mira con los textos puestos: dos llamadas con textos distintos no son la misma.
@@ -86,9 +137,9 @@ export function exigible(p: Programa, codigo = limpio(p)) {
       texto.replace(forma, (todo, x: string) => (cuadra(x) && !/^\w*(?:\.\w*)?not/i.test(todo) ? "(0" : todo)),
     p.codigo,
   )
-  if (crudo === p.codigo) return codigo
+  const exige = sinCalladas(crudo === p.codigo ? codigo : limpio({ ...p, codigo: crudo }), p.python)
   // Lo que queda en la importación es el nombre de la herramienta, no una comparación.
-  return limpio({ ...p, codigo: crudo }).replace(IMPORTA, "")
+  return exige === codigo ? codigo : exige.replace(IMPORTA, "")
 }
 
 /** Nombres de `a, { b, c as d }`, `{ a: b }`, `* as x` o `a as b`: el local y el que tiene en su archivo. */

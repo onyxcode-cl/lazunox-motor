@@ -203,3 +203,48 @@ describe("comparar algo consigo mismo", () => {
   test("si la orden falló, el fallo cuenta", () =>
     expect(estado(js, [enJs("assert.equal(tarifa(i, j), tarifa(i, j))", 1)]).fallo).toBe(true))
 })
+
+const IGUAL = "assert.equal(tarifa(i, j), suma(i, j))"
+describe("una comparación cuyo fallo se calla", () => {
+  test.each([
+    `try { ${IGUAL} } catch (e) { console.log("distinto", e.message) }`,
+    `try { ${IGUAL} } catch {}`,
+    `try { if (i) { ${IGUAL} } } catch (e) { console.error(String(e)); continue }`,
+  ])("no contrasta: %s", (cuerpo) =>
+    expect(estado(js, [enJs(cuerpo)])).toMatchObject({ estado: "insuficiente", motivo: "contraste" }),
+  )
+  test.each([
+    `try { ${IGUAL} } catch (e) { console.log(e.message); process.exit(1) }`,
+    `try { ${IGUAL} } catch (e) { console.log(e.message); throw e }`,
+    `try { ${IGUAL} } catch (e) { process.exitCode = 1 }`,
+    `let mal = 0; try { ${IGUAL} } catch (e) { mal++ }; if (mal) process.exit(1)`,
+    `let bien = false; try { ${IGUAL}; bien = true } catch (e) { console.log(e) }; if (!bien) process.exit(1)`,
+    `try { console.log(i) } catch {}; ${IGUAL}`,
+  ])("si hace fallar la orden, sí: %s", (cuerpo) =>
+    expect(estado(js, [enJs(cuerpo)])).toMatchObject({ estado: "suficiente" }),
+  )
+  const S = " ".repeat(8)
+  const intenta = (rama: string) => `try:\n${S}    assert tarifa(i, j) == suma(i, j)\n${S}${rama}`
+  test.each([
+    "except AssertionError as e:\n            print(e)",
+    "except:\n            pass",
+    "except Exception as e: print('mal', str(e))",
+    "except ValueError:\n            print(1)\n        except Exception:\n            pass",
+  ])("en Python: %s", (rama) =>
+    expect(estado(py, [enPy(intenta(rama))])).toMatchObject({ estado: "insuficiente", motivo: "contraste" }),
+  )
+  test.each([
+    "except AssertionError as e:\n            print(e)\n            raise",
+    "except AssertionError as e:\n            print(e); sys.exit(1)",
+    "except ValueError:\n            pass",
+  ])("en Python, si no se calla: %s", (rama) =>
+    expect(estado(py, [enPy(intenta(rama))])).toMatchObject({ estado: "suficiente" }),
+  )
+  test("si la orden falló, el fallo cuenta", () =>
+    expect(estado(js, [enJs(`try { ${IGUAL} } catch {}`, 1)]).fallo).toBe(true))
+  test("un éxito callado no supera un fallo anterior", () => {
+    const corrige = [editar("tarifa.mjs", "tarifa", "a * b / 4")]
+    expect(estado(js, [enJs(IGUAL, 1)], corrige, [enJs(`try { ${IGUAL} } catch {}`)]).fallo).toBe(true)
+    expect(estado(js, [enJs(IGUAL, 1)], corrige, [enJs(IGUAL)]).fallo).toBe(false)
+  })
+})
