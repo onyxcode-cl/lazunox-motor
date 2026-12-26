@@ -2076,13 +2076,16 @@ const layer = Layer.effect(
       // Si falta una edición, espera su parche antes de analizar los programas. Con toda la
       // información a la vista solo se vuelve a analizar si llega un parche distinto del vacío.
       const conocido = porLeer.every((c) => c.conocido)
-      const rapido = conocido ? ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs), dadas) : undefined
+      const directo = conocido ? ComprobacionCambio.resumir(msgs) : undefined
+      const rapido = directo && ComprobacionCambio.nota(directo, dadas)
       if (conocido && !rapido) return
       const parches = porLeer.length
         ? yield* leerParches(porLeer, yield* lectorParches(input.leidos, real?.info.id))
         : undefined
       const nota =
-        parches?.size || !conocido ? ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs, parches), dadas) : rapido
+        parches?.size || !conocido
+          ? ComprobacionCambio.nota(ComprobacionCambio.alLeer(directo, ComprobacionCambio.resumir(msgs, parches)), dadas)
+          : rapido
       if (!nota) return
       const { part, state } = destino
       const anotada = yield* sessions.updatePart({
@@ -2126,7 +2129,10 @@ const layer = Layer.effect(
         if (directo && !ComprobacionCambio.falta(directo)) return
         const leer = yield* lectorParches(input.leidos, real?.info.id)
         const parches = porLeer.length ? yield* leerParches(porLeer, leer) : undefined
-        const visto = directo && !parches?.size ? directo : ComprobacionCambio.resumir(historial, parches)
+        const visto =
+          directo && !parches?.size
+            ? directo
+            : ComprobacionCambio.alLeer(directo, ComprobacionCambio.resumir(historial, parches))
         if (!ComprobacionCambio.falta(visto)) return
         // Antes de gastar una petición: lo que quedó igual que al empezar el pedido no hay que comprobarlo.
         const { desde, hasta, vistos } = ComprobacionCambio.extremos(historial)
@@ -2140,7 +2146,13 @@ const layer = Layer.effect(
               )).flat()
             : [],
         )
-        const resultado = revertidos.size ? ComprobacionCambio.resumir(historial, parches, revertidos) : visto
+        if (!revertidos.size) return visto
+        const sin = visto === directo ? ComprobacionCambio.resumir(historial, undefined, revertidos) : undefined
+        // Sin fallo pendiente solo quedaba una duda que contar: los parches no añaden otro encargo.
+        const resultado =
+          sin && ComprobacionCambio.soloDuda(visto)
+            ? sin
+            : ComprobacionCambio.alLeer(sin, ComprobacionCambio.resumir(historial, parches, revertidos))
         return ComprobacionCambio.falta(resultado) ? resultado : undefined
       })
       if (!afirmacion && !cambio) return

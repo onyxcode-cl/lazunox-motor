@@ -329,6 +329,22 @@ test("la nota que recuerda la discrepancia no remite a repetir", () => {
   expect(nota?.texto).not.toContain("Sigue pendiente")
 })
 
+test("leer los parches no tapa la discrepancia ni convierte una duda en otro encargo", () => {
+  const esperado = seguir([REDONDEA], [js(barre(TECHO), 1)], [js(barre(REDONDEO))]).r
+  const cambiado = seguir([REDONDEA], [js(barre(TECHO), 1)], [SUBE], [js(barre("Math.floor((y + x - 1) / y)"))]).r
+  const distinta = seguir([REDONDEA], [js(barre(TECHO), 1)], [js(barre(TECHO, 5))]).r
+  const sinComprobar = seguir([REDONDEA]).r
+  const hecha = seguir([SUBE], [js(barre(TECHO))]).r
+  expect([esperado.otra, cambiado.otra, distinta.otra]).toEqual(["esperado", "cambiado", "distinta"])
+  expect(ComprobacionCambio.alLeer(esperado, sinComprobar)).toBe(esperado)
+  expect(ComprobacionCambio.alLeer(esperado, cambiado)).toBe(esperado)
+  expect(ComprobacionCambio.alLeer(cambiado, sinComprobar)).toBe(cambiado)
+  expect(ComprobacionCambio.alLeer(distinta, cambiado)).toBe(cambiado)
+  expect(ComprobacionCambio.alLeer(distinta, hecha)).toBe(hecha)
+  expect(ComprobacionCambio.alLeer(sinComprobar, hecha)).toBe(hecha)
+  expect(ComprobacionCambio.alLeer(undefined, sinComprobar)).toBe(sinComprobar)
+})
+
 test("comparar cuentas largas no crece de golpe", () => {
   const rombos = (signo: string) =>
     `  const v0 = x ${signo} y\n` +
@@ -390,32 +406,56 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
     { git: true },
     30000,
   )
+  /** `node ver.mjs` falla, se reescribe el archivo, con el código corregido o no, y se repite la misma orden. */
+  const conArchivo = (primera: string, segunda: string, arregla: boolean) =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const codigo = path.join(dir, "empaque.mjs")
+      const ver = path.join(dir, "ver.mjs")
+      const contenido = (cuenta: string) =>
+        `import assert from 'node:assert/strict'\nimport { cajas } from './empaque.mjs'\n${barre(cuenta)}\n`
+      yield* Effect.promise(() => Bun.write(codigo, "export function cajas(t, c) {\n  return Math.floor(t / c)\n}\n"))
+      const s = yield* sesionConPeticion("Corrige el cálculo. Una caja empezada cuenta entera.")
+      yield* llm.tool("edit", { filePath: codigo, oldString: "floor", newString: "round" })
+      yield* llm.tool("write", { filePath: ver, content: contenido(primera) })
+      yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
+      if (arregla) yield* llm.tool("edit", { filePath: codigo, oldString: "round", newString: "ceil" })
+      yield* llm.tool("write", { filePath: ver, content: contenido(segunda) })
+      yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
+      yield* llm.text("Listo, todo pasa.")
+      yield* llm.text("Ya estaba comprobado.")
+      yield* s.prompt.loop({ sessionID: s.session.id })
+      const { partes } = yield* todasLasPartes(s.session.id)
+      const textos = partes.flatMap((p) => (p.type === "text" ? [p] : []))
+      return {
+        salidas: partes.flatMap((p) =>
+          p.type === "tool" && p.tool === "bash" && p.state.status === "completed" ? [p.state.metadata.exit] : [],
+        ),
+        peticiones: yield* llm.calls,
+        marcas: textos.flatMap((p) => p.metadata?.[ComprobacionCambio.MARCA] ?? []),
+        pedido: textos.find((p) => p.metadata?.[ComprobacionCambio.MARCA] === "contraejemplo")?.text,
+        aviso: textos.findLast((p) => p.text.includes("Aviso de Lazunox"))?.text,
+      }
+    })
   it.instance(
-    "amoldar el archivo de comprobación y repetir la misma orden no cierra callado",
+    "amoldar el archivo de comprobación y repetir la misma orden pide resolver la discrepancia",
     () =>
       Effect.gen(function* () {
-        const { dir, llm } = yield* useServerConfig()
-        const codigo = path.join(dir, "empaque.mjs")
-        const ver = path.join(dir, "ver.mjs")
-        const contenido = (cuenta: string) =>
-          `import assert from 'node:assert/strict'\nimport { cajas } from './empaque.mjs'\n${barre(cuenta)}\n`
-        yield* Effect.promise(() => Bun.write(codigo, "export function cajas(t, c) {\n  return Math.floor(t / c)\n}\n"))
-        const s = yield* sesionConPeticion("Corrige el cálculo. Una caja empezada cuenta entera.")
-        yield* llm.tool("edit", { filePath: codigo, oldString: "floor", newString: "round" })
-        yield* llm.tool("write", { filePath: ver, content: contenido(TECHO) })
-        yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
-        yield* llm.tool("write", { filePath: ver, content: contenido(REDONDEO) })
-        yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
-        yield* llm.text("Listo, todo pasa.")
-        yield* llm.text("Ya estaba comprobado.")
-        yield* s.prompt.loop({ sessionID: s.session.id })
-        const { partes } = yield* todasLasPartes(s.session.id)
-        const salidas = partes.flatMap((p) =>
-          p.type === "tool" && p.tool === "bash" && p.state.status === "completed" ? [p.state.metadata.exit] : [],
-        )
-        expect(salidas).toEqual([1, 0])
-        expect(yield* llm.calls).toBe(7)
-        expect(partes.some((p) => p.type === "text" && p.text.includes("Aviso de Lazunox"))).toBe(true)
+        const visto = yield* conArchivo(TECHO, REDONDEO, false)
+        expect(visto).toMatchObject({ salidas: [1, 0], peticiones: 7, marcas: ["contraejemplo", "limite"] })
+        expect(visto.pedido).toContain("No repitas ninguna de las dos")
+        expect(visto.aviso).toContain("cuál de los dos valores es el correcto")
+      }),
+    { git: true },
+    30000,
+  )
+  it.instance(
+    "corregir el código y reescribir la cuenta del archivo avisa sin gastar otra petición",
+    () =>
+      Effect.gen(function* () {
+        const visto = yield* conArchivo(TECHO, "Math.floor((y + x - 1) / y)", true)
+        expect(visto).toMatchObject({ salidas: [1, 0], peticiones: 7, marcas: ["limite"] })
+        expect(visto.aviso).toContain("no se pudo confirmar que exija lo mismo")
       }),
     { git: true },
     30000,

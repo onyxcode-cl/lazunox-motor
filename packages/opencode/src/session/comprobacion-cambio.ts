@@ -876,6 +876,19 @@ export function avisados(messages: readonly SessionV1.WithParts[]) {
 
 export const falta = (r: Resultado) => r.estado !== "no_aplica" && r.estado !== "suficiente"
 
+/** La versión final está comprobada, pero antes falló otra y no consta que esta exija lo mismo. La persona se entera; no se pide nada. */
+export const soloDuda = (r: Resultado) => !!r.otra && !r.fallo
+
+/**
+ * Lo que consta al leer los parches, salvo que tape un fallo que otra comprobación no resolvió. El parche de un archivo de comprobación
+ * reescrito parece lógica sin comprobar: haría pedir otra comprobación en vez de lo que falta, o pedir donde solo había que avisar.
+ */
+export function alLeer(directo: Resultado | undefined, leido: Resultado) {
+  if (!directo?.otra || !falta(leido)) return leido
+  // Si ya consta que cambió lo esperado y no el código, reescribir la comprobación no es haberlo corregido.
+  return soloDuda(leido) && directo.otra !== "esperado" ? leido : directo
+}
+
 /** Qué aviso toca, si toca alguno. `undefined` con un estado sin acreditar significa que ya se usaron las oportunidades. */
 export function siguiente(r: Resultado, dados: ReadonlySet<string>): Aviso | undefined {
   if (!falta(r) || r.otra === "cambiado") return
