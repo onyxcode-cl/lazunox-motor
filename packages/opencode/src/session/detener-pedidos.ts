@@ -330,11 +330,19 @@ export function crear(deps: {
     if (!resumidos.length) return
     const propios = new Set(resumidos.flatMap((r) => (r.resumen ? [r.resumen.info.id] : [])))
     const previo = (m: SessionV1.WithParts) => MessageV2.completedSummary(m) && !propios.has(m.info.id)
-    const todo = yield* leer(
-      sessionID,
-      (m) => previo(m) && msgs.every((x) => x.info.id !== m.info.id || msgs.indexOf(x) < desde),
-    )
-    const anterior = todo[0] && previo(todo[0]) ? todo[0] : undefined
+    // Se lee hasta el resumen anterior y, si dejó mensajes enteros sin contarlos, hasta el primero de ellos.
+    let anterior: SessionV1.WithParts | undefined
+    let hastaId: string | undefined
+    const todo = yield* leer(sessionID, (m) => {
+      if (hastaId) return m.info.id === hastaId
+      if (anterior) {
+        if (m.info.id !== (anterior.info.role === "assistant" ? anterior.info.parentID : undefined)) return false
+        hastaId = m.parts.find((p) => p.type === "compaction")?.tail_start_id
+        return !hastaId || hastaId === m.info.id
+      }
+      if (previo(m) && msgs.every((x) => x.info.id !== m.info.id || msgs.indexOf(x) < desde)) anterior = m
+      return false
+    })
     const visibles = todo.filter((m) => !Continuidad.marcador(m) && !(m.info.role === "assistant" && m.info.summary))
     const inicioDetenido = visibles.findIndex((m) => m.info.id === msgs[desde]!.info.id)
     for (const r of resumidos) {
