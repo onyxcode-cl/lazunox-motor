@@ -60,7 +60,7 @@ import { RecorteResumen, contenido } from "./recorte-resumen"
 import { ResumenDegradado } from "./resumen-degradado"
 import { Objetivo } from "./objetivo"
 import * as Respaldo from "./respaldo"
-import { construirBloque, marcaDependencias, presupuestoBloque, reinyectarActivo, type Documento } from "./contexto-vigente"
+import { construirBloque, marcasTarea, presupuestoBloque, reinyectarActivo, type Documento } from "./contexto-vigente"
 
 /** Lazunox (Ola 7, 7.9): resumen vacío = error, reintento con menos conversación si el resumen desborda, y marca de resumen cortado. */
 export const compactacionSegura = MessageV2.compactacionSegura
@@ -970,7 +970,7 @@ const layer = Layer.effect(
       if (pendientes.length > 0) {
         planContext.push(
           "Lista de tareas de la sesión (consérvala en el resumen tal cual, con el estado de cada una):\n" +
-            pendientes.map((t) => `- [${t.status}] ${marcaDependencias(t)}${contenido(t.content)}`).join("\n"),
+            pendientes.map((t) => `- [${t.status}] ${marcasTarea(t)}${contenido(t.content)}`).join("\n"),
         )
       }
       const msgs = structuredClone(selected.head)

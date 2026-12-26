@@ -285,6 +285,28 @@ describe("tarea de varios archivos partida por un resumen", () => {
 })
 
 describe("lo que se conserva tras compactar", () => {
+  it.instance("tarea bloqueada: lo saben quien resume y quien continúa", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("publica cuando llegue la clave")
+      const todos = yield* Todo.Service
+      const plan = [tarea("Publicar", "in_progress", { bloqueado: true }), tarea("Escribir las notas")]
+      yield* todos.update({ sessionID: session.id, todos: plan })
+      yield* llm.push(
+        reply().tool("glob", { pattern: "*.txt" }).usage(LLENO),
+        reply().text(RESUMEN).stop(),
+        reply().text("Falta la clave").stop(),
+        reply().tool("todowrite", { todos: plan }),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      const inputs = yield* llm.inputs
+      for (const input of [inputs[1]!, trasResumen(inputs)]) {
+        expect(texto(input)).toContain("- [in_progress] (bloqueada) Publicar")
+        expect(texto(input)).toContain("- [pending] Escribir las notas")
+      }
+    }),
+  )
+
   it.instance("plan pedido por la persona: se publica y su resultado llega al modelo", () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig()

@@ -34,6 +34,20 @@ describe("bloque <contexto-vigente>", () => {
     expect(b.instrucciones).toEqual(["sub/AGENTS.md"])
   })
 
+  test("una tarea bloqueada lo dice, junto a sus dependencias; las demás no cambian", () => {
+    const b = construirBloque({
+      ...vacio,
+      tareas: [
+        { status: "in_progress", content: "Subir el paquete", bloqueado: true },
+        { status: "pending", content: "Avisar", id: "b", depende_de: ["a"], bloqueado: true },
+        { status: "pending", content: "Escribir las notas", bloqueado: false },
+      ],
+    })!
+    expect(b.texto).toContain("- [in_progress] (bloqueada) Subir el paquete\n")
+    expect(b.texto).toContain("- [pending] (id b; depende de a; bloqueada) Avisar\n")
+    expect(b.texto).toContain("- [pending] Escribir las notas\n")
+  })
+
   test("nunca pasa de 16 KB aunque el presupuesto pedido sea mayor", () => {
     const grande = "x".repeat(100_000)
     const b = construirBloque({

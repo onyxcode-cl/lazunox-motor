@@ -8,15 +8,16 @@
 export const BLOQUE_MAX_BYTES = 16 * 1024
 
 /** Dependencias y verificación se recuperan de la lista persistida sin modificarla al compactar. */
-export type Tarea = { status: string; content: string; id?: string; depende_de?: ReadonlyArray<string>; verificar?: string }
+export type Tarea = { status: string; content: string; id?: string; depende_de?: ReadonlyArray<string>; verificar?: string; bloqueado?: boolean }
 
 // Los ids vienen del modelo: solo se muestran si tienen la forma segura (sin saltos de línea ni marcas) y como mucho 10 dependencias.
 const ID_SEGURO = /^[A-Za-z0-9_.-]{1,40}$/
-export const marcaDependencias = (t: Tarea): string => {
+export const marcasTarea = (t: Tarea): string => {
   const partes: string[] = []
   if (t.id && ID_SEGURO.test(t.id)) partes.push(`id ${t.id}`)
   const deps = (t.depende_de ?? []).filter((d) => ID_SEGURO.test(d)).slice(0, 10)
   if (deps.length) partes.push(`depende de ${deps.join(", ")}`)
+  if (t.bloqueado) partes.push("bloqueada")
   return partes.length ? `(${partes.join("; ")}) ` : ""
 }
 export type Documento = { nombre: string; contenido: string }
@@ -97,7 +98,7 @@ export const construirBloque = (input: EntradaBloque): Bloque | undefined => {
     fijas.push({
       titulo: "## Lista de tareas",
       lineas: tareas.flatMap<string | { dato: string }>((t) => [
-        `- [${t.status}] ${marcaDependencias(t)}${t.content.replace(/\s+/g, " ").trim().slice(0, 300)}`,
+        `- [${t.status}] ${marcasTarea(t)}${t.content.replace(/\s+/g, " ").trim().slice(0, 300)}`,
         // JSON conserva exactamente el dato guardado; las marcas, separadores y controles no pueden abrir otra línea o bloque.
         ...(t.verificar === undefined ? [] : [{
           dato: `  verificar (dato JSON): ${JSON.stringify(t.verificar).replace(/[<>&`\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`,
