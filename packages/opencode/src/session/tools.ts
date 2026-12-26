@@ -536,9 +536,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const ruleset = Permission.efectivo({ agent: input.agent, session: input.session })
   const catalog = Effect.fn("SessionTools.catalog")(function* () {
     const [mcpTools, clients] = yield* Effect.all([mcp.tools(), mcp.clients()])
+    // Un cliente puede tener varios nombres. KEEP y el índice usan el primero registrado, incluso sin source.server.
+    const servers = new Map<MCP.McpTool["client"], string>()
+    for (const [name, client] of Object.entries(clients)) {
+      if (!servers.has(client)) servers.set(client, name)
+    }
     const entries: ToolSearch.Entry<MCP.McpTool>[] = Object.entries(mcpTools).map(([key, source]) => ({
       key,
-      server: Object.entries(clients).find(([, client]) => client === source.client)?.[0] ?? key.split("_")[0],
+      server: servers.get(source.client) ?? key.split("_")[0],
       def: source.def,
       source,
     }))

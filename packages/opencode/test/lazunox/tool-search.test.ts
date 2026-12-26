@@ -219,9 +219,10 @@ function montar(opts: {
       timeout: 1000,
     }
   }
+  const clientes: Record<string, typeof cliente> = { [opts.server ?? "x"]: cliente, browser: otro }
   const fakeMcp = MCP.Service.of({
     tools: () => Effect.succeed(mcpTools),
-    clients: () => Effect.succeed({ [opts.server ?? "x"]: cliente, browser: otro } as any),
+    clients: () => Effect.succeed(clientes as unknown as Record<string, MCP.McpTool["client"]>),
   } as Partial<MCP.Interface> as MCP.Interface)
   const fakePlugin = Plugin.Service.of({
     init: () => Effect.void,
@@ -284,7 +285,7 @@ function montar(opts: {
     )
   const exec = async (tools: Record<string, any>, name: string, args: unknown, id = "c1") =>
     tools[name].execute(args, { toolCallId: id, abortSignal: new AbortController().signal, messages: [] })
-  return { resolver, exec, llamadas, asks, hooks }
+  return { resolver, exec, llamadas, asks, hooks, clientes, mcpTools }
 }
 
 const muchas = Object.fromEntries(
@@ -333,6 +334,35 @@ describe("SessionTools con búsqueda diferida", () => {
     const tools = await m.resolver()
     expect(tools.browser_click).toBeDefined()
     await expect(m.exec(tools, "mcp_call", { tool: "browser_click", arguments: {} })).rejects.toThrow(/directamente/)
+    expect(m.llamadas).toHaveLength(0)
+  })
+
+  test("un recorrido de clientes por catálogo conserva el primer nombre y las herramientas ocultas", async () => {
+    process.env.LAZUNOX_TOOL_SEARCH = "on"
+    process.env.LAZUNOX_TOOL_SEARCH_KEEP = "alias,x"
+    const m = montar({
+      mcpTools: conStart,
+      server: "mis_datos",
+      userTools: { x_t1: false },
+      sessionPermission: [{ permission: "x_secret", pattern: "*", action: "deny" }],
+    })
+    let lecturas = 0
+    Object.defineProperty(m.clientes, "alias", {
+      enumerable: true,
+      get() {
+        lecturas++
+        return m.clientes.mis_datos
+      },
+    })
+    m.mcpTools.x_start.server = "alias"
+    delete m.mcpTools.x_t0.server
+    const tools = await m.resolver()
+    expect(tools.tool_search?.description).toContain("mis_datos (30):")
+    const antes = lecturas
+    const r = await m.exec(tools, "tool_search", { query: "select:x_start,x_t0,x_t1,x_secret" })
+    expect(lecturas - antes).toBe(1)
+    expect(r.metadata.matches).toEqual(["x_start", "x_t0"])
+    await expect(m.exec(tools, "mcp_call", { tool: "x_secret", arguments: {} })).rejects.toThrow(/No existe/)
     expect(m.llamadas).toHaveLength(0)
   })
 
