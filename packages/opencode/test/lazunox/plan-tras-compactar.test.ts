@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import { mkdir } from "fs/promises"
 import path from "path"
 import { Effect } from "effect"
 import { SessionCompaction } from "../../src/session/compaction"
@@ -33,11 +34,14 @@ const esResumen = (input: Record<string, unknown>) => texto(input).includes("Cre
 const trasResumen = (inputs: Record<string, unknown>[]) => inputs[inputs.findLastIndex(esResumen) + 1]!
 
 const compactarAMano = Effect.fn("test.compactarAMano")(function* (sessionID: SessionID) {
-  yield* (yield* TestLLMServer).push(reply().text(RESUMEN).stop())
-  yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: modelo, auto: false })
+  const llm = yield* TestLLMServer
+  const compaction = yield* SessionCompaction.Service
+  yield* llm.push(reply().text(RESUMEN).stop())
+  yield* compaction.create({ sessionID, agent: "build", model: modelo, auto: false })
 })
 const pedir = Effect.fn("test.pedir")(function* (sessionID: SessionID, text: string) {
-  yield* (yield* SessionPrompt.Service).prompt({ sessionID, agent: "build", noReply: true, parts: [{ type: "text", text }] })
+  const prompt = yield* SessionPrompt.Service
+  yield* prompt.prompt({ sessionID, agent: "build", noReply: true, parts: [{ type: "text", text }] })
 })
 
 const casos = [
@@ -102,7 +106,8 @@ describe("tras compactar a mitad del pedido", () => {
       const { llm } = yield* useServerConfig()
       const { prompt, session } = yield* sesionConPeticion("ordena los apuntes")
       const plan = [tarea("Ordenar", "in_progress"), tarea("Revisar")]
-      yield* (yield* Todo.Service).update({ sessionID: session.id, todos: plan })
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: plan })
       const buscar = () => reply().tool("glob", { pattern: "*.txt" })
       yield* llm.push(
         buscar(),
@@ -167,13 +172,64 @@ describe("tarea de varios archivos partida por un resumen", () => {
     }),
   )
 
+  it.instance("sin todowrite en el historial: compactar no empieza otro pedido", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("crea los dos archivos y revísalos")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: plan })
+      yield* llm.push(
+        escribir(dir, "uno.txt").usage(LLENO),
+        reply().text(RESUMEN).stop(),
+        escribir(dir, "dos.txt"),
+        reply().text("Listo").stop(),
+        reply().tool("todowrite", { todos: cerradas(plan) }),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      expect(texto((yield* llm.inputs)[3]!)).toContain("Plan: marqué «Crear uno.txt y dos.txt» como lista")
+    }),
+  )
+
+  for (const compacta of [true, false]) {
+    it.instance(`reabierta ${compacta ? "y resumida" : "sin resumir"}: no se cierra con lo escrito antes de reabrirla`, () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig()
+        const { prompt, session } = yield* sesionConPeticion("crea los dos archivos y revísalos")
+        const todos = yield* Todo.Service
+        const reabrir = reply().tool("todowrite", { todos: plan })
+        yield* llm.push(
+          reply().tool("todowrite", { todos: plan }),
+          escribir(dir, "uno.txt"),
+          escribir(dir, "dos.txt"),
+          compacta ? reabrir.usage(LLENO) : reabrir,
+          ...(compacta ? [reply().text(RESUMEN).stop()] : []),
+          escribir(dir, "dos.txt"),
+          reply().tool("glob", { pattern: "*.txt" }),
+          escribir(dir, "uno.txt"),
+          reply().text("Listo").stop(),
+          reply().tool("todowrite", { todos: cerradas(plan) }),
+        )
+        yield* prompt.loop({ sessionID: session.id })
+        const inputs = yield* llm.inputs
+        const rehecho = inputs.slice(compacta ? 5 : 4)
+        const marcas = (input: Record<string, unknown>) => texto(input).split("Plan: marqué «Crear uno.txt").length - 1
+        const previas = marcas(rehecho[0]!)
+        // Reescribir uno no basta; con los dos rehechos vuelve a avanzar sola.
+        expect(rehecho.map((input) => marcas(input) - previas)).toEqual([0, 0, 0, 1, 1])
+        expect((yield* todos.get(session.id)).map((t) => t.status)).toEqual(["completed", "completed"])
+      }),
+    )
+  }
+
   it.instance("se abstiene si falló la escritura oculta", () =>
     Effect.gen(function* () {
       const { dir, llm } = yield* useServerConfig()
       const { prompt, session } = yield* sesionConPeticion("crea los dos archivos y revísalos")
+      // Con una carpeta en su sitio falla la escritura de un archivo que la tarea sí nombra.
+      yield* Effect.promise(() => mkdir(path.join(dir, "uno.txt")))
       yield* llm.push(
         reply().tool("todowrite", { todos: plan }),
-        reply().tool("write", { filePath: dir, content: "uno.txt" }).usage(LLENO),
+        escribir(dir, "uno.txt").usage(LLENO),
         reply().text(RESUMEN).stop(),
         escribir(dir, "dos.txt"),
         reply().text("Falta uno").stop(),
@@ -181,7 +237,8 @@ describe("tarea de varios archivos partida por un resumen", () => {
       )
       yield* prompt.loop({ sessionID: session.id })
       expect(JSON.stringify(yield* llm.inputs)).not.toContain("Plan: marqué")
-      expect((yield* (yield* Todo.Service).get(session.id))[0]!.status).toBe("in_progress")
+      const todos = yield* Todo.Service
+      expect((yield* todos.get(session.id))[0]!.status).toBe("in_progress")
     }),
   )
 
@@ -202,7 +259,8 @@ describe("tarea de varios archivos partida por un resumen", () => {
       )
       yield* prompt.loop({ sessionID: session.id })
       expect(JSON.stringify(yield* llm.inputs)).not.toContain("Plan: marqué")
-      expect((yield* (yield* Todo.Service).get(session.id))[0]!.status).toBe("in_progress")
+      const todos = yield* Todo.Service
+      expect((yield* todos.get(session.id))[0]!.status).toBe("in_progress")
     }),
   )
 
@@ -247,7 +305,8 @@ describe("lo que se conserva tras compactar", () => {
       const primera = trasResumen(inputs)
       expect(texto(primera)).toContain("Hazme una lista de tareas para la mudanza")
       expect(JSON.stringify(primera.tools)).toContain("todowrite")
-      expect((yield* (yield* Todo.Service).get(session.id)).map((t) => t.content)).toEqual([
+      const todos = yield* Todo.Service
+      expect((yield* todos.get(session.id)).map((t) => t.content)).toEqual([
         "Embalar",
         "Contratar el camión",
       ])
@@ -291,7 +350,8 @@ describe("lo que se conserva tras compactar", () => {
         sessionID: session.id,
         todos: [tarea("Comprobar", "in_progress", { id: "c", verificar: "$ echo x >> veces.txt" })],
       })
-      yield* (yield* Session.Service).setPermission({
+      const sessions = yield* Session.Service
+      yield* sessions.setPermission({
         sessionID: session.id,
         permission: [
           { permission: "*", pattern: "*", action: "allow" },
@@ -315,7 +375,8 @@ describe("lo que se conserva tras compactar", () => {
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig()
       const { prompt, session } = yield* sesionConPeticion("repasa el resultado")
-      yield* (yield* Todo.Service).update({ sessionID: session.id, todos: [tarea("Preparar", "completed")] })
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea("Preparar", "completed")] })
       yield* llm.push(
         reply().tool("glob", { pattern: "*.txt" }),
         reply().tool("glob", { pattern: "*.md" }),

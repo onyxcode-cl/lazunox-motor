@@ -1,6 +1,6 @@
 import { SessionReminders } from "./reminders"
 import { Todo } from "./todo"
-import { completeWrittenTask, escriturasOcultas, writtenFiles } from "./todo-files"
+import { completeWrittenTask, escriturasOcultas, TAREA_COMPLETADA, writtenFiles } from "./todo-files"
 import { Agent } from "@/agent/agent"
 import { conGanchoDeFallo } from "./ganchos-fallo"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -228,24 +228,28 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               SessionReminders.tracksTodos(input.session, input.agent.name) &&
               SessionReminders.avisaResultado(item.id, output.metadata)
             ) {
-              const plan = yield* todos.get(ctx.sessionID)
-              const directo = completeWrittenTask(plan, files, ctx.messages)
-              const hasta = directo ? undefined : escriturasOcultas(plan, files, ctx.messages)
+              const hasta = escriturasOcultas(yield* todos.get(ctx.sessionID), files, ctx.messages)
               const guardado = hasta && input.historial ? yield* input.historial(hasta) : []
               const visibles = new Set(ctx.messages.map((m) => m.info.id))
               const ocultos = guardado
                 .filter((m) => !visibles.has(m.info.id) && m.info.id !== ctx.messageID)
                 .toReversed()
-              const completed = ocultos.length
-                ? completeWrittenTask(plan, files, [...ocultos, ...ctx.messages])
-                : directo
+              // La lista se vuelve a leer: otra llamada del lote pudo cambiarla mientras se leía el historial.
+              const completed = completeWrittenTask(yield* todos.get(ctx.sessionID), files, [
+                ...ocultos,
+                ...ctx.messages,
+              ])
               if (completed) {
                 yield* todos.update({
                   sessionID: ctx.sessionID,
                   turno: input.processor.message.parentID,
                   todos: completed.todos,
                 })
-                output.metadata = { ...output.metadata, [SessionReminders.AVANCE_AUTOMATICO]: true }
+                output.metadata = {
+                  ...output.metadata,
+                  [SessionReminders.AVANCE_AUTOMATICO]: true,
+                  [TAREA_COMPLETADA]: completed.completada,
+                }
                 output.output += `\n\n${completed.notice}`
               }
             }

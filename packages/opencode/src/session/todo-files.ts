@@ -1,4 +1,5 @@
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Schema } from "effect"
 import { Continuidad } from "./continuidad"
 import { Todo } from "./todo"
 
@@ -44,9 +45,20 @@ const sigueAbierta = (todos: unknown, current: Todo.Info) =>
       ["pending", "in_progress"].includes(todo.status),
   )
 
+/** Metadato del resultado que completó una tarea por sus archivos: cuál fue. No queda un `todowrite` que lo cuente. */
+export const TAREA_COMPLETADA = "lazunox_tarea_completada"
+
+const Completada = Schema.Struct({ id: Schema.optional(Schema.String), content: Schema.String })
+
+/** Lo escrito hasta aquí ya cerró esta tarea. Si se reabre, hay que volver a escribirlo. */
+const cerro = (metadata: Record<string, unknown>, current: Todo.Info) => {
+  const tarea = metadata[TAREA_COMPLETADA]
+  return Schema.is(Completada)(tarea) && Todo.mismaTarea(tarea, current)
+}
+
 /**
  * Una tarea de varios archivos puede tener escrituras que el resumen ocultó. Devuelve hasta dónde leer el historial guardado, de lo más
- * nuevo a lo más viejo: la última lista que no traía la tarea abierta. `undefined` si lo oculto no puede cambiar nada.
+ * nuevo a lo más viejo: la última lista que no traía la tarea abierta, o el resultado que la cerró. `undefined` si lo oculto no puede cambiar nada.
  */
 export function escriturasOcultas(
   todos: ReadonlyArray<Todo.Info>,
@@ -60,9 +72,10 @@ export function escriturasOcultas(
     message.parts.some(
       (part) =>
         part.type === "tool" &&
-        part.tool === "todowrite" &&
         part.state.status === "completed" &&
-        !sigueAbierta(part.state.metadata.todos, current),
+        (part.tool === "todowrite"
+          ? !sigueAbierta(part.state.metadata.todos, current)
+          : cerro(part.state.metadata, current)),
     )
 }
 
@@ -96,6 +109,11 @@ export function completeWrittenTask(
         const same = sigueAbierta(part.state.metadata.todos, current)
         if (!same || !previousTask) written.clear()
         previousTask = same
+        continue
+      }
+      if (cerro(part.state.metadata, current)) {
+        written.clear()
+        previousTask = false
         continue
       }
       // Una tarea que continúa tras otro mensaje conserva las escrituras desde que se creó su plan.
@@ -132,6 +150,7 @@ export function completeWrittenTask(
   const title = (text: string) => text.replace(/\s+/g, " ").slice(0, 120)
   return {
     todos: updated,
+    completada: { ...(current.id ? { id: current.id } : {}), content: current.content },
     notice: `Plan: marqué «${title(current.content)}» como lista${next?.status === "in_progress" ? `; sigue con «${title(next.content)}»` : ""}.`,
   }
 }
