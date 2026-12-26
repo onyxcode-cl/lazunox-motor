@@ -870,7 +870,15 @@ function pruebas(programa: Texto, funciones: readonly Funcion[], exige: boolean)
         }
       }
       if (llama(p) && !exige) duda = true
-      if (/^(?:assert|expect)$/.test(p[0]!)) otras.push(i)
+      if (!/^(?:assert|expect)$/.test(p[0]!)) continue
+      otras.push(i)
+      if (exige) continue
+      // Una condición que no es una igualdad también probaba esa entrada: hay que volver a pasar por ella.
+      for (const x of new Set(p.filter((x) => derivados.has(x)))) {
+        const suya = guardadas.get(x)
+        if (suya) halladas.push({ ...suya, guardada: i })
+        else duda = true
+      }
     }
   }
   recorre(leido.hechas, new Map(), { nombres: new Map() }, [])

@@ -314,6 +314,12 @@ describe("pasa por las entradas que probaba otro programa", () => {
     expect(ProgramaAmpliado.incluye([dentro], dentro)).toBe(true)
   }, 5000)
 
+  test("una condición que no es una igualdad también probaba su entrada", () => {
+    const previo = "const a = doble(1); assert.equal(a, 2); const b = doble(9); assert.ok(b > 2)"
+    expect(incluye("assert.equal(doble(1), 2)", previo)).toBe(false)
+    expect(incluye("for (let i = 0; i < 40; i++) assert.equal(doble(i), i + i)", previo)).toBe(true)
+  })
+
   test("si no se sabe qué probaba la que falló, no se da por incluida", () => {
     const todo = "for (let i = 0; i < 99; i++) assert.equal(doble(i), i + i)"
     expect(incluye(todo, "for (const x of leer()) assert.equal(doble(x), x + x)")).toBe(false)
