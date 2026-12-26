@@ -7,7 +7,7 @@ import * as path from "path"
 import { Effect, Schema, Semaphore } from "effect"
 import * as Tool from "./tool"
 import { LSP } from "@/lsp/lsp"
-import { createTwoFilesPatch, diffLines } from "diff"
+import { diffLines, formatPatch, structuredPatch } from "diff"
 import DESCRIPTION from "./edit.txt"
 import DESCRIPTION_CORTA from "./edit-corto.txt"
 import { recorteActivo } from "./ahorro-tokens"
@@ -33,6 +33,30 @@ function detectLineEnding(text: string): "\n" | "\r\n" {
 function convertToLineEnding(text: string, ending: "\n" | "\r\n"): string {
   if (ending === "\n") return text
   return text.replaceAll("\n", "\r\n")
+}
+
+/** El parche que se enseña al pedir permiso ya contiene las líneas añadidas y quitadas. */
+export function editDiff(file: string, before: string, after: string, create = false) {
+  const left = create ? before : normalizeLineEndings(before)
+  const right = create ? after : normalizeLineEndings(after)
+  const patch = structuredPatch(file, file, left, right)
+  let additions = 0
+  let deletions = 0
+  if (left === before && right === after) {
+    for (const hunk of patch.hunks) {
+      for (const line of hunk.lines) {
+        if (line[0] === "+") additions++
+        if (line[0] === "-") deletions++
+      }
+    }
+  } else {
+    // El parche visual normaliza CRLF. Las cifras históricas cuentan también cambios de final de línea.
+    for (const change of diffLines(before, after)) {
+      if (change.added) additions += change.count
+      if (change.removed) deletions += change.count
+    }
+  }
+  return { file, patch: trimDiff(formatPatch(patch)), additions, deletions } satisfies Snapshot.FileDiff
 }
 
 const locks = new Map<string, Semaphore.Semaphore>()
@@ -86,11 +110,10 @@ export const EditTool = Tool.define(
           const filePath = path.resolve(instance.directory, params.filePath)
           yield* assertExternalDirectoryEffect(ctx, filePath)
 
-          let diff = ""
           let contentOld = ""
           let unicodeTolerant = false
           let contentNew = ""
-          yield* lock(filePath).withPermits(1)(
+          const filediff = yield* lock(filePath).withPermits(1)(
             Effect.gen(function* () {
               if (params.oldString === "") {
                 const existed = yield* afs.existsSafe(filePath)
@@ -103,14 +126,14 @@ export const EditTool = Tool.define(
                 const desiredBom = next.bom
                 contentOld = ""
                 contentNew = next.text
-                diff = trimDiff(createTwoFilesPatch(filePath, filePath, contentOld, contentNew))
+                const preview = editDiff(filePath, contentOld, contentNew, true)
                 yield* ctx.ask({
                   permission: "edit",
                   patterns: [path.relative(instance.worktree, filePath)],
                   always: ["*"],
                   metadata: {
                     filepath: filePath,
-                    diff,
+                    diff: preview.patch,
                   },
                 })
                 yield* afs.writeWithDirs(filePath, Bom.join(contentNew, desiredBom))
@@ -122,7 +145,7 @@ export const EditTool = Tool.define(
                   file: filePath,
                   event: "add",
                 })
-                return
+                return contentNew === next.text ? preview : editDiff(filePath, contentOld, contentNew, true)
               }
 
               const info = yield* afs.stat(filePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
@@ -153,21 +176,14 @@ export const EditTool = Tool.define(
               const desiredBom = source.bom || next.bom
               contentNew = next.text
 
-              diff = trimDiff(
-                createTwoFilesPatch(
-                  filePath,
-                  filePath,
-                  normalizeLineEndings(contentOld),
-                  normalizeLineEndings(contentNew),
-                ),
-              )
+              const preview = editDiff(filePath, contentOld, contentNew)
               yield* ctx.ask({
                 permission: "edit",
                 patterns: [path.relative(instance.worktree, filePath)],
                 always: ["*"],
                 metadata: {
                   filepath: filePath,
-                  diff,
+                  diff: preview.patch,
                 },
               })
 
@@ -180,29 +196,10 @@ export const EditTool = Tool.define(
                 file: filePath,
                 event: "change",
               })
-              diff = trimDiff(
-                createTwoFilesPatch(
-                  filePath,
-                  filePath,
-                  normalizeLineEndings(contentOld),
-                  normalizeLineEndings(contentNew),
-                ),
-              )
+              return contentNew === next.text ? preview : editDiff(filePath, contentOld, contentNew)
             }).pipe(Effect.orDie),
           )
-
-          let additions = 0
-          let deletions = 0
-          for (const change of diffLines(contentOld, contentNew)) {
-            if (change.added) additions += change.count || 0
-            if (change.removed) deletions += change.count || 0
-          }
-          const filediff: Snapshot.FileDiff = {
-            file: filePath,
-            patch: diff,
-            additions,
-            deletions,
-          }
+          const diff = filediff.patch
 
           yield* ctx.metadata({
             metadata: {
@@ -795,7 +792,10 @@ export function replaceDetailed(
       }
       const lastIndex = content.lastIndexOf(search)
       if (index !== lastIndex) continue
-      return { text: content.substring(0, index) + newString + content.substring(index + search.length), unicodeTolerant }
+      return {
+        text: content.substring(0, index) + newString + content.substring(index + search.length),
+        unicodeTolerant,
+      }
     }
   }
 
