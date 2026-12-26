@@ -267,9 +267,9 @@ const layer = Layer.effect(
       return corte === undefined ? [] : yield* detenidos.marcar(marca, corte)
     })
 
-    const copiarDetenidos = (pedidos: readonly SessionV1.Info[]) =>
-      detenidos.copiar(pedidos).pipe(
-        Effect.catchCause((cause) => Effect.logWarning("no se pudo copiar el pedido detenido", { cause })),
+    const ajustarCopias = (mensajes: readonly SessionV1.Info[]) =>
+      detenidos.ajustarCopias(mensajes).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("no se pudieron ajustar las copias de un pedido", { cause })),
       )
 
     /** Guarda la parada por su cuenta y con insistencia: no puede fallar para quien detiene. Mientras falte, los avisos esperan. */
@@ -284,8 +284,8 @@ const layer = Layer.effect(
           // Cada intento contra una base bloqueada vuelve a parar el motor, y la copia en disco ya vale: sin prisa.
           Effect.retry(Schedule.exponential("500 millis", 3).pipe(Schedule.either(Schedule.spaced("30 seconds")))),
           // Solo si se logró: si el motor se cierra antes, la copia en disco la anota al volver a abrir.
+          Effect.tap(ajustarCopias),
           Effect.tap(() => Effect.sync(() => enCurso.anotada(marca))),
-          Effect.tap(copiarDetenidos),
           Effect.forkIn(scope, { startImmediately: true }),
         )
 
@@ -1353,13 +1353,14 @@ const layer = Layer.effect(
       // hay: con la hora de llegada quedaría delante de una compactación empezada entretanto, que lo daría por resumido sin haberlo visto.
       // Idea adaptada de OpenCode v2.6.7, packages/core/src/session/inbox.ts (MIT): el sitio se decide al entregar, no al recibir.
       // Todo en una transacción: una caída no puede dejar el pedido sin una parte ni con los permisos del anterior.
+      const cambiados: SessionV1.Info[] = []
       const guardado = yield* database.db
         .transaction(
           () =>
             Effect.gen(function* () {
               // Un reenvío simultáneo pudo guardarlo mientras se preparaba este.
               if (input.messageID && (yield* mensajeGuardado(input.messageID))) return
-              yield* detenidos.deshacerRetomados(input.sessionID)
+              cambiados.push(...(yield* detenidos.deshacerRetomados(input.sessionID)))
               // Lo que se detuvo antes de escribir este deja de ser una orden antes de que el modelo lea los dos juntos.
               for (const marca of enCurso.sinAnotar(input.sessionID)) {
                 const corte = yield* Parada.corteDe(db, marca)
@@ -1410,14 +1411,19 @@ const layer = Layer.effect(
                 return guardado
               }
               if (!guardado.noReply && Detenido.retoma(input.parts)) {
-                const texto = yield* detenidos.retomar(input.sessionID, guardado.id)
-                if (texto) {
+                const retomado = yield* detenidos.retomar(
+                  input.sessionID,
+                  guardado.id,
+                  input.parts.some((p) => p.type === "text" && !p.ignored && Detenido.senalaLoDetenido(p.text)),
+                )
+                cambiados.push(...retomado.cambiados)
+                if (retomado.texto) {
                   const parte = assign({
                     messageID: info.id,
                     sessionID: input.sessionID,
                     type: "text",
                     synthetic: true,
-                    text: `La persona retoma con este mensaje el pedido que había detenido:\n\n${texto}`,
+                    text: `La persona retoma con este mensaje el pedido que había detenido:\n\n${retomado.texto}`,
                   })
                   yield* sessions.updatePart(parte)
                   parts.push(parte)
@@ -1434,7 +1440,8 @@ const layer = Layer.effect(
             nota && !(Exit.isSuccess(exit) && exit.value) ? revert.guardarNota(input.sessionID, nota) : Effect.void,
           ),
         )
-      if (guardado && pedido.detenido && !guardado.noReply) yield* copiarDetenidos([guardado]).pipe(Effect.forkIn(scope))
+      // Antes de que el modelo lea nada: lo que se retoma puede nombrar su copia.
+      yield* ajustarCopias(cambiados)
 
       return guardado && { info: guardado, parts }
     }, Effect.scoped)

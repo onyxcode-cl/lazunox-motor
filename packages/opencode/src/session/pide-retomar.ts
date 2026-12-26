@@ -209,3 +209,12 @@ export function pideRetomar(texto: string) {
     .trim()
   return CLARO.test(dicho) || (SENAL.test(dicho) && CON_SENAL.test(dicho))
 }
+
+/**
+ * Una orden de seguir que dice que es lo detenido («retoma», «continúa con lo que detuve»). Vale aunque se haya hablado de otra cosa después; un
+ * «continúa» a secas, entonces, es seguir con eso otro. Solo tiene sentido para lo que `pideRetomar` acepta.
+ */
+export const senalaLoDetenido = (texto: string) =>
+  /ret[oó]m|rean[uú]d|resume|detuv|det[ei]n|par[eéa]|cancel|cort[eéaó]|interr[uú]mp|paus|anul|suspend|fren[eé]|stopped/iu.test(
+    texto.normalize("NFC"),
+  )

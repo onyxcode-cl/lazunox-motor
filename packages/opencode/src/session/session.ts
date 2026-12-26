@@ -1,4 +1,5 @@
 import { Detenido } from "./detenido"
+import { PedidoPendiente } from "./pedido-pendiente"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Slug } from "@opencode-ai/core/util/slug"
@@ -773,7 +774,7 @@ const layer: Layer.Layer<
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
-            ...Detenido.trasladada(part, trasladar),
+            ...PedidoPendiente.trasladada(Detenido.trasladada(part, trasladar), idMap),
             id: PartID.ascending(),
             messageID: cloned.id,
             sessionID: session.id,
@@ -784,6 +785,9 @@ const layer: Layer.Layer<
           yield* updatePart(p)
         }
       }
+      yield* Effect.tryPromise(() => PedidoPendiente.duplicar(idMap)).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("no se pudieron duplicar las copias de los pedidos", { cause })),
+      )
       return session
     })
 

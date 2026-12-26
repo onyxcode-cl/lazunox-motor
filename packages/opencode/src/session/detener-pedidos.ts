@@ -4,7 +4,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, PartTable } from "@opencode-ai/core/session/sql"
 import { AbortedError, SessionV1 } from "@opencode-ai/core/v1/session"
 import { and, eq, sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Semaphore } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import type { Agent } from "@/agent/agent"
 import { Permission } from "@/permission"
@@ -107,7 +107,7 @@ export const copiaLegible = Effect.fn("DetenerPedidos.copiaLegible")(function* (
   const ctx = yield* InstanceState.context
   const actual = yield* deps.sessions.get(user.sessionID).pipe(Effect.orElseSucceed(() => undefined))
   const reglas = Permission.efectivo({ agent: ag, session: actual, directory: ctx.directory })
-  const ruta = PedidoPendiente.nuevaRuta()
+  const ruta = PedidoPendiente.nuevaRuta(user.id)
   if (
     user.tools?.read === false ||
     Permission.disabled(["read"], reglas).has("read") ||
@@ -131,10 +131,20 @@ export function crear(deps: {
 }) {
   const { database, sessions, todos } = deps
   const { db } = database
+  const copiasDeUnaEnUna = Semaphore.makeUnsafe(1)
   const leer = (sessionID: SessionID, hasta?: (m: SessionV1.WithParts) => boolean) =>
     MessageV2.stream(sessionID, hasta).pipe(
       Effect.provideService(Database.Service, database),
       Effect.map((msgs) => msgs.toReversed()),
+    )
+
+  /** Los ayudantes de esta conversación. Una duplicada nombra también a los de la original, que siguen siendo de ella. */
+  const propios = (sessionID: SessionID, msgs: readonly SessionV1.WithParts[]) =>
+    Effect.filter(ayudantes(msgs), (id) =>
+      sessions.get(id).pipe(
+        Effect.map((s) => s.parentID === sessionID),
+        Effect.orElseSucceed(() => false),
+      ),
     )
 
   const poner = (m: SessionV1.WithParts, d: Detenido.Datos) =>
@@ -224,12 +234,23 @@ export function crear(deps: {
     const primero = nuevos[0]
     const deAyudantes: SessionV1.Info[] = []
     if (primero) {
-      const suyas = msgs.filter((m, i) => i > primero.i && m.info.role === "assistant" && m.info.time.created <= hora)
+      const detenidos = new Set(nuevos.map((n) => n.m.info.id))
+      // Con el reloj justo, la respuesta que se corta pudo crearse un instante después de pulsar Detener.
+      const suyas = msgs.filter(
+        (m, i) =>
+          i > primero.i &&
+          m.info.role === "assistant" &&
+          (m.info.time.created <= hora || detenidos.has(m.info.parentID)),
+      )
       const canceladas = suyas.some(lista) ? yield* cancelarTareas(sessionID, primero.m.info.id) : undefined
       for (const { m, tipo } of nuevos)
-        yield* poner(m, { tipo, hora, ...(m === primero.m && canceladas ? { tareas: canceladas } : {}) })
-      for (const m of suyas)
-        if (libre(m) && m.parts.some(Detenido.repiteOrden)) yield* poner(m, { tipo: "respuesta", hora })
+        yield* poner(m, {
+          tipo,
+          hora,
+          copias: Detenido.datos(m)?.copias,
+          ...(m === primero.m && canceladas ? { tareas: canceladas } : {}),
+        })
+      for (const m of suyas) if (libre(m) && !m.info.summary) yield* poner(m, { tipo: "respuesta", hora })
       yield* marcarResumenes(
         sessionID,
         msgs,
@@ -238,7 +259,7 @@ export function crear(deps: {
         hora,
       )
       // El encargo a un ayudante es parte del pedido: si después se le vuelve a hablar, tampoco debe leerlo como orden.
-      for (const hija of ayudantes(suyas)) {
+      for (const hija of yield* propios(sessionID, suyas)) {
         if (vistas.has(hija)) continue
         // Se detuvo por su cuenta casi a la vez. Con la misma hora se reconoce como parte de este pedido, y se retoma con él.
         const desde = suyas.find((m) => ayudantes([m]).includes(hija))!.info.time.created
@@ -251,11 +272,9 @@ export function crear(deps: {
         if (hasta !== undefined) deAyudantes.push(...(yield* marcar(suya, hasta, vistas)))
       }
     }
-    // Los que marcó otra vuelta de esta misma parada pueden no tener copia todavía.
-    const sinCopia = msgs.filter((m) => Detenido.es(m) && Detenido.datos(m)?.hora === hora && !Detenido.datos(m)?.ruta)
-    return [...sinCopia, ...nuevos.flatMap((n) => (n.tipo === "pedido" ? [n.m] : []))]
-      .map((m) => m.info)
-      .concat(deAyudantes)
+    // También los que marcó otra vuelta de esta misma parada: pudo cortarse antes de retirar sus copias.
+    const marcados = msgs.filter((m) => m.info.role === "user" && Detenido.vigente(m)?.hora === hora)
+    return [...marcados, ...nuevos.map((n) => n.m)].map((m) => m.info).concat(deAyudantes)
   })
 
   /** Un resumen hecho a mitad del pedido lo cuenta como trabajo en curso. Se sustituye por lo que consta guardado. */
@@ -300,27 +319,36 @@ export function crear(deps: {
     }
   })
 
-  /** Deja a mano lo que decía cada pedido. Es una ayuda: sin ella el aviso dice que se lo pidan a la persona. */
-  const copiar = Effect.fn("DetenerPedidos.copiar")(function* (pedidos: readonly SessionV1.WithParts["info"][]) {
-    for (const info of pedidos) {
-      if (info.role !== "user") continue
-      const guardadas = yield* MessageV2.parts(info.id).pipe(Effect.provideService(Database.Service, database))
-      const texto = Detenido.original({ info, parts: guardadas })
-      if (!texto) continue
-      const ruta = yield* copiaLegible(deps, info, texto)
-      if (!ruta) continue
-      yield* db.transaction(
-        () =>
-          Effect.gen(function* () {
-            const partes = yield* MessageV2.parts(info.id).pipe(Effect.provideService(Database.Service, database))
-            // Entretanto pudo borrarse o retomarse.
-            const d = Detenido.vigente({ parts: partes })
-            if (d) yield* poner({ info, parts: partes }, { ...d, ruta })
-          }),
-        { behavior: "immediate" },
-      )
-    }
-  })
+  /**
+   * La compactación pudo dejar en disco una copia del pedido para que el agente la leyera entera. Detenido, esa copia es la orden otra vez: se
+   * retira y su texto queda en la marca, de donde vuelve al mismo sitio si la persona lo retoma. Va después de guardar el cambio y de una en
+   * una, y cada vuelta mira lo que consta entonces: una limpieza que llegue tarde no quita lo que ya se retomó.
+   */
+  const ajustarCopias = Effect.fn("DetenerPedidos.ajustarCopias")(
+    function* (mensajes: readonly SessionV1.Info[]) {
+      if (!mensajes.length) return
+      const enDisco = yield* Effect.promise(() => PedidoPendiente.copias(new Set(mensajes.map((m) => m.id))))
+      for (const info of mensajes) {
+        const estado = yield* db.transaction(
+          () =>
+            Effect.gen(function* () {
+              const parts = yield* MessageV2.parts(info.id).pipe(Effect.provideService(Database.Service, database))
+              const d = Detenido.datos({ parts })
+              if (!d || d.retomado !== undefined) return { vale: true, copias: d?.copias ?? {} }
+              const nuevas = enDisco.filter((c) => c.de === info.id && d.copias?.[c.ruta] !== c.texto)
+              const copias = { ...d.copias, ...Object.fromEntries(nuevas.map((c) => [c.ruta, c.texto])) }
+              if (nuevas.length) yield* poner({ info, parts }, { ...d, copias })
+              return { vale: false, copias }
+            }),
+          { behavior: "immediate" },
+        )
+        for (const [ruta, texto] of Object.entries(estado.copias))
+          yield* Effect.promise(() => (estado.vale ? PedidoPendiente.reponer(ruta, texto) : PedidoPendiente.quitar(ruta)))
+      }
+    },
+    (efecto) => copiasDeUnaEnUna.withPermits(1)(efecto),
+    Effect.uninterruptible,
+  )
 
   const devolverTareas = Effect.fnUntraced(function* (
     sessionID: SessionID,
@@ -338,13 +366,17 @@ export function crear(deps: {
     })
   })
 
-  /** Un pedido detenido y lo que se encargó por él a sus ayudantes se retoman, o se vuelven a detener, a la vez. */
+  /**
+   * Un pedido detenido y lo que se encargó por él a sus ayudantes se retoman, o se vuelven a detener, a la vez. Devuelve los mensajes que
+   * cambiaron, para `ajustarCopias`.
+   */
   const cambiar = Effect.fnUntraced(function* (
     msgs: readonly SessionV1.WithParts[],
     suyo: (d: Detenido.Datos) => boolean,
     retomado: MessageID | undefined,
   ) {
     const vistas = new Set<SessionID>()
+    const cambiados: SessionV1.Info[] = []
     let grupos: { sessionID: SessionID; msgs: readonly SessionV1.WithParts[] }[] = msgs[0]
       ? [{ sessionID: msgs[0].info.sessionID, msgs }]
       : []
@@ -357,16 +389,23 @@ export function crear(deps: {
           return d && suyo(d) ? [{ m, d }] : []
         })
         for (const { m, d } of suyos) yield* poner(m, { ...d, retomado })
+        cambiados.push(...suyos.map((x) => x.m.info).filter((info) => info.role === "user"))
         yield* devolverTareas(
           grupo.sessionID,
           suyos.flatMap((x) => x.d.tareas ?? []),
           retomado !== undefined,
         )
-        hijas.push(...ayudantes(suyos.map((x) => x.m)).filter((id) => !vistas.has(id)))
+        hijas.push(
+          ...(yield* propios(
+            grupo.sessionID,
+            suyos.map((x) => x.m),
+          )).filter((id) => !vistas.has(id)),
+        )
       }
       grupos = []
       for (const sessionID of new Set(hijas)) grupos.push({ sessionID, msgs: yield* leer(sessionID) })
     }
+    return cambiados
   })
 
   /** Un pedido de verdad, no una nota ni el resultado de un trabajo de fondo. */
@@ -375,50 +414,81 @@ export function crear(deps: {
 
   /** Deshacer el mensaje con el que se retomó devuelve lo detenido a como estaba. */
   const deshacerRetomados = Effect.fn("DetenerPedidos.deshacerRetomados")(function* (sessionID: SessionID) {
-    const avisos = yield* Parada.mensajesDeAviso(db, sessionID)
-    const msgs = yield* leer(sessionID, (m) => deLaPersona(m, avisos) && Detenido.datos(m)?.retomado === undefined)
+    // Lo retomado puede quedar muy atrás. `instr` evita interpretar el JSON de cada parte de una conversación larga.
+    const marcas = yield* db
+      .select({ data: PartTable.data })
+      .from(PartTable)
+      .where(and(eq(PartTable.session_id, sessionID), sql`instr(${PartTable.data}, '"retomado"') > 0`))
+      .all()
+      .pipe(Effect.orDie)
+    const mensajes = marcas.flatMap((x) => Detenido.datos({ parts: [x.data as SessionV1.Part] })?.retomado ?? [])
     // En un ayudante, el mensaje que lo retomó está en la conversación de quien le encargó el trabajo.
-    for (const id of new Set(msgs.flatMap((m) => Detenido.datos(m)?.retomado ?? []))) {
+    const cambiados: SessionV1.Info[] = []
+    for (const id of new Set(mensajes)) {
       const sigue = yield* db
         .select({ id: MessageTable.id })
         .from(MessageTable)
         .where(eq(MessageTable.id, MessageID.make(id)))
         .get()
         .pipe(Effect.orDie)
-      if (!sigue) yield* cambiar(msgs, (d) => d.retomado === id, undefined)
+      if (!sigue) cambiados.push(...(yield* cambiar(yield* leer(sessionID), (d) => d.retomado === id, undefined)))
     }
+    return cambiados
   })
 
-  /** La persona pidió seguir: lo último que detuvo vuelve a valer tal como lo escribió, con sus tareas. `id`: el mensaje que lo pide. */
-  const retomar = Effect.fn("DetenerPedidos.retomar")(function* (sessionID: SessionID, id: MessageID) {
+  /**
+   * La persona pidió seguir: lo último que detuvo vuelve a valer tal como lo escribió, con sus tareas. `id`: el mensaje que lo pide.
+   * `loDetenido`: dijo que era eso, así que se busca aunque después haya escrito otras cosas.
+   */
+  const retomar = Effect.fn("DetenerPedidos.retomar")(function* (
+    sessionID: SessionID,
+    id: MessageID,
+    loDetenido: boolean,
+  ) {
     const avisos = yield* Parada.mensajesDeAviso(db, sessionID)
-    const msgs = yield* leer(sessionID, (m) => m.info.id !== id && deLaPersona(m, avisos))
+    let hallado: number | undefined
+    let hablado = false
+    const msgs = yield* leer(sessionID, (m) => {
+      if (m.info.id === id) return false
+      const d = Detenido.datos(m)
+      if (d && (d.tipo === "pedido" || d.tipo === "aviso")) {
+        if (hallado !== undefined && d.hora !== hallado) return true
+        hallado = d.hora
+        // Ya se retomó: lo que se detuvo antes de eso es otra cosa.
+        return d.retomado !== undefined
+      }
+      if (!deLaPersona(m, avisos)) return false
+      hablado ||= hallado === undefined
+      return hallado !== undefined || !loDetenido
+    })
     const marcados = msgs.flatMap((m) => {
       const d = Detenido.vigente(m)
       return d ? [{ m, d }] : []
     })
     const hora = marcados.findLast((x) => x.d.tipo === "pedido" || x.d.tipo === "aviso")?.d.hora
-    if (hora === undefined) return
+    if (hora === undefined) return { cambiados: [] }
     const suyos = marcados.filter((x) => x.d.hora === hora)
-    yield* cambiar(msgs, (d) => d.hora === hora && d.retomado === undefined, id)
+    const cambiados = yield* cambiar(msgs, (d) => d.hora === hora && d.retomado === undefined, id)
     // Un resumen hecho después de detener ya no lo cuenta: su texto va con el mensaje que lo retoma.
     const aLaVista = new Set(
       (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))).map(
         (m) => m.info.id,
       ),
     )
-    const ocultos = suyos.filter((x) => x.d.tipo === "pedido" && !aLaVista.has(x.m.info.id))
+    // Con otros mensajes en medio, también: «lo que detuve» ya no se distingue de lo demás.
+    const ocultos = suyos.filter((x) => x.d.tipo === "pedido" && (hablado || !aLaVista.has(x.m.info.id)))
     // Si el resumen se hizo a mitad de ese pedido, lo cuenta con sus palabras y con su cita.
-    if (!ocultos.length || suyos.some((x) => x.d.tipo === "resumen" && aLaVista.has(x.m.info.id))) return
+    if (!ocultos.length || suyos.some((x) => x.d.tipo === "resumen" && aLaVista.has(x.m.info.id)))
+      return { cambiados }
     const textos: string[] = []
     for (const { m } of ocultos) {
       const parts = yield* MessageV2.parts(m.info.id).pipe(Effect.provideService(Database.Service, database))
       textos.push(Detenido.original({ info: m.info, parts }))
     }
-    return textos.join("\n\n")
+    return { cambiados, texto: textos.join("\n\n") }
   })
 
-  return { marcar, copiar, retomar, deshacerRetomados }
+  return { marcar, ajustarCopias, retomar, deshacerRetomados }
 }
 
 export * as DetenerPedidos from "./detener-pedidos"

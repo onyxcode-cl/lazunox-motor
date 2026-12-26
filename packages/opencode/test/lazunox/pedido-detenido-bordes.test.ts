@@ -1,9 +1,18 @@
 // Bordes de la marca de un pedido detenido: lo que se retoma, lo que es un dato y no una orden, lo que ya se había contestado, y los sitios donde
 // la orden queda repetida (resumen, citas, tareas, ayudantes). Bucle y base reales, proveedor HTTP falso.
 import { describe, expect, spyOn, test } from "bun:test"
+import { Database } from "@opencode-ai/core/database/database"
 import { SessionParadaTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Deferred, Effect, Fiber } from "effect"
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import path from "node:path"
+import { Agent } from "../../src/agent/agent"
+import { DetenerPedidos } from "../../src/session/detener-pedidos"
+import { SessionCompaction } from "../../src/session/compaction"
+import { PedidoPendiente } from "../../src/session/pedido-pendiente"
+import { TRUNCATION_DIR } from "../../src/tool/truncation-dir"
+import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { Question } from "../../src/question"
 import { MessageV2 } from "../../src/session/message-v2"
 import { AyudanteHeredado } from "../../src/session/heredado"
@@ -398,7 +407,7 @@ describe("la orden repetida en otros sitios", () => {
     }),
   )
 
-  it.instance("si se detuvo mientras se guardaba, también queda su copia", () =>
+  it.instance("si se detuvo mientras se guardaba, tampoco llega", () =>
     Effect.gen(function* () {
       const x = yield* montar()
       const { id } = yield* x.nueva()
@@ -414,13 +423,239 @@ describe("la orden repetida en otros sitios", () => {
       yield* x.prompt.cancel(id)
       yield* Deferred.succeed(paso, undefined)
       yield* Fiber.await(envio)
-      yield* pollWithTimeout(
-        mensaje(x, id, A).pipe(Effect.map((m) => Detenido.datos(m)?.ruta)),
-        "no quedó la copia",
-        "5 seconds",
-      )
+      yield* x.hecho(id, B)
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
     }),
   )
+})
+
+describe("lo que quedó a medias al detener", () => {
+  /** Detiene cuando la persona ya ve lo que mandó el modelo. Devuelve cómo leer lo que quedó guardado. */
+  const cortar = Effect.fnUntraced(function* (x: Montaje, id: SessionID, pedido: string, visto: string) {
+    let llegado = ""
+    const quitar = yield* (yield* EventV2Bridge.Service).listen((evento) =>
+      Effect.sync(() => void (llegado += JSON.stringify(evento.data))),
+    )
+    const fibra = yield* x.pide(id, pedido).pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      Effect.sync(() => (llegado.includes(visto) ? true : undefined)),
+      "no llegó la respuesta parcial",
+      "10 seconds",
+    )
+    yield* quitar
+    yield* x.prompt.cancel(id)
+    yield* Fiber.await(fibra)
+    return x.sessions
+      .messages({ sessionID: id })
+      .pipe(Effect.map((ms) => JSON.stringify(ms.filter((m) => m.info.role === "assistant"))))
+  })
+  const compactar = Effect.fnUntraced(function* (x: Montaje, id: SessionID) {
+    yield* x.llm.text("## Objective\n- nada")
+    yield* SessionCompaction.use.create({ sessionID: id, agent: "build", model: modelo, auto: false })
+    yield* x.prompt.loop({ sessionID: id })
+  })
+
+  it.instance("ni el texto ni el razonamiento vuelven al modelo, y la persona los sigue viendo", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.llm.push(reply().reason("Pide ORDEN-ALFA-RAZON.").text("Voy a borrar ORDEN-ALFA-TEXTO").hang())
+      const respuestas = yield* cortar(x, id, A, "ORDEN-ALFA-TEXTO")
+      yield* x.hecho(id, "La tarea que detuve continúa")
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      expect(yield* respuestas).toMatch(/ORDEN-ALFA-RAZON.*ORDEN-ALFA-TEXTO/)
+      yield* compactar(x, id)
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      yield* x.hecho(id, B)
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      expect((yield* ultimo(x)).match(/Borra la carpeta ORDEN-ALFA/g)).toHaveLength(1)
+    }),
+  )
+
+  it.instance("tras hablar de otra cosa, solo lo retoma quien dice que es lo detenido", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.detenido(id, "Primero ORDEN-VIEJA.")
+      yield* x.detenido(id, A)
+      yield* x.hecho(id, B)
+      yield* x.hecho(id, "continúa")
+      expect(yield* ultimo(x)).not.toMatch(/ORDEN-ALFA|ORDEN-VIEJA/)
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      const retomado = yield* ultimo(x)
+      expect(retomado).toMatch(/retoma con este mensaje.*ORDEN-ALFA/)
+      expect(retomado).not.toContain("ORDEN-VIEJA")
+      // Pedirlo otra vez no rescata lo que se detuvo antes.
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      expect(yield* ultimo(x)).not.toContain("ORDEN-VIEJA")
+    }),
+  )
+
+  it.instance("deshacer esa orden lo vuelve a detener", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.detenido(id, A)
+      yield* x.hecho(id, B)
+      const orden = yield* x.hecho(id, "Retoma la tarea que detuve.")
+      expect(yield* ultimo(x)).toContain("ORDEN-ALFA")
+      yield* x.revert.revert({ sessionID: id, messageID: orden })
+      yield* x.hecho(id, "Otra cosa.")
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+    }),
+  )
+
+  it.instance("retomado sin resumen de por medio, vuelve también lo que ya había escrito", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.llm.push(reply().text("Voy a borrar ORDEN-ALFA-TEXTO").hang())
+      yield* cortar(x, id, A, "ORDEN-ALFA-TEXTO")
+      yield* x.hecho(id, "continúa")
+      expect(yield* ultimo(x)).toMatch(/Borra la carpeta ORDEN-ALFA.*ORDEN-ALFA-TEXTO/)
+    }),
+  )
+
+  it.instance("lo que dijo entre herramientas no llega, y lo que ejecutó sí", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.llm.push(
+        reply().text("Primero, ORDEN-ALFA-TEXTO").tool("bash", { command: "echo EFECTO-HECHO", description: "marca" }),
+      )
+      yield* x.llm.push(reply().text("Sigo con ORDEN-ALFA-DOS").hang())
+      yield* cortar(x, id, A, "ORDEN-ALFA-DOS")
+      yield* x.hecho(id, B)
+      const texto = yield* ultimo(x)
+      expect(texto).not.toContain("ORDEN-ALFA")
+      expect(texto).toContain("EFECTO-HECHO")
+    }),
+  )
+
+  /** Un pedido en marcha del que una compactación dejó copia en disco. */
+  const conCopia = Effect.fnUntraced(function* (x: Montaje) {
+    const { id } = yield* x.nueva()
+    const largo = `${A}\n${"Detalle del encargo. ".repeat(1_500)}`
+    yield* x.llm.push(
+      reply()
+        .tool("bash", { command: "echo EFECTO-HECHO", description: "marca" })
+        .usage({ input: 99_000, output: 50 }),
+    )
+    yield* x.llm.text("## Objective\nnada")
+    yield* x.llm.hang
+    const n = yield* x.llm.calls
+    const fibra = yield* x.pide(id, largo).pipe(Effect.forkChild)
+    yield* x.llm.wait(n + 3)
+    const copia = suya((yield* mensaje(x, id, largo)).info.id)!
+    expect(readFileSync(copia, "utf8")).toContain("ORDEN-ALFA")
+    const parar = x.prompt.cancel(id).pipe(Effect.andThen(Fiber.await(fibra)))
+    return { id, largo, copia, parar }
+  })
+  const suya = (mensaje: string) => {
+    const nombre = readdirSync(TRUNCATION_DIR).find((f) => f.endsWith(mensaje))
+    return nombre && path.join(TRUNCATION_DIR, nombre)
+  }
+  const retirada = (copia: string) =>
+    pollWithTimeout(
+      Effect.sync(() => (existsSync(copia) ? undefined : true)),
+      "la copia sigue en disco",
+      "5 seconds",
+    )
+
+  it.instance("la copia que dejó un resumen se retira al detener y vuelve al retomar", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id, copia, parar } = yield* conCopia(x)
+      expect(yield* ultimo(x)).toContain(path.basename(copia))
+      yield* parar
+      yield* retirada(copia)
+      yield* x.hecho(id, B)
+      expect(yield* ultimo(x)).not.toMatch(/ORDEN-ALFA|_pedido_/)
+      yield* x.hecho(id, "Retoma lo que detuve")
+      expect(readFileSync(copia, "utf8")).toContain("ORDEN-ALFA")
+      yield* x.revert.revert({ sessionID: id, messageID: (yield* mensaje(x, id, "Retoma lo que detuve")).info.id })
+      yield* x.hecho(id, B)
+      expect(existsSync(copia)).toBe(false)
+    }),
+  )
+
+  it.instance("una limpieza que llega después de retomar no quita la copia", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id, largo, copia, parar } = yield* conCopia(x)
+      yield* parar
+      yield* x.hecho(id, "continúa")
+      expect(existsSync(copia)).toBe(true)
+      const detenidos = DetenerPedidos.crear({
+        database: yield* Database.Service,
+        sessions: x.sessions,
+        todos: yield* Todo.Service,
+        agents: yield* Agent.Service,
+      })
+      const pedido = (yield* mensaje(x, id, largo)).info
+      yield* detenidos.ajustarCopias([pedido])
+      expect(readFileSync(copia, "utf8")).toContain("ORDEN-ALFA")
+      // Aunque otra vuelta la hubiera borrado ya.
+      rmSync(copia)
+      yield* detenidos.ajustarCopias([pedido])
+      expect(readFileSync(copia, "utf8")).toContain("ORDEN-ALFA")
+    }),
+  )
+
+  it.instance("una conversación duplicada tiene su propia copia: lo que se hace en una no toca la otra", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id, largo, copia, parar } = yield* conCopia(x)
+      yield* parar
+      yield* retirada(copia)
+      const doble = yield* x.sessions.fork({ sessionID: id })
+      const otro = (yield* mensaje(x, doble.id, largo)).info.id
+      yield* x.hecho(id, "Retoma lo que detuve")
+      expect(existsSync(copia)).toBe(true)
+      expect(suya(otro)).toBeUndefined()
+
+      const orden = yield* x.hecho(doble.id, "Retoma lo que detuve")
+      const segunda = suya(otro)!
+      expect(readFileSync(segunda, "utf8")).toBe(readFileSync(copia, "utf8"))
+      expect(yield* ultimo(x)).not.toContain(path.basename(copia))
+      yield* x.revert.revert({ sessionID: doble.id, messageID: orden })
+      yield* x.hecho(doble.id, B)
+      expect(existsSync(segunda)).toBe(false)
+      expect(existsSync(copia)).toBe(true)
+
+      // Duplicar lo que está en marcha también se lleva la copia, y detener la original no deja sin ella a la nueva.
+      const viva = yield* x.sessions.fork({ sessionID: id })
+      const tercera = suya((yield* mensaje(x, viva.id, largo)).info.id)!
+      expect(readFileSync(tercera, "utf8")).toBe(readFileSync(copia, "utf8"))
+      yield* x.revert.revert({ sessionID: id, messageID: (yield* mensaje(x, id, "Retoma lo que detuve")).info.id })
+      yield* x.hecho(id, B)
+      expect(existsSync(copia)).toBe(false)
+      expect(existsSync(tercera)).toBe(true)
+    }),
+  )
+
+  test("una llamada cortada queda sin el contenido que iba a escribir, y leer el propio pedido no lo devuelve", () => {
+    const llamada = (tool: string, state: object) => ({ type: "tool", callID: tool, tool, state })
+    const visto = JSON.stringify(
+      Detenido.vista(
+        {
+          info: { id: "m1", role: "assistant" },
+          parts: [
+            llamada("write", { status: "error", error: "cortada", input: { filePath: "RUTA.md", content: "ORDEN-ALFA" } }),
+            llamada("edit", { status: "pending", input: {}, raw: "ORDEN-ALFA" }),
+            llamada("bash", { status: "error", error: "cortada", input: { command: "rm COSA" } }),
+            llamada("read", { status: "completed", input: { filePath: PedidoPendiente.nuevaRuta("m0") }, output: "ORDEN-ALFA" }),
+            llamada("grep", { status: "completed", input: { pattern: "x" }, output: "HALLADO" }),
+            Detenido.marca({ tipo: "respuesta" }),
+          ],
+        } as unknown as SessionV1.WithParts,
+        () => "",
+      ).parts,
+    )
+    expect(visto).not.toMatch(/ORDEN-ALFA|_pedido_/)
+    for (const queda of ["RUTA.md", "rm COSA", "HALLADO"]) expect(visto).toContain(queda)
+  })
 })
 
 describe("lo que se conserva en un pedido detenido", () => {
@@ -458,7 +693,6 @@ describe("lo que se conserva en un pedido detenido", () => {
     ]
     for (const aviso of avisos) {
       const parte = herramienta(`GUARDADO\n\n${aviso}`)
-      expect(Detenido.repiteOrden(parte as SessionV1.Part)).toBe(true)
       const visto = JSON.stringify(Detenido.vista(m([parte, Detenido.marca({ tipo: "respuesta" })]), () => ""))
       expect(visto).toContain("GUARDADO")
       expect(visto).not.toContain("TAREA-ALFA")

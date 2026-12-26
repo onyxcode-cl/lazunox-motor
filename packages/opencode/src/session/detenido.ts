@@ -1,4 +1,5 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { PedidoPendiente } from "./pedido-pendiente"
 import * as PideRetomar from "./pide-retomar"
 import { VistazoCarpeta } from "./vistazo-carpeta"
 
@@ -6,20 +7,21 @@ import { VistazoCarpeta } from "./vistazo-carpeta"
  * Un pedido que la persona detuvo sigue en el historial que ella ve, pero deja de ser una orden. Al anotar la parada, cada mensaje de ese turno
  * recibe una marca guardada, y todo lo que lee el modelo (turno, resumen, título, revisión de permisos) pasa por `vista`, que cambia el
  * texto del pedido por un aviso. Así no depende de que el modelo haga caso de una nota ni de lo que recuerde el motor tras reiniciar.
- * Lo ya hecho se conserva: las respuestas, las herramientas ejecutadas y sus resultados.
+ * Lo ya hecho se conserva: las herramientas ejecutadas y sus resultados. Lo que el modelo alcanzó a escribir o razonar no: cita el pedido o lo
+ * da por empezado, y basta un trozo para que lo termine.
  */
 export const MARCA = "lazunox_detenido"
 
 export interface Datos {
   /**
    * `pedido`: lo escribió la persona. `aviso`: lo puso el motor para seguir trabajando. `resumen`: se hizo a mitad de ese turno.
-   * `respuesta`: el modelo dejó en ella la lista de tareas o el encargo a un ayudante, que repiten la orden.
+   * `respuesta`: lo que el modelo hizo por ese pedido.
    */
   readonly tipo: "pedido" | "aviso" | "resumen" | "respuesta"
   /** Mensaje con el que la persona pidió continuarlo: vuelve a valer tal como lo escribió, mientras ese mensaje exista. */
   readonly retomado?: string
-  /** Copia de lo escrito, por si un mensaje posterior se apoya en ello. Solo si el agente puede leerla. */
-  readonly ruta?: string
+  /** Copias que había en disco para el agente, con su texto. Se retiran al detener y vuelven al retomar: leerlas era recuperar la orden. */
+  readonly copias?: Readonly<Record<string, string>>
   /** Tareas que quedaron a medias, para devolverlas a su estado si se retoma. */
   readonly tareas?: readonly { readonly content: string; readonly id?: string; readonly status: string }[]
   /** En un resumen: los pedidos detenidos que pudo contar y el texto que ocupa su lugar, armado con lo guardado (`ResumenDegradado.sinPedido`). */
@@ -65,16 +67,12 @@ export function original(m: SessionV1.WithParts) {
     .join("\n\n")
 }
 
-function nota(d: Datos, adjuntos: boolean) {
-  return (
-    "[Nota del motor: aquí la persona envió un pedido y después lo detuvo. Está anulado: no lo hagas, no lo termines y no lo cuentes como pendiente. " +
-    "Lo que se alcanzó a hacer antes de detenerlo sigue hecho y no hay que repetirlo. " +
-    (adjuntos ? "Traía archivos adjuntos que no se vuelven a enviar. " : "") +
-    (d.ruta
-      ? `Si un mensaje posterior de la persona se apoya en él o pide retomarlo, su texto está en \`${d.ruta}\`: léelo solo en ese caso.]`
-      : "Si un mensaje posterior de la persona se apoya en él y no se entiende sin leerlo, pídele que lo repita.]")
-  )
-}
+/** No dice dónde encontrar el pedido: un modelo que puede leer archivos iría a buscarlo y lo haría. */
+const nota = (adjuntos: boolean) =>
+  "[Nota del motor: aquí la persona envió un pedido y después lo detuvo. Está anulado: no lo hagas, no lo termines, no lo busques y no lo cuentes como pendiente. " +
+  "Lo que se alcanzó a hacer antes de detenerlo sigue hecho y no hay que repetirlo. " +
+  (adjuntos ? "Traía archivos adjuntos que no se vuelven a enviar. " : "") +
+  "Ni su texto ni la respuesta que quedó a medias están aquí, aunque la persona sí los ve. Si un mensaje posterior se apoya en ellos y no se entiende sin leerlos, pídele que los repita o que te pida retomarlo.]"
 
 const NOTA_AVISO =
   "[Nota del motor: aquí el trabajo siguió sin un mensaje nuevo de la persona, y la persona lo detuvo. No sigas con él.]"
@@ -96,13 +94,16 @@ export const DE_AGENTE = "lazunoxDeAgente"
 
 const ENCARGO = "[Encargo de un pedido que la persona detuvo]"
 const LISTA = "[Lista de tareas de un pedido que la persona detuvo. Está anulada.]"
+const COPIA = "[Texto de un pedido que la persona detuvo. Está anulado.]"
 
 /** Párrafo que `SessionReminders` y `completeWrittenTask` pegan al resultado de otra herramienta, con el texto de las tareas. */
 const PLAN_PEGADO = /\n\nPlan: (?:si|marqué) «[^\n]*$/
 
-/** Las llamadas que solo repiten la orden: su lista de tareas y lo que se le encargó a un ayudante. Lo demás son hechos y se queda. */
+/** Las llamadas que solo repiten la orden: su lista de tareas, lo que se le encargó a un ayudante y la lectura del propio pedido. Lo demás son hechos. */
 export function sinOrden(p: Parte): Parte {
   if (p.type !== "tool") return p
+  if (p.state.status === "completed" && PedidoPendiente.nombraCopia(JSON.stringify(p.state.input)))
+    return { ...p, state: { ...p.state, input: {}, output: COPIA } }
   if (p.tool === "todowrite") {
     const state = { ...p.state, input: { todos: [] } }
     return { ...p, state: state.status === "completed" ? { ...state, output: LISTA } : state }
@@ -115,9 +116,16 @@ export function sinOrden(p: Parte): Parte {
       p.tool === "task" ? { ...estado, input: { ...estado.input, description: ENCARGO, prompt: ENCARGO } } : estado,
   }
 }
-export const repiteOrden = (p: Parte) =>
-  p.type === "tool" &&
-  (p.tool === "todowrite" || p.tool === "task" || (p.state.status === "completed" && PLAN_PEGADO.test(p.state.output)))
+
+/** Lo que llegó a pasar en esa respuesta. Una llamada que se cortó pudo hacer algo, así que queda, sin el contenido que iba a escribir. */
+function hechos(p: Parte): Parte[] {
+  if (p.type === "reasoning" || (p.type === "text" && !p.metadata?.[MARCA])) return []
+  if (p.type !== "tool") return [p]
+  if (p.state.status === "pending") return []
+  if (p.state.status === "completed" || p.tool === "bash") return [sinOrden(p)]
+  const donde = Object.entries(p.state.input).filter(([clave]) => /path$/i.test(clave))
+  return [sinOrden({ ...p, state: { ...p.state, input: Object.fromEntries(donde) } })]
+}
 
 const NOTA_RESUMEN =
   "[Nota del motor: el resumen de esta parte se hizo a mitad de un pedido que la persona detuvo después. Ese pedido está anulado. Lo que sigue se armó con lo guardado: lo anterior a ese pedido y lo que se alcanzó a ejecutar.]"
@@ -179,7 +187,7 @@ export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.Wit
   const propia = parte(m)!
   // El límite «solo gratis» y las demás marcas invisibles del mensaje siguen valiendo.
   const invisibles = m.parts.filter((p) => (p.type === "text" && p.ignored) || deEstado(p))
-  if (d.tipo === "respuesta") return { ...m, parts: m.parts.map(sinOrden) }
+  if (d.tipo === "respuesta") return { ...m, parts: m.parts.flatMap(hechos) }
   if (d.tipo === "aviso" || d.tipo === "pedido")
     return {
       ...m,
@@ -190,10 +198,7 @@ export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.Wit
           text:
             d.tipo === "aviso"
               ? NOTA_AVISO
-              : nota(
-                  d,
-                  m.parts.some((p) => p.type === "file"),
-                ),
+              : nota(m.parts.some((p) => p.type === "file")),
         },
         ...invisibles.filter((p) => p !== propia),
       ],
@@ -240,5 +245,6 @@ export function retoma(
 }
 
 export const pideRetomar = PideRetomar.pideRetomar
+export const senalaLoDetenido = PideRetomar.senalaLoDetenido
 
 export * as Detenido from "./detenido"
