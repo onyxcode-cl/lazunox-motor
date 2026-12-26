@@ -37,8 +37,11 @@ export const cachedInvalidate = <A, E, R>(self: Effect.Effect<A, E, R>) =>
       }),
     )
     const invalidate = Effect.sync(() => {
+      const previous = running
       value = undefined
       running = undefined
+      // Readers must be able to share a new lookup even if the previous one is still blocked.
+      if (previous) Deferred.doneUnsafe(previous, Effect.void)
     })
     return [get, invalidate] as const
   })
