@@ -132,8 +132,8 @@ export function ajustar(msg: SessionV1.WithParts, hueco: number): Marca[] {
   const partes = textos(msg).map((part) => ({ part, tokens: tokens(part.text) }))
   const total = partes.reduce((n, p) => n + p.tokens, 0)
   if (total <= hueco) return []
-  // Solo para calcular lo que ocupa el aviso.
-  const ruta = nuevaRuta(msg.info.id)
+  // Solo para calcular lo que ocupa el aviso: basta un identificador del mismo largo que los de verdad.
+  const ruta = nuevaRuta(`msg_${"0".repeat(26)}`)
   const aviso = tokens(avisar({ caracteres: 1e6, faltan: 1e6, desde: 1e5, hasta: 1e5, lineas: 1e5 }, ruta))
   const pesar = (marcas: Marca[]) => {
     const marcadas = new Map(marcas.map((m) => [m.part.id, marcar(m.part, m.max, ruta, m.hueco)]))
