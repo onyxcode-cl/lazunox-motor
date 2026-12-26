@@ -127,3 +127,32 @@ describe("un resumen de pago que quedó pendiente", () => {
       }),
     )
 })
+
+describe("un resumen a mano que falló y un pedido posterior", () => {
+  for (const [caso, resumen, freeOnly, luego, gratis] of [
+    ["bloqueado por la tarifa, sigue con uno gratuito", "pago", true, "test-model", true],
+    ["bloqueado por la tarifa, sigue con uno de pago elegido", "pago", true, "otro-pago", false],
+    ["rechazado por el proveedor, vuelve a «solo gratis»", "pago", false, "test-model", true],
+  ] as const)
+    it.instance(`${caso}: el resumen y el pedido salen con el modelo nuevo`, () =>
+      Effect.gen(function* () {
+        const x = yield* montado()
+        if (!freeOnly) yield* x.llm.error(400, { error: { message: "fallo simulado" } })
+        yield* x.compactar(resumen, freeOnly)
+        const antes = (yield* x.modelos).length
+        yield* x.llm.text("## Goal\n- resumen")
+        yield* x.llm.text("listo")
+        yield* x.envia(luego, gratis)
+        expect((yield* x.modelos).slice(antes)).toEqual([luego, luego])
+      }),
+    )
+
+  it.instance("si el modelo nuevo tampoco es gratuito y el límite sigue, no sale nada", () =>
+    Effect.gen(function* () {
+      const x = yield* montado()
+      yield* x.compactar("pago", true)
+      yield* x.envia("otro-pago", true)
+      expect(yield* x.modelos).toEqual([])
+    }),
+  )
+})

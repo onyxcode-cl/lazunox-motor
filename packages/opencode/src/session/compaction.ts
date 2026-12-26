@@ -827,10 +827,14 @@ const layer = Layer.effect(
       }
       const userMessage = parent.info
       const limite = SoloGratis.activo(input.messages, userMessage.id)
-      // Lo que la persona pidió después manda: un resumen que quedó pendiente no cobra a quien ya volvió a «solo gratis».
+      // Un resumen que falló o se cortó queda pendiente y se hace antes del pedido siguiente. Entonces mandan el modelo y el límite de ese
+      // pedido: con los del marcador cobraría a quien ya volvió a «solo gratis», o detendría cada envío aunque se elija otro modelo.
+      const siguiente = input.messages.slice(index + 1).findLast(Continuidad.pedidoReal)?.info
+      const eleccion = siguiente?.role === "user" ? siguiente.model : userMessage.model
       const posterior = SoloGratis.activo(input.messages.slice(index + 1))
-      const pagoElegido = parent.parts.some((part) => part.type === "text" && part.metadata?.[RESUMEN_ELEGIDO] === true)
-      const freeOnly = posterior || (limite && !pagoElegido)
+      const pagoElegido =
+        !siguiente && parent.parts.some((part) => part.type === "text" && part.metadata?.[RESUMEN_ELEGIDO] === true)
+      const freeOnly = posterior || (limite && !pagoElegido && !siguiente)
       const compactionPart = parent.parts.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
 
       // El marcador solo lleva agente y modelo. El contrato pertenece al turno activo, nunca al resumen.
@@ -854,7 +858,7 @@ const layer = Layer.effect(
 
       const agent = yield* agents.get("compaction")
       // También al compactar a mano, el modelo elegido va en el marcador. El del agente es una preferencia auxiliar.
-      const parentModel = yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+      const parentModel = yield* provider.getModel(eleccion.providerID, eleccion.modelID).pipe(Effect.orDie)
       // Sin límite solo se eligió ese modelo. El del agente podría ser otro de pago.
       const model = agent.model && !pagoElegido
         ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(
@@ -1095,7 +1099,7 @@ const layer = Layer.effect(
       const generar = Effect.fn("SessionCompaction.generar")(function* (recordatorio?: string, variante?: string) {
       yield* pausa.esperar
       // Lazunox (resumen vacío): el reintento puede pedir otra variante de razonamiento (la mínima que admita el modelo).
-      const user = variante === undefined ? userMessage : { ...userMessage, model: { ...userMessage.model, variant: variante } }
+      const user = { ...userMessage, model: variante === undefined ? eleccion : { ...eleccion, variant: variante } }
       const msg: SessionV1.Assistant = {
         id: MessageID.ascending(),
         role: "assistant",
