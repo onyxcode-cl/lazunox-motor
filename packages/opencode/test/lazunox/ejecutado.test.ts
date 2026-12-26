@@ -112,6 +112,22 @@ describe("registro de lo ejecutado", () => {
     expect(ResumenDegradado.registros([nota, fallo, responde("stop")], 3)).toEqual(["REGISTRO"])
   })
 
+  test("el aviso de cambio de modelo por sí solo no cierra el pedido", () => {
+    const nota = {
+      info: { role: "user" },
+      parts: [{ type: "text", text: "REGISTRO", metadata: { [ResumenDegradado.EJECUTADO]: true } }],
+    }
+    const aviso = { type: "text", text: "Cambio de modelo", metadata: { lazunox_respaldo: true } }
+    const con = (text: string, ignored = false) =>
+      ResumenDegradado.registros(
+        [nota, { info: { role: "assistant", finish: "stop" }, parts: [aviso, { type: "text", text, ignored }] }],
+        2,
+      )
+    expect(con("  ")).toEqual(["REGISTRO"])
+    expect(con("no visible", true)).toEqual(["REGISTRO"])
+    expect(con("Listo.")).toEqual([])
+  })
+
   test("el resumen de respaldo no da por hecho lo que se cortó", () => {
     const [hechas, corte] = ResumenDegradado.sinPedido({
       messages: [bash("BIEN"), cortado("A-MEDIAS")],

@@ -335,7 +335,8 @@ const completa = (m: Mensaje) =>
   !!m.info.finish &&
   !["tool-calls", "unknown", "length", "content-filter", "error"].includes(m.info.finish) &&
   !m.parts.some((p) => p.type === "tool") &&
-  textoAsistente(m) !== ""
+  // El aviso automático de cambio de modelo puede ser el único texto de una respuesta vacía.
+  m.parts.some((p) => p.type === "text" && !p.ignored && !p.metadata?.lazunox_respaldo && !!p.text?.trim())
 
 const AVANCE = /^(?:\d+[.)]\s*)?(?:objectives?|goals?|active|in progress|blocked|next|pending|to ?do|remaining|objetivos?|activo|en curso|bloquead[oa]s?|pr[oó]xim[oa]s?|siguientes?|pendientes?|por hacer)\b/i
 

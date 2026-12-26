@@ -535,6 +535,21 @@ describe("lo que quedó a medias al detener", () => {
     }),
   )
 
+  it.instance("una cita de otro pedido no reemplaza la orden que se retoma", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      const orden = "Exporta el CSV"
+      yield* x.hecho(id, `La frase «${orden}» es solo un ejemplo.`)
+      yield* x.detenido(id, orden)
+      yield* compactar(x, id)
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      const texto = yield* ultimo(x)
+      expect(texto).toContain("es solo un ejemplo")
+      expect(texto.match(/Exporta el CSV/g)).toHaveLength(2)
+    }),
+  )
+
   it.instance("volver a detener conserva el resumen hecho mientras el pedido estaba detenido", () =>
     Effect.gen(function* () {
       const x = yield* montar()

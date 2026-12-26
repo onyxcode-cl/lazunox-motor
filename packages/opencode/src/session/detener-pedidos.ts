@@ -309,7 +309,7 @@ export function crear(deps: {
       )
       if (!resumen) return []
       // También si el pedido quedó entero detrás: quien resume lo ve igualmente en las citas y en la lista de tareas.
-      const contados = detenidos.filter((d) => msgs.indexOf(d) < i)
+      const contados = detenidos.filter((d) => msgs.indexOf(d) < i && !Detenido.resumidoSin(m, d.info.id))
       if (!contados.length) return []
       return [{ marcador: m, resumen, pedidos: contados.flatMap((d) => [d.info.id, Continuidad.identidad(d)]) }]
     })
@@ -534,9 +534,11 @@ export function crear(deps: {
     const textos: string[] = []
     for (const { m } of ocultos) {
       const parts = yield* MessageV2.parts(m.info.id).pipe(Effect.provideService(Database.Service, database))
-      const texto = Detenido.original({ info: m.info, parts })
+      const original = { info: m.info, parts }
+      const texto = Detenido.original(original)
+      const origen = Continuidad.identidad(original)
       // Un resumen hecho a mitad de ese pedido puede traerlo entre sus citas. Si está entero y es lo último que se habló, no se repite.
-      if (hablado || !citas.some((cita) => cita.includes(texto))) textos.push(texto)
+      if (hablado || !citas.some((cita) => cita.origen === origen && cita.texto.includes(texto))) textos.push(texto)
     }
     return { cambiados, texto: textos.join("\n\n") || undefined, ejecutado }
   })
