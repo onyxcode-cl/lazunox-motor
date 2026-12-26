@@ -633,6 +633,66 @@ it.instance("a short free request uses one model call including the automatic ti
   }),
 )
 
+const savedTitle = (id: SessionID) =>
+  pollWithTimeout(
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const title = (yield* sessions.get(id)).title
+      return Session.isDefaultTitle(title) ? undefined : title
+    }),
+    "the title was not saved",
+  )
+
+for (const sample of ["local title", "ignored note", "chosen title"]) {
+  it.instance(`a short paid request only calls the selected model (${sample})`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(freeConfig)
+      const preset = sample === "chosen title" ? "Título elegido" : undefined
+      const { prompt, chat } = yield* boot(preset ? { title: preset } : {})
+      const text = "Revisa mi proyecto"
+      yield* llm.text("Listo")
+      const result = yield* prompt.prompt({
+        sessionID: chat.id,
+        model: { ...ref, modelID: ModelV2.ID.make("paid") },
+        parts: [
+          ...(sample === "ignored note" ? [{ type: "text" as const, text: "Nota privada", ignored: true }] : []),
+          { type: "text", text },
+        ],
+      })
+      expect(result.parts.some((part) => part.type === "text" && part.text === "Listo")).toBe(true)
+      expect(yield* savedTitle(chat.id)).toBe(preset ?? text)
+      expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["paid"])
+    }),
+  )
+}
+
+for (const [reason, options, text, auxiliary] of [
+  ["title agent", { agent: { title: { model: "test/other" } } }, "Revisa mi proyecto", "other"],
+  ["small model", { small_model: "test/other" }, "Revisa mi proyecto", "other"],
+  ["provider preference", { small_model_por_servicio: { test: "test/other" } }, "Revisa mi proyecto", "other"],
+  ["sensitive text", {}, "Revisa mi clave privada", "paid"],
+] as const) {
+  it.instance(`a paid request keeps remote title generation for ${reason}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...freeConfig(url), ...options }))
+      const { prompt, chat } = yield* boot({})
+      const isTitle = (hit: { body: unknown }) => JSON.stringify(hit.body).includes("Return it inside <title>")
+      yield* llm.textMatch(isTitle, "<title>Resumen</title>")
+      yield* llm.text("Listo")
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        model: { ...ref, modelID: ModelV2.ID.make("paid") },
+        parts: [{ type: "text", text }],
+      })
+      expect(yield* savedTitle(chat.id)).toBe("Resumen")
+      const hits = yield* llm.hits
+      expect(hits).toHaveLength(2)
+      expect(hits.find(isTitle)?.body.model).toBe(auxiliary)
+      expect(hits.find((hit) => !isTitle(hit))?.body.model).toBe("paid")
+    }),
+  )
+}
+
 it.instance("loop calls LLM and returns assistant message", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

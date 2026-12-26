@@ -414,7 +414,7 @@ const layer = Layer.effect(
       if (!ag) return
       const principal = yield* provider.getModel(input.providerID, input.modelID)
       const fallback = firstUser.parts
-        .flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
+        .flatMap((part) => (part.type === "text" && !part.synthetic && !part.ignored ? [part.text] : []))
         .join(" ")
       const guardar = Effect.fn("SessionPrompt.saveTitle")(function* (texto: string) {
         if (!texto) return
@@ -422,13 +422,15 @@ const layer = Layer.effect(
         if (!Session.isDefaultTitle(actual.title)) return
         yield* sessions.setTitle({ sessionID: input.session.id, title: texto })
       })
-      // Un pedido breve ya sirve como título. Evita competir por la cuota del primer turno gratuito.
-      const automatico = !ag.model && !(yield* config.get()).small_model
       const gratis = isFree(principal.cost)
       const freeOnly = SoloGratis.activo(context) || SoloGratis.activo(input.history)
       if (freeOnly && !gratis) return
-      if (automatico && gratis && firstUser.parts.filter((p) => p.type !== "text" || !p.ignored).length === 1 && tituloBreve(fallback))
-        return yield* guardar(fallback.trim())
+      // Una frase breve evita otra llamada al empezar. En pago conservamos cualquier selección de título o auxiliar.
+      if (!ag.model && tituloBreve(fallback) && firstUser.parts.filter((p) => p.type !== "text" || !p.ignored).length === 1) {
+        const cfg = yield* config.get()
+        if (!cfg.small_model && (gratis || (!cfg.agent?.title && !cfg.small_model_por_servicio?.[input.providerID])))
+          return yield* guardar(fallback.trim())
+      }
       const candidato = ag.model
         ? yield* modeloDisponible(ag.model)
         : yield* provider.getSmallModel(input.providerID, input.modelID)
@@ -2371,7 +2373,7 @@ const layer = Layer.effect(
         })
         // B4: los permisos de la SESIÓN pueden cambiar entre pasos (p. ej. una skill con `allowed-tools` escribe su bloque al cargarse):
         // se vuelven a leer en cada paso para que las herramientas denegadas desaparezcan desde el SIGUIENTE paso, no al turno siguiente.
-        let session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+        let session: Session.Info
 
         while (true) {
           session = yield* sessions.get(sessionID).pipe(Effect.orDie)
