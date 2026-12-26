@@ -126,12 +126,18 @@ export function sinOrden(p: Parte): Parte {
   }
 }
 
-/** Lo que llegó a pasar en esa respuesta. Una llamada que se cortó pudo hacer algo, así que queda, sin el contenido que iba a escribir. */
-function hechos(p: Parte): Parte[] {
+const CORTADA = "[Comando que se cortó al detener. Pudo quedar a medias.]"
+
+/**
+ * Lo que llegó a pasar en esa respuesta. Una llamada que se cortó pudo hacer algo, así que queda, con lo que alcanzó a imprimir pero sin el
+ * comando ni el contenido: leerlos es leer lo que faltaba por hacer.
+ */
+export function hechos(p: Parte): Parte[] {
   if (p.type === "reasoning" || (p.type === "text" && !p.metadata?.[MARCA])) return []
   if (p.type !== "tool") return [p]
   if (p.state.status === "pending") return []
-  if (p.state.status === "completed" || p.tool === "bash") return [sinOrden(p)]
+  if (p.state.status === "completed" && !p.state.metadata?.cortada) return [sinOrden(p)]
+  if (p.tool === "bash") return [{ ...p, state: { ...p.state, input: { command: CORTADA } } }]
   const donde = Object.entries(p.state.input).filter(([clave]) => /path$/i.test(clave))
   return [sinOrden({ ...p, state: { ...p.state, input: Object.fromEntries(donde) } })]
 }

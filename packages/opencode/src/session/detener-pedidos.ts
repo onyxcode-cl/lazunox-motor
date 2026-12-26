@@ -316,7 +316,9 @@ export function crear(deps: {
       const hasta = visibles.findIndex((m) => m.info.time.created >= r.marcador.info.time.created)
       const texto = ResumenDegradado.sinPedido({
         messages: (hasta < 0 ? visibles : visibles.slice(0, hasta)).map((m, i) =>
-          i < inicioDetenido ? m : { ...m, parts: m.parts.map(Detenido.sinOrden) },
+          i < inicioDetenido
+            ? m
+            : { ...m, parts: m.parts.flatMap(m.info.role === "assistant" ? Detenido.hechos : Detenido.sinOrden) },
         ),
         detenidos: Math.max(0, inicioDetenido),
         previousSummary: anterior && MessageV2.summaryText(anterior),
