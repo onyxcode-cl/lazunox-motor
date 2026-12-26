@@ -442,7 +442,7 @@ export function resumir(
       temas,
       corredor: corredor !== null,
       alcance: filtros,
-      nombradas: nombradas.join("\n"),
+      nombradas,
       programas: vistos.filter((v) => v.contrasta && v.temas.length).map((v) => v.p),
       proyecto,
     }
@@ -626,7 +626,7 @@ export function resumir(
         // Otra comprobación solo lo resuelve si contrasta lo mismo y entre medio se corrigió el código o se avisó de revisar cuál se equivoca.
         const cubre = p.existente
           ? r.corredor &&
-            (!r.nombradas || r.nombradas === p.nombradas) &&
+            PruebasElegidas.abarcan(r.nombradas, p.nombradas) &&
             (!r.alcance.length || (p.alcance.length > 0 && p.alcance.every((a) => r.alcance.includes(a))))
           : r.resultado === "visto" &&
             r.limpia &&
@@ -696,7 +696,7 @@ interface Pendiente {
   existente: boolean
   alcance: string[]
   /** Filtros por nombre con los que corrió. Vacío: ninguno. */
-  nombradas: string
+  nombradas: string[]
   programas: ProgramaComprobacion.Programa[]
   proyecto: boolean
   otra?: Resultado["otra"]

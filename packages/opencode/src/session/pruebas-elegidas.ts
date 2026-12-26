@@ -16,13 +16,43 @@ export function filtros(palabras: readonly string[], python: boolean) {
       : (OPCION.exec(w) ?? (CON_FILTRO.test(palabras[0] ?? "") ? OPCION_FILTRO.exec(w) : null))
     if (!m) return []
     const valor = m.at(-1) || (palabras[i + 1] ?? "")
-    // En algunos corredores `-t` es un tiempo.
-    return /^\d+$/.test(valor) ? [] : [valor]
+    // Un filtro vacío elige todas. En algunos corredores `-t` es un tiempo.
+    const tiempo = palabras.some((p) => /^(?:\S*[\\/])?_?mocha$/.test(p)) ? /^\d+(?:\.\d+)?(?:ms|s|m|h)?$/ : /^\d+$/
+    return !valor || tiempo.test(valor) ? [] : [valor]
   })
 }
 
+/** Si los filtros de `ahora` eligen, al menos, todo lo que elegían los de `antes`: los mismos, o con más alternativas. */
+export function abarcan(ahora: readonly string[], antes: readonly string[]) {
+  const partes = (filtros: readonly string[]) => ({
+    nodos: filtros.filter((f) => f.includes("::")),
+    nombres: filtros.filter((f) => !f.includes("::")),
+  })
+  const [n, v] = [partes(ahora), partes(antes)]
+  // Solo textos sueltos unidos con `or` o `|`: de otra expresión no se sabe si contiene a la primera.
+  const alternativas = (filtro: string) => {
+    const vistas = filtro.split(/\s+or\s+|\|/)
+    return vistas.every((a) => /^[\p{L}\p{N}_ -]+$/u.test(a) && !/^\s*not\s|\sand\s/.test(a)) ? vistas : [filtro]
+  }
+  const nombres =
+    n.nombres.join("\n") === v.nombres.join("\n") ||
+    (n.nombres.length === 1 &&
+      v.nombres.length === 1 &&
+      alternativas(v.nombres[0]!).every((a) => alternativas(n.nombres[0]!).includes(a)))
+  const nodos = !n.nodos.length || (v.nodos.length > 0 && v.nodos.every((x) => n.nodos.includes(x)))
+  return (!n.nombres.length || nombres) && nodos
+}
+
+const ABRE = String.raw`(?<![.\w$])(?:describe|suite|context|test|it)(?:\.\w+)*\s*(?:\(\)\s*)?\(`
+/** Los casos de `each([…])` fuera, y el título en la línea que abre la prueba. */
+const enUnaLinea = (codigo: string) =>
+  codigo
+    .replace(/(\.each\s*\()\s*\[[^()`]*\]\s*,?\s*(?=\)\s*\()/g, "$1")
+    .replace(new RegExp(String.raw`(${ABRE})\s+(?=["'\`])`, "g"), "$1")
+
 /** Pruebas escritas en el código, cada una con los grupos que la contienen por delante. `undefined` si alguna no deja ver su nombre. */
-function escritas(codigo: string, python: boolean) {
+function escritas(crudo: string, python: boolean) {
+  const codigo = python ? crudo : enUnaLinea(crudo)
   const grupos: { sangria: number; nombre: string }[] = []
   const vistas = codigo.split("\n").flatMap((linea) => {
     if (!linea.trim()) return []
@@ -67,7 +97,8 @@ const porPatron = (patron: string, camino: readonly string[]) =>
     .some((alternativa) => {
       const texto = alternativa.replace(/^\^|\$$/g, "")
       if (!texto || /[\\^$()[\]{}*+?]/.test(texto)) return false
-      if (texto === alternativa) return camino.some((n) => n.includes(texto))
+      // El nombre completo de una prueba lleva delante los de sus grupos.
+      if (texto === alternativa) return camino.join(" ").includes(texto)
       const [nombre] = camino
       return (
         camino.length === 1 &&

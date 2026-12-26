@@ -105,6 +105,8 @@ describe("una ejecución filtrada por nombre", () => {
     'node --test --test-name-pattern="otra cosa" nueva.test.mjs',
     "node --test nueva.test.mjs --test-name-pattern ajena",
     "bun test nueva.test.mjs -t ajena",
+    // Fuera de mocha no es un tiempo.
+    "vitest run nueva.test.mjs -t 5s",
     "vitest run nueva.test.mjs -t ajena",
     "npm test -- --testNamePattern=ajena nueva.test.mjs",
     // Solo una de las dos.
@@ -130,16 +132,64 @@ describe("una ejecución filtrada por nombre", () => {
     "bun test nueva.test.mjs -t 'tarifa nueva'",
     "bun test nueva.test.mjs -t 'rejilla|bordes'",
     "mocha -t 5000 nueva.test.mjs",
+    "mocha -t 5s nueva.test.mjs",
+    "npx mocha -t 500ms nueva.test.mjs",
+    "bun test nueva.test.mjs -t ''",
   ])("sí acredita si elige todas: %s", (o) => expect(estado(js, nuevaJs, [orden(o)]).estado).toBe("suficiente"))
 
   test.each([
     "pytest test_nueva.py",
     "pytest test_nueva.py -k tarifa",
+    "pytest test_nueva.py -k ''",
     "pytest test_nueva.py -k 'rejilla or bordes'",
     "pytest test_nueva.py -k 'not ajena'",
     "pytest test_nueva.py::TestTarifa",
     "pytest test_nueva.py::TestTarifa::test_rejilla test_nueva.py::TestTarifa::test_bordes",
   ])("y en Python: %s", (o) => expect(estado(py, nuevaPy, [orden(o)]).estado).toBe("suficiente"))
+
+  test("el nombre completo lleva delante el del grupo", () => {
+    const una = JS.replace(/  test\("bordes".*\n/, "")
+    const corre = (filtro: string) =>
+      estado(js, [escribir("nueva.test.mjs", una)], [orden(`jest nueva.test.mjs ${filtro}`)])
+    expect(corre("-t 'tarifa nueva rejilla completa'").estado).toBe("suficiente")
+    expect(corre("-t 'rejilla completa tarifa nueva'").estado).toBe("ninguna")
+  })
+
+  const BUCLE = "for (let i = 0; i < 99; i++) for (let j = 1; j < 20; j++) assert.equal(tarifa(i, j), suma(i, j))"
+  const partida = (abre: string, detras = "") =>
+    `import assert from "node:assert"\nimport { tarifa } from "./tarifa.mjs"\n${abre} () => {\n  ${BUCLE}\n})\n${detras}`
+  test.each([
+    ["tras `test(`", 'test(\n  "rejilla completa",\n '],
+    ["tras `each([`", 'test.each([\n  [1, 2],\n  [3, "a"],\n])("rejilla %i",'],
+    ["con los dos", "it.each([\n  { a: 1 },\n])(\n  'rejilla $a',\n "],
+    ["en el grupo", 'describe(\n  "rejilla",\n  () => {\n    test("completa",'],
+  ])("el título en otra línea también se ve: %s", (_, abre) => {
+    const corre = (filtro: string, detras = "") =>
+      estado(js, [escribir("nueva.test.mjs", partida(abre, detras))], [orden(`vitest run nueva.test.mjs -t ${filtro}`)])
+    expect(corre("rejilla").estado).toBe("suficiente")
+    expect(corre("ajena").estado).toBe("ninguna")
+    expect(corre("rejilla", 'test(\n  "bordes",\n  () => assert.equal(tarifa(0, 3), 0),\n)\n').estado).toBe("ninguna")
+  })
+
+  test.each([
+    ["-k uno", "-k 'uno or dos'", false],
+    ["-k 'uno or dos'", "-k 'tres or dos or uno'", false],
+    ["::uno", "::uno test_viejo.py::dos", false],
+    ["-k uno", "-k ''", false],
+    ["-k 'uno or dos'", "-k uno", true],
+    ["-k uno", "-k 'uno and dos'", true],
+    ["-k uno", "-k 'not uno or dos'", true],
+    ["-k uno", "-k '(uno or dos)'", true],
+    ["-k 'not uno'", "-k 'not uno and not dos'", true],
+    ["::uno", "::dos", true],
+    ["", "-k uno", true],
+    ["::uno", "::uno -k dos", true],
+  ])("falla con «%s», se corrige y pasa con «%s»: queda pendiente %p", (antes, ahora, queda) => {
+    const corre = (filtro: string, metadata = {}) =>
+      orden(`pytest test_viejo.py${filtro.startsWith("-") ? " " : ""}${filtro}`, metadata, DIFERENCIA)
+    const corrige = [editar("tarifa.py", "tarifa", "a * b / 4")]
+    expect(estado(py, [corre(antes, { exit: 1 })], corrige, [corre(ahora)]).fallo).toBe(queda)
+  })
 
   test("si falla, el fallo cuenta; solo lo supera la misma u otra que la contenga", () => {
     const filtrada = "bun test nueva.test.mjs -t bordes"
