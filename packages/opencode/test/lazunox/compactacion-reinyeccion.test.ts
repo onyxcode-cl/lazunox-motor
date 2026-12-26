@@ -1,5 +1,6 @@
 import { afterEach, describe, expect } from "bun:test"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { Effect, Layer } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
@@ -77,6 +78,21 @@ const env = AppNodeBuilder.build(
   ],
 )
 const it = testEffect(env)
+// Crear enlaces de archivo puede requerir privilegios adicionales en Windows.
+function permiteEnlaces() {
+  if (process.platform !== "win32") return true
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lzx-enlaces-"))
+  try {
+    fs.symlinkSync(path.join(dir, "destino"), path.join(dir, "enlace"), "file")
+    return true
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EPERM") return false
+    throw error
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+const conEnlaces = permiteEnlaces() ? it.instance : it.instance.skip
 
 afterEach(() => {
   stub.reset()
@@ -238,26 +254,21 @@ describe("reinyección <contexto-vigente> tras compactar", () => {
   )
 
   it.instance(
-    "solo entra lo que está dentro del proyecto y es un archivo de instrucciones real (enlaces, otros archivos y rutas ajenas se ignoran)",
+    "solo entra lo que está dentro del proyecto y es un archivo de instrucciones real",
     () =>
       Effect.gen(function* () {
         const { directory } = yield* TestInstance
         const fuera = fs.mkdtempSync(path.join(path.dirname(directory), "fuera-"))
         fs.writeFileSync(path.join(fuera, "AGENTS.md"), "SECRETO-FUERA-DEL-PROYECTO")
-        fs.mkdirSync(path.join(directory, "enlace"), { recursive: true })
-        fs.symlinkSync(path.join(fuera, "AGENTS.md"), path.join(directory, "enlace", "AGENTS.md"))
         fs.mkdirSync(path.join(directory, "sub"), { recursive: true })
         fs.writeFileSync(path.join(directory, "sub", "notas.txt"), "NO-ES-INSTRUCCION")
         fs.writeFileSync(path.join(directory, "sub", "AGENTS.md"), "INSTRUCCION-LEGITIMA")
         fs.writeFileSync(path.join(directory, "AGENTS.md"), "INSTRUCCION-DEL-SISTEMA")
-        fs.mkdirSync(path.join(directory, "alias"))
-        fs.symlinkSync(path.join(directory, "AGENTS.md"), path.join(directory, "alias", "AGENTS.md"))
         const { bloque } = yield* compactarConCarga({
           dir: directory,
           cargados: [
             path.join(fuera, "AGENTS.md"),
-            path.join(directory, "enlace", "AGENTS.md"),
-            path.join(directory, "alias", "AGENTS.md"),
+            path.join(directory, "AGENTS.md"),
             path.join(directory, "sub", "notas.txt"),
             path.join(directory, "..", "..", "etc", "passwd"),
             path.join(directory, "sub", "AGENTS.md"),
@@ -271,45 +282,77 @@ describe("reinyección <contexto-vigente> tras compactar", () => {
     { git: true },
   )
 
+  conEnlaces(
+    "los enlaces conservan la guía real una sola vez y excluyen archivos ordinarios, externos y del sistema",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const fuera = fs.mkdtempSync(path.join(path.dirname(directory), "fuera-"))
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(fuera, { recursive: true, force: true })))
+        const ruta = (nombre: string) => path.join(directory, nombre)
+        const enlace = (destino: string, nombre: string) => {
+          const archivo = ruta(nombre)
+          fs.mkdirSync(path.dirname(archivo), { recursive: true })
+          fs.symlinkSync(destino, archivo)
+          return archivo
+        }
+        fs.mkdirSync(ruta("sub"))
+        fs.mkdirSync(ruta("sistema"))
+        fs.writeFileSync(ruta("sub/AGENTS.md"), "GUIA-LEGITIMA")
+        fs.writeFileSync(ruta("sistema/AGENTS.md"), "GUIA-DEL-SISTEMA")
+        fs.writeFileSync(ruta("notas.txt"), "NOTAS-PRIVADAS")
+        fs.writeFileSync(path.join(fuera, "AGENTS.md"), "GUIA-EXTERNA")
+        fs.writeFileSync(path.join(fuera, "externa.md"), "---\npaths: **\n---\nREGLA-EXTERNA-ENLAZADA\n")
+        const sistema = enlace(ruta("sistema/AGENTS.md"), "AGENTS.md")
+        const { bloque } = yield* compactarConCarga({
+          dir: directory,
+          cargados: [
+            enlace(ruta("notas.txt"), "notas/AGENTS.md"),
+            enlace(path.join(fuera, "AGENTS.md"), "externa/AGENTS.md"),
+            enlace(path.join(fuera, "externa.md"), ".opencode/rules/enlazada.md"),
+            enlace(sistema, "alias/AGENTS.md"),
+            ruta("sistema/AGENTS.md"),
+            enlace(ruta("sub/AGENTS.md"), "otra/AGENTS.md"),
+            ruta("sub/AGENTS.md"),
+          ],
+        })
+        expect(bloque?.metadata?.lazunoxContextoVigente).toMatchObject({ instrucciones: [path.join("sub", "AGENTS.md")] })
+        expect(bloque?.text.split("GUIA-LEGITIMA")).toHaveLength(2)
+        for (const texto of ["GUIA-DEL-SISTEMA", "NOTAS-PRIVADAS", "GUIA-EXTERNA", "REGLA-EXTERNA-ENLAZADA"])
+          expect(bloque!.text).not.toContain(texto)
+      }),
+    { git: true },
+  )
+
   it.instance(
-    "al volver a compactar recupera las instrucciones del proyecto y evita duplicar una lectura por otra ruta",
+    "al volver a compactar recupera la guía y la regla actualizadas sin otra lectura",
     () =>
       Effect.gen(function* () {
         const { directory } = yield* TestInstance
         const guia = path.join("sub", "AGENTS.md")
         const regla = path.join(".opencode", "rules", "sub.md")
-        const alias = path.join(directory, "alias", "AGENTS.md")
         fs.mkdirSync(path.join(directory, "sub"))
         fs.mkdirSync(path.join(directory, ".opencode", "rules"), { recursive: true })
-        fs.mkdirSync(path.dirname(alias))
-        fs.writeFileSync(path.join(directory, guia), "GUIA-DEL-PROYECTO")
+        fs.writeFileSync(path.join(directory, guia), "GUIA-ANTERIOR")
         fs.writeFileSync(path.join(directory, regla), "---\npaths: sub/**\n---\nREGLA-ANTERIOR\n")
-        fs.symlinkSync(path.join(directory, guia), alias)
         const primera = yield* compactarConCarga({
           dir: directory,
           cargados: [path.join(directory, guia), path.join(directory, regla)],
         })
         expect(primera.bloque?.text).toContain("REGLA-ANTERIOR")
+        expect(primera.bloque?.text).toContain("GUIA-ANTERIOR")
         expect(primera.bloque?.metadata?.lazunoxContextoVigente).toMatchObject({ instrucciones: [guia, regla] })
 
+        fs.writeFileSync(path.join(directory, guia), "GUIA-DEL-PROYECTO")
         fs.writeFileSync(path.join(directory, regla), "---\npaths: sub/**\n---\nREGLA-ACTUAL\n")
-        const turno = yield* userMsg(primera.session.id, "Revisa otra vez el archivo")
-        yield* assistantMsg(primera.session.id, turno.id, {
-          tools: [
-            {
-              tool: "read",
-              input: { filePath: path.join(directory, "sub", "x.ts") },
-              output: "contenido",
-              metadata: { loaded: [path.join(directory, guia), alias] },
-            },
-          ],
-        })
+        yield* userMsg(primera.session.id, "Sigue con el mismo proyecto")
         const segunda = yield* compactar(primera.session.id)
         expect(segunda.bloque?.metadata?.lazunoxContextoVigente).toMatchObject({ instrucciones: [guia, regla] })
         const visibles = yield* MessageV2.filterCompactedEffect(primera.session.id)
         const texto = JSON.stringify(yield* MessageV2.toModelMessagesEffect(visibles, modelo))
         expect(texto.split("GUIA-DEL-PROYECTO")).toHaveLength(2)
         expect(texto.split("REGLA-ACTUAL")).toHaveLength(2)
+        expect(texto).not.toContain("GUIA-ANTERIOR")
         expect(texto).not.toContain("REGLA-ANTERIOR")
       }),
     { git: true },
@@ -435,7 +478,6 @@ describe("reinyección <contexto-vigente> tras compactar", () => {
     () =>
       Effect.gen(function* () {
         const { directory } = yield* TestInstance
-        const fuera = fs.mkdtempSync(path.join(path.dirname(directory), "fuera-"))
         fs.mkdirSync(path.join(directory, ".opencode", "rules"), { recursive: true })
         const r = (nombre: string, cuerpo: string) => {
           fs.writeFileSync(path.join(directory, ".opencode", "rules", nombre), `---\npaths: src/**\n---\n${cuerpo}\n`)
@@ -444,19 +486,16 @@ describe("reinyección <contexto-vigente> tras compactar", () => {
         const buena = r("buena.md", "REGLA-POR-RUTA-BUENA")
         const borrada = r("borrada.md", "REGLA-BORRADA")
         fs.rmSync(borrada)
-        fs.writeFileSync(path.join(fuera, "externa.md"), "---\npaths: **\n---\nREGLA-EXTERNA-ENLAZADA\n")
-        fs.symlinkSync(path.join(fuera, "externa.md"), path.join(directory, ".opencode", "rules", "enlazada.md"))
         // Un .md con encabezado pero FUERA de las carpetas de reglas no es una regla.
         fs.writeFileSync(path.join(directory, "notas.md"), "---\npaths: **\n---\nNOTAS-NO-ES-REGLA\n")
         const { bloque } = yield* compactarConCarga({
           dir: directory,
-          cargados: [buena, borrada, path.join(directory, ".opencode", "rules", "enlazada.md"), path.join(directory, "notas.md")],
+          cargados: [buena, borrada, path.join(directory, "notas.md")],
         })
         expect(bloque!.text).toContain("REGLA-POR-RUTA-BUENA")
         expect(bloque!.text).not.toContain("paths:")
-        for (const x of ["REGLA-BORRADA", "REGLA-EXTERNA-ENLAZADA", "NOTAS-NO-ES-REGLA"]) expect(bloque!.text).not.toContain(x)
+        for (const x of ["REGLA-BORRADA", "NOTAS-NO-ES-REGLA"]) expect(bloque!.text).not.toContain(x)
         expect(Buffer.byteLength(bloque!.text)).toBeLessThanOrEqual(BLOQUE_MAX_BYTES)
-        fs.rmSync(fuera, { recursive: true, force: true })
       }),
     { git: true },
   )

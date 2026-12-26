@@ -324,6 +324,7 @@ export const TodoWriteTool = Tool.define(
 
               // Una comprobación aprobada solo añade su informe. Si heredamos un criterio, el modelo aún no ha visto la lista completa.
               const resumir =
+                !ctx.extra?.planModificado &&
                 aviso === undefined &&
                 (resultados.length === 0 ||
                   (recorteActivo("todo") &&

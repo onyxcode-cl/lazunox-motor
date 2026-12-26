@@ -650,18 +650,40 @@ const layer = Layer.effect(
 
       // Instrucciones de subcarpetas: solo dentro del proyecto, solo archivos de instrucciones reales y que no vayan ya en el sistema.
       const ctx = yield* InstanceState.context
-      const raiz = yield* Effect.promise(() => fsp.realpath(ctx.directory).catch(() => path.resolve(ctx.directory)))
-      const delSistema = yield* instruction.systemPaths().pipe(Effect.orElseSucceed(() => new Set<string>()))
+      const raiz =
+        previo.instrucciones.size || nuevo.instrucciones.size
+          ? yield* Effect.promise(() => fsp.realpath(ctx.directory).catch(() => path.resolve(ctx.directory)))
+          : ctx.directory
       // El bloque anterior guarda rutas relativas al proyecto y las herramientas entregan rutas absolutas.
-      const rutas = new Set([...previo.instrucciones, ...nuevo.instrucciones].map((ruta) => path.resolve(raiz, ruta)))
+      const rutas = new Set<string>()
+      for (const lista of [previo.instrucciones, nuevo.instrucciones]) {
+        for (const ruta of lista) {
+          if (rutas.size >= MAX_DOCUMENTOS * 2) break
+          rutas.add(path.resolve(raiz, ruta))
+        }
+      }
+      // También una guía del sistema puede ser un enlace. Resolver sus destinos una sola vez por bloque.
+      const delSistema = new Set<string>()
+      if (rutas.size) {
+        const sistema = yield* instruction.systemPaths().pipe(Effect.orElseSucceed(() => new Set<string>()))
+        yield* Effect.forEach(
+          sistema,
+          (ruta) => Effect.promise(async () => {
+            delSistema.add(ruta)
+            delSistema.add(await fsp.realpath(ruta).catch(() => ruta))
+          }),
+          { concurrency: 4, discard: true },
+        )
+      }
       const instrucciones = new Map<string, Documento>()
-      for (const abs of [...rutas].slice(0, MAX_DOCUMENTOS * 2)) {
+      for (const abs of rutas) {
         if (instrucciones.size >= MAX_DOCUMENTOS) break
         if (delSistema.has(abs)) continue
         // Lazunox (4D): una regla por ruta se vuelve a validar HOY (sigue existiendo, dentro del proyecto, con `paths`).
         const regla = yield* instruction.regla(abs).pipe(Effect.orElseSucceed(() => undefined))
         if (regla) {
-          if (regla.contenido.trim()) instrucciones.set(regla.nombre, regla)
+          if (regla.contenido.trim() && !delSistema.has(path.resolve(raiz, regla.nombre)))
+            instrucciones.set(regla.nombre, regla)
           continue
         }
         const autentico = yield* instruction.find(path.dirname(abs)).pipe(Effect.orElseSucceed(() => undefined))
@@ -670,6 +692,10 @@ const layer = Layer.effect(
         if (!real || !real.startsWith(raiz + path.sep) || delSistema.has(real)) continue
         const nombre = path.relative(raiz, real) || real
         if (instrucciones.has(nombre)) continue
+        if (real !== abs) {
+          const destino = yield* instruction.find(path.dirname(real)).pipe(Effect.orElseSucceed(() => undefined))
+          if (destino !== real) continue
+        }
         const contenido = yield* Effect.promise(async () => {
           const st = await fsp.stat(real).catch(() => undefined)
           if (!st?.isFile()) return ""

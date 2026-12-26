@@ -195,11 +195,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         return run.promise(
           Effect.gen(function* () {
             const ctx = context(args, options)
+            // PreToolUse puede reemplazar los argumentos en el mismo objeto después de emitir la llamada.
+            const plan = item.id === "todowrite" ? JSON.stringify(args) : undefined
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
               { args },
             )
+            if (plan !== undefined && plan !== JSON.stringify(args) && ctx.extra) ctx.extra.planModificado = true
             const result = yield* Effect.gen(function* () {
               return yield* conReglas(item.id, args as Record<string, unknown>, ctx, yield* item.execute(args, ctx))
             }).pipe(

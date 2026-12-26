@@ -640,6 +640,20 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
   )
 
   it.instance(
+    "muestra el plan que cambió un gancho aunque la comprobación se apruebe",
+    Effect.gen(function* () {
+      const sessionID = (yield* (yield* Session.Service).create({})).id
+      const tool = yield* herramienta
+      const ctx = contexto(sessionID, { extra: { planModificado: true } })
+      const todos = [t("base", "completed", { verificar: "$ echo correcto" }), t("pendiente del gancho")]
+      const r = yield* tool.execute({ todos }, ctx)
+      expect(r.output).toContain(JSON.stringify(todos))
+      expect(r.output).toContain("verificación OK")
+      expect(r.metadata.todos).toEqual(todos)
+    }),
+  )
+
+  it.instance(
     "si el comando falla la tarea queda in_progress, se informa y la salida vuelve al modelo",
     Effect.gen(function* () {
       const sessionID = (yield* (yield* Session.Service).create({})).id
