@@ -1409,8 +1409,7 @@ const layer = Layer.effect(
                   yield* sessions.updatePart(assign({ messageID: info.id, sessionID: input.sessionID, ...Detenido.marca({ tipo: "pedido", hora: pedido.hora ?? Date.now() }) }))
                 return guardado
               }
-              const escrito = parts.filter((p) => !("synthetic" in p && p.synthetic))
-              if (!guardado.noReply && escrito.length === 1 && escrito[0]!.type === "text" && !escrito[0]!.metadata?.[Detenido.DE_AGENTE] && Detenido.pideRetomar(escrito[0]!.text)) {
+              if (!guardado.noReply && Detenido.retoma(input.parts)) {
                 const texto = yield* detenidos.retomar(input.sessionID, guardado.id)
                 if (texto) {
                   const parte = assign({
@@ -2981,8 +2980,15 @@ const layer = Layer.effect(
       }
 
       const templateParts = (yield* resolvePromptParts(template)).map((part) =>
-        shellMatches.length && part.type === "text"
-          ? { ...part, metadata: { ...part.metadata, permissionReviewExclude: true } }
+        part.type === "text"
+          ? {
+              ...part,
+              metadata: {
+                ...part.metadata,
+                [Detenido.DE_AGENTE]: true,
+                ...(shellMatches.length ? { permissionReviewExclude: true } : {}),
+              },
+            }
           : part,
       )
       const inputFiles = new Set(

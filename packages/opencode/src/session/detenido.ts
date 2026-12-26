@@ -1,4 +1,5 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import * as PideRetomar from "./pide-retomar"
 import { VistazoCarpeta } from "./vistazo-carpeta"
 
 /**
@@ -90,7 +91,7 @@ const deEstado = (p: Parte) =>
 /** Metadato de los mensajes con los que el motor ordena trabajar por su cuenta: una tarea programada, un plan aprobado, un cambio de agente. */
 export const SIGUE = "lazunoxSigue"
 
-/** Metadato del texto que un agente encarga a un ayudante: no lo escribió la persona, así que nunca retoma lo que ella detuvo. */
+/** Metadato del texto que no escribió la persona (lo que un agente encarga a un ayudante, la plantilla de un comando): nunca retoma lo que ella detuvo. */
 export const DE_AGENTE = "lazunoxDeAgente"
 
 const ENCARGO = "[Encargo de un pedido que la persona detuvo]"
@@ -215,35 +216,29 @@ export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.Wit
   }
 }
 
-const llano = (texto: string) =>
-  texto
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu) ?? []
-
-const SEGUIR =
-  /^(?:(?:continua|sigue|retoma|reanuda|prosigue)(?:lo|la)?|continuar|seguir|retomar(?:lo|la)?|reanudar(?:lo|la)?|continue)$/
-/** Palabras que no piden nada por sí mismas: cortesía, artículos y las que señalan a lo detenido. */
-const SIN_CONTENIDO = new Set(
-  (
-    "ok okey okay vale si ya dale bueno bien oye pues pos po perdon por favor porfa gracias nomas yes please thanks " +
-    "con en de desde donde el la lo eso ello esto que the with it that where from " +
-    "pedido tarea encargo trabajo mensaje proceso task request work anterior previous " +
-    "detuve pare cancele corte interrumpi quedaste ibas estabas haciendo dejaste quedamos te you left off"
-  ).split(" "),
-)
-
 /**
- * ¿Es una orden de seguir con lo que se detuvo, y nada más? Hace falta el verbo en imperativo y que ninguna otra palabra añada contenido. Una
- * pregunta, una negación o un pedido nuevo que empiece por «continúa…» no lo son: el modelo los lee con el aviso y decide.
+ * ¿Es este envío, entero, una orden escrita por la persona de seguir con lo que detuvo? Se miran las partes tal como llegaron: un archivo o un
+ * elemento de una página que la acompañe es contenido nuevo, aunque luego no se pueda leer o la app lo mande como texto interno.
  */
-export function pideRetomar(texto: string) {
-  if (texto.length > 120 || /[?¿]/.test(texto)) return false
-  const palabras = llano(texto)
+export function retoma(
+  partes: readonly {
+    type: string
+    text?: string
+    synthetic?: boolean
+    ignored?: boolean
+    metadata?: Record<string, unknown>
+  }[],
+) {
+  const visibles = partes.filter((p) => !(p.type === "text" && p.ignored))
+  const unica = visibles.length === 1 ? visibles[0]! : undefined
   return (
-    palabras.filter((p) => SEGUIR.test(p)).length === 1 && palabras.every((p) => SEGUIR.test(p) || SIN_CONTENIDO.has(p))
+    unica?.type === "text" &&
+    !unica.synthetic &&
+    !unica.metadata?.[DE_AGENTE] &&
+    PideRetomar.pideRetomar(unica.text ?? "")
   )
 }
+
+export const pideRetomar = PideRetomar.pideRetomar
 
 export * as Detenido from "./detenido"

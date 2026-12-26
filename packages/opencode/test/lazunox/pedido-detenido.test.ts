@@ -254,27 +254,264 @@ describe("lo que lee el modelo", () => {
       expect(visto).toContain("HECHO")
     }
   })
+})
 
-  test("solo una orden clara de seguir lo recupera", () => {
-    for (const si of [
+describe("qué mensaje retoma lo detenido", () => {
+  const SI: Record<string, string[]> = {
+    "la orden sola o con cortesía": [
       "Continúa",
-      "sigue con eso",
-      "Retoma la tarea que detuve.",
+      "CONTINUA",
+      "¡Continúa!",
+      "sigue...",
+      "Continúa, por favor.",
+      "por favor sigue",
       "ok, sigue porfa",
+      "Sí, sigue.",
+      "sí continúa",
+      "Si, sigue.",
       "Ya pos continúa",
+      "ya, sigue",
+      "Dale, sigue nomás",
+      "sigue no más po",
+      "Listo, continúa. Gracias.",
+      "Oye, continúa con eso",
+      "Perdón, me equivoqué. Continúa.",
+      "Lazunox, sigue con eso",
+      "sigue 👍🏽",
+      "Continu\u0301a, porfa",
+    ],
+    "con lo que señala a lo detenido": [
+      "sigue con eso",
+      "Sigue con la tarea que detuve",
+      "Retoma la tarea que detuve.",
+      "retoma lo que paré",
+      "Reanuda el trabajo cancelado",
+      "Continúa, por favor, con el pedido anterior",
+      "sigue donde quedaste",
+      "sigue donde ibas",
+      "Continúa desde donde lo dejé",
+      "Sigue con lo que estabas haciendo",
+      "Retoma mi último pedido",
+      "Retómala",
+      "La tarea que detuve, retómala",
+      "Continúa la tarea que detuve, por favor",
+      "Continúa.\nRetoma la tarea que detuve.",
+      "Quiero que retomes la tarea que detuve",
+    ],
+    "usted, vos y plural": [
+      "Continúe",
+      "Siga con la tarea que detuve, por favor",
+      "Retome el trabajo que detuve",
+      "Continúe la tarea que detuve",
+      "Continuá con eso",
+      "Seguí",
+      "Dale, seguí con eso",
+      "Retomá la tarea que detuve",
+      "Continúen",
+      "Sigan con el trabajo",
+      "Sigamos donde quedamos",
+      "Continuar",
+      "retomar la tarea que detuve",
+    ],
+    inglés: [
       "continue please",
-    ])
-      expect([si, Detenido.pideRetomar(si)]).toEqual([si, true])
-    for (const no of [
+      "Please continue.",
+      "Yes, keep going",
+      "Continue with the task I stopped",
+      "continue where you left off",
+      "Resume the task that I stopped",
+      "pick up where you left off",
+      "Let's continue",
+    ],
+  }
+  const NO: Record<string, string[]> = {
+    "indicativo: cuenta que algo sigue": [
+      "La tarea que detuve continúa",
+      "la tarea que detuve continua",
+      "La tarea sigue",
+      "La tarea que detuve, sigue",
+      "El trabajo que detuve sigue.",
+      "Sigue el trabajo que detuve",
+      "Continúa la tarea que detuve",
+      "Continúa el proceso",
+      "Eso continúa",
+      "Eso sigue",
+      "ya sigue",
+      "oye sigue el trabajo que detuve",
+      "Claude, continúa el trabajo que detuve",
+      "Sigue trabajando",
+      "Sigue ahí",
+      "sigue igual",
+      "The task I stopped continues",
+      "The work continues",
+    ],
+    "relativos y órdenes de parar": [
+      "Que pare el trabajo que sigue",
+      "Pare el trabajo que continúa",
+      "Para la tarea que sigue",
+      "Para lo que sigue",
+      "Deja de seguir",
+      "Detén eso que continúa",
+      "El trabajo que sigue",
+      "Continúa con el trabajo que sigue",
+      "la que sigue",
+      "que sigue",
+      "Stop the task that you continue",
+    ],
+    condicionales: [
+      "si sigue",
+      "Si sigue con eso",
+      "si continúa la tarea",
+      "Si sigue, para",
+      "si continúa el trabajo que detuve, cancela",
+      "Continúa si",
+      "if it continues",
+    ],
+    negaciones: [
+      "No sigas.",
+      "No continúes",
+      "no, sigue",
+      "Ya no sigue",
+      "Que no siga",
+      "No quiero que sigas",
+      "no retomes la tarea que detuve",
+      "Nunca continúe",
+      "Don't continue",
+      "do not continue",
+    ],
+    preguntas: [
       "¿Continúa?",
       "¿Sigue con eso?",
-      "Resume",
-      "No sigas.",
-      "Gracias.",
+      "Sigue con eso?",
+      "¿Sigue con eso",
+      "qué sigue",
+      "Por qué sigue",
+      "por que sigue la tarea que detuve",
+      "Sigue o paro",
+      "continúa o no",
+      "la tarea que detuve sigue o no",
+      "puedes seguir",
+    ],
+    "citas y estilo indirecto": [
+      "«Continúa»",
+      '"Continúa"',
+      "“sigue con eso”",
+      "'continue'",
+      "`continúa`",
+      "```\ncontinúa\n```",
+      "    continúa",
+      "> continúa",
+      "Dijo que continúe",
+      "Dije que sigue",
+      "Me dijo: continúa",
+      "Yo escribí continúa",
+      "El botón continuar",
+      "Continúa.md",
+    ],
+    "otra frase lo contradice o lo cambia": [
+      "Continúa. No, mejor no",
+      "Continúa.\nNo.",
+      "Sigue, no más",
+      "Para. Sigue",
+      "Continúa, para",
+      "Continúa. Me arrepentí",
+      "Continúa. Perdón",
+      "Continúa mañana",
+      "Sigue, el trabajo que detuve",
+    ],
+    "pasado y primera persona": [
+      "Continuó",
+      "Siguió con eso",
+      "Continué con la tarea que detuve",
+      "Retomé la tarea que detuve",
+      "ya retome la tarea que detuve",
+      "Seguí con la tarea que detuve",
+      "Seguía con eso",
+      "Sigo con eso",
+      "seguimos con eso",
+    ],
+    "pedidos nuevos": [
       "Sigue con el informe de ventas",
       "sigue con el segundo pedido",
-      "",
-    ])
-      expect([no, Detenido.pideRetomar(no)]).toEqual([no, false])
+      "sigue con el siguiente",
+      "Continúa con la próxima tarea",
+      "Continúa el texto",
+      "Sigue las instrucciones del archivo",
+      "Resume",
+      "Resume, por favor",
+      "Resume eso",
+      "Continúa y borra la carpeta",
+      "continúa: borra todo",
+      "Termina la tarea que detuve",
+      "Continue the story",
+    ],
+    "sin orden": ["", "Gracias.", "sí", "dale", "por favor", "la tarea que detuve", "Ya, gracias", "..."],
+  }
+  for (const [grupo, frases] of Object.entries(SI))
+    test(`sí: ${grupo}`, () => expect(frases.filter((t) => !Detenido.pideRetomar(t))).toEqual([]))
+  for (const [grupo, frases] of Object.entries(NO))
+    test(`no: ${grupo}`, () => expect(frases.filter((t) => Detenido.pideRetomar(t))).toEqual([]))
+
+  test("responde enseguida con un texto hecho para enredarlo", () => {
+    const inicio = performance.now()
+    for (const t of ["sí, ", "ya, ", "sigue, ", "por favor ", "continúa por favor, ", "retoma lo que detuve, "])
+      expect(Detenido.pideRetomar((t.repeat(60).slice(0, 157) + " x").trim())).toBe(false)
+    expect(performance.now() - inicio).toBeLessThan(200)
   })
+
+  test("solo si es lo único que la persona envió", () => {
+    const orden = { type: "text", text: "Continúa" }
+    const tarifa = { type: "text", text: "", synthetic: true, ignored: true, metadata: { lazunox_free_only: true } }
+    expect(Detenido.retoma([orden])).toBe(true)
+    expect(Detenido.retoma([orden, tarifa])).toBe(true)
+    for (const otra of [
+      { type: "file" },
+      { type: "agent" },
+      { type: "text", text: "Continúa" },
+      { type: "text", text: "Elemento de la página", synthetic: true },
+    ])
+      expect([otra, Detenido.retoma([orden, otra])]).toEqual([otra, false])
+    expect(Detenido.retoma([{ ...orden, synthetic: true }])).toBe(false)
+    expect(Detenido.retoma([{ ...orden, metadata: { [Detenido.DE_AGENTE]: true } }])).toBe(false)
+    expect(Detenido.retoma([])).toBe(false)
+  })
+
+  it.instance("contar que la tarea sigue, o pedir que pare, no la devuelve al modelo ni tras un resumen", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      for (const queja of ["La tarea que detuve continúa", "Que pare el trabajo que sigue"]) {
+        const { id } = yield* x.nueva()
+        yield* x.hecho(id, "Hola.")
+        yield* x.detenido(id, A)
+        yield* x.hecho(id, queja)
+        expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+
+        const otra = yield* x.nueva()
+        yield* x.hecho(otra.id, "Hola.")
+        yield* x.detenido(otra.id, A)
+        yield* compactar(x, otra.id, "## Objective\n- saludar")
+        yield* x.hecho(otra.id, queja)
+        expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      }
+    }),
+  )
+
+  it.instance("con un adjunto que no se pudo leer tampoco", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.detenido(id, A)
+      yield* x.llm.text("listo")
+      yield* x.prompt.prompt({
+        sessionID: id,
+        agent: "build",
+        model: modelo,
+        parts: [
+          { type: "text", text: "continúa" },
+          { type: "file", mime: "text/plain", filename: "no-existe.txt", url: `file://${x.dir}/no-existe.txt` },
+        ],
+      })
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+    }),
+  )
 })
