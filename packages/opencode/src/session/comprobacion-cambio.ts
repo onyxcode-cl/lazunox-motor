@@ -333,6 +333,15 @@ export function resumir(
       }, [])
       .join("\n")
 
+  /** Si `escrito` tiene el archivo completo, y no solo las líneas añadidas a uno que ya existía. */
+  const entero = (archivo: string, hasta: number) =>
+    auxiliares.some(
+      (e) =>
+        path.normalize(e.archivo) === archivo &&
+        e.fin <= hasta &&
+        (e.completo !== undefined || /^@@ -0,0 /m.test(e.parche)),
+    )
+
   const tocados = [
     ...new Set(
       [
@@ -391,7 +400,16 @@ export function resumir(
     const nombradas = corredor ? PruebasElegidas.filtros(palabras, python) : []
     // Con un filtro por nombre, terminar bien no dice que corriera lo escrito en el pedido. Si falla, algo corrió.
     const usados = elegidos.filter(
-      (a) => c.exit !== 0 || PruebasElegidas.todas(nombradas, escrito(a, c.inicio), a, cwd, python),
+      (a) =>
+        c.exit !== 0 ||
+        PruebasElegidas.todas({
+          filtros: nombradas,
+          codigo: escrito(a, c.inicio),
+          entero: entero(a, c.inicio),
+          archivo: a,
+          cwd,
+          python,
+        }),
     )
     const desde =
       python && corredor && /^\S+\s+-m\s/.test(texto) && !/\bPYTHONSAFEPATH\b/.test(c.orden) && !suplantable(cwd)

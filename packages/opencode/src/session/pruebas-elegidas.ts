@@ -78,14 +78,28 @@ function escritas(crudo: string, python: boolean) {
   return vistas.length && vistas.length >= llamadas ? vistas : undefined
 }
 
+/**
+ * Si consta que una palabra negada no está en el archivo. No basta con mirar los nombres: en pytest también cuentan las marcas y los
+ * parámetros, y si el archivo no se escribió entero en el pedido pueden estar en lo que no se ve.
+ */
+function ausente(palabra: string, { filtros, codigo, archivo, entero }: Filtrada) {
+  // Cada palabra negada recorre el archivo: una expresión enorme no se comprueba.
+  if (!entero || filtros.join(" ").length > 500) return false
+  // El nombre de un caso puede llevar un número que no está escrito.
+  if (/[\d-]/.test(palabra) && /\bdef\s+test\w*\(\s*(?!self\s*(?:,\s*)?\))[^)\s]|parametri[sz]e/.test(codigo))
+    return false
+  return !`${archivo}\n${codigo}`.toLowerCase().includes(palabra.toLowerCase())
+}
+
 /** Solo palabras unidas con `and`, `or` y `not`; el resto de la sintaxis no se sigue. */
-const porPalabras = (expresion: string, nombres: readonly string[]) =>
+const porPalabras = (expresion: string, nombres: readonly string[], falta: (palabra: string) => boolean) =>
   /^[\w\s.-]+$/.test(expresion) &&
   expresion.split(/\s+or\s+/).some((y) =>
     y.split(/\s+and\s+/).every((t) => {
       const palabra = t.trim().replace(/^not\s+/, "")
       const esta = nombres.some((n) => n.toLowerCase().includes(palabra.toLowerCase()))
-      return !/\s/.test(palabra) && esta !== /^\s*not\s/.test(t)
+      if (/\s/.test(palabra)) return false
+      return /^\s*not\s/.test(t) ? !esta && falta(palabra) : esta
     }),
   )
 
@@ -107,22 +121,36 @@ const porPatron = (patron: string, camino: readonly string[]) =>
       )
     })
 
+/** Una orden que corre pruebas elegidas por nombre, y el archivo del pedido que se mira. */
+export interface Filtrada {
+  filtros: readonly string[]
+  /** Lo escrito en el pedido dentro de `archivo`. */
+  codigo: string
+  /** El archivo se creó o se reescribió en el pedido: en `codigo` está todo lo que tiene. */
+  entero: boolean
+  archivo: string
+  cwd: string
+  python: boolean
+}
+
 /** Si los filtros por nombre dejan correr todas las pruebas escritas en `archivo`. Ante la duda, no. */
-export function todas(
-  filtros: readonly string[],
-  codigo: string,
-  archivo: string,
-  cwd: string,
-  python: boolean,
-): boolean {
+export function todas(f: Filtrada): boolean {
+  const { filtros, codigo, archivo, cwd, python } = f
   if (!filtros.length) return true
   const pruebas = escritas(codigo, python)
   if (!pruebas) return false
   const nodos = filtros.filter((f) => python && f.includes("::")).map((f) => f.split("::"))
   const nombres = filtros.filter((f) => !python || !f.includes("::"))
+  const vistas = new Map<string, boolean>()
+  const falta = (palabra: string) => {
+    if (!vistas.has(palabra)) vistas.set(palabra, ausente(palabra, f))
+    return vistas.get(palabra)!
+  }
+  const elige = (nombre: string, camino: readonly string[]) =>
+    python ? porPalabras(nombre, [path.basename(archivo), ...camino], falta) : porPatron(nombre, camino)
   return pruebas.every(
     (camino) =>
-      nombres.every((f) => (python ? porPalabras(f, [path.basename(archivo), ...camino]) : porPatron(f, camino))) &&
+      nombres.every((n) => elige(n, camino)) &&
       (!nodos.length ||
         nodos.some(([ruta, ...nodo]) => path.resolve(cwd, ruta!) === archivo && nodo.every((n, i) => n === camino[i]))),
   )
