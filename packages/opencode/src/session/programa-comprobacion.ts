@@ -76,7 +76,7 @@ const CONSIGO = [
   /\bassert\s+(\S[^\n;]{0,200}?)\s*(?:==|\bis\b)\s*\1(?=\s*(?:$|[,;#]))/gm,
 ]
 const IMPORTA =
-  /\bimport\b[^\n;()]*?\bfrom\s*""|\b(?:const|let|var)\s+[^\n;=]+=\s*(?:await\s+)?(?:require|import)\s*\([^()\n]*\)|^\s*(?:import|from)\s[^\n;]*/gm
+  /\bimport\b(?:[^\n;(){}]|\{[^{}]*\})*?\bfrom\s*""|\b(?:const|let|var)\s+[^\n;=]+=\s*(?:await\s+)?(?:require|import)\s*\([^()\n]*\)|^\s*(?:import|from)\s[^\n;]*/gm
 const cuadra = (texto: string) =>
   [...texto].reduce((n, c) => (n < 0 ? n : n + ("([{".includes(c) ? 1 : ")]}".includes(c) ? -1 : 0)), 0) === 0
 
@@ -131,13 +131,39 @@ function sinCalladas(codigo: string, python: boolean) {
   return lineas.map((l, i) => (calladas.some(([de, a]) => i >= de && i < a) ? borra(l) : l)).join("\n")
 }
 
+/** Solo llamadas directas a comparadores importados de Node. Una importación no acredita otras llamadas. */
+function comparadores(p: Programa, codigo: string) {
+  if (p.python || p.codigo.length > 32768 || !p.codigo.includes("assert") || !codigo.includes("import")) return p.codigo
+  const importa =
+    /(?:^|[;\n])\s*(import\s+(?:[\w$]+\s*,\s*)?\{([^{};"'`]+)\}\s+from\s*)["'](?:node:)?assert(?:\/strict)?["']/g
+  const usados = codigo.replace(IMPORTA, "")
+  let texto = p.codigo
+  let restantes = 16
+  for (const m of p.codigo.matchAll(importa)) {
+    if (restantes <= 0) break
+    restantes--
+    if (!codigo.includes(m[1]! + '""')) continue
+    const nombres = parejas(m[2]!)
+    if (nombres.length > 16) continue
+    for (const { propio, local } of nombres) {
+      if (local.length > 128 || !/^(?:equal|strictEqual|deepEqual|deepStrictEqual)$/.test(propio)) continue
+      const id = `(?<![\\p{L}\\p{N}_$.])${escapar(local)}(?![\\p{L}\\p{N}_$])`
+      // Si el nombre se redefine, se pasa como valor o es un parámetro, no se sabe qué se invocó.
+      if (new RegExp(`(?:\\bfunction|\\.)\\s+${id}|${id}(?!\\s*\\()`, "u").test(usados)) continue
+      const llamada = new RegExp(`${id}\\s*\\(`, "gu")
+      if (usados.search(llamada) >= 0) texto = texto.replace(llamada, `assert.${propio}(`)
+    }
+  }
+  return texto
+}
+
 /** El programa sin las comparaciones que no pueden hacerlo fallar. `codigo` es el mismo programa ya limpio. */
 export function exigible(p: Programa, codigo = limpio(p)) {
   // Se mira con los textos puestos: dos llamadas con textos distintos no son la misma.
   const crudo = CONSIGO.reduce(
     (texto, forma) =>
       texto.replace(forma, (todo, x: string) => (cuadra(x) && !/^\w*(?:\.\w*)?not/i.test(todo) ? "(0" : todo)),
-    p.codigo,
+    comparadores(p, codigo),
   )
   const exige = sinCalladas(crudo === p.codigo ? codigo : limpio({ ...p, codigo: crudo }), p.python)
   // Lo que queda en la importación es el nombre de la herramienta, no una comparación.

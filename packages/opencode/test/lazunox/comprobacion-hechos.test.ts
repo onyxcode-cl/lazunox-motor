@@ -77,6 +77,41 @@ const contraste = (modulo = "tarifa") =>
 const RANGO = "import { tarifa } from './tarifa.mjs'\nfor (let i = 0; i < 99; i++) assert.equal(tarifa(i, 3), i)\n"
 
 describe("qué acredita un cambio", () => {
+  const conImportacion = (importa: string, cuerpo: string) =>
+    estado(
+      [editar()],
+      [
+        escribir(
+          "ver.test.mjs",
+          `${importa}\nimport { tarifa } from './tarifa.mjs'\nfor (let i = 0; i < 99; i++) ${cuerpo}\n`,
+        ),
+      ],
+      [orden("node ver.test.mjs", {}, "ok")],
+    )
+
+  test.each([
+    ["import assert, { equal } from 'node:assert/strict'", "equal(tarifa(i, 3), i)"],
+    ["import { strictEqual as igual } from 'node:assert'", "igual(tarifa(i, 3), i)"],
+    ["import {\n equal as igual,\n} from 'assert/strict'", "igual(tarifa(i, 3), i)"],
+  ])("reconoce una comparación importada y llamada · %s", (importa, cuerpo) => {
+    expect(conImportacion(importa, cuerpo).estado).toBe("suficiente")
+  })
+
+  test.each([
+    ["import assert, { equal } from 'node:assert/strict'", "console.log(equal, tarifa(i, 3))"],
+    ["import {\n strict as assert,\n} from 'node:assert'", "console.log(tarifa(i, 3) === i)"],
+    ["import { equal as igual } from 'node:assert'", "obj.igual(tarifa(i, 3), i)"],
+    ["import { equal as igual } from 'node:assert'", "obj . igual(tarifa(i, 3), i)"],
+    ["import { equal as igual } from 'node:assert'", "console.log('igual(', tarifa(i, 3))"],
+    ["import { equal as igual } from 'node:assert'", "try { igual(tarifa(i, 3), i) } catch {}"],
+    ["import { equal as igual } from 'node:assert'", "igual(tarifa(i, 3), tarifa(i, 3))"],
+    ["import { equal as igual } from './otro.mjs'", "igual(tarifa(i, 3), i)"],
+    ["// import { equal as igual } from 'node:assert'", "igual(tarifa(i, 3), i)"],
+    ["import { equal as igual } from 'node:assert'", "{ const igual = console.log; igual(tarifa(i, 3), i) }"],
+  ])("no acredita una comparación no exigida · %s · %s", (importa, cuerpo) => {
+    expect(conImportacion(importa, cuerpo)).toMatchObject({ estado: "insuficiente", motivo: "contraste" })
+  })
+
   test("un contraste posterior; no uno anterior", () => {
     expect(estado([editar()], [orden(contraste())]).estado).toBe("suficiente")
     expect(estado([editar()], [orden(contraste())], [editar()]).estado).toBe("anterior")
