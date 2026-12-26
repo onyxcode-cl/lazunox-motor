@@ -237,7 +237,7 @@ function turns(messages: SessionV1.WithParts[]) {
   return result
 }
 
-function splitTurn(input: {
+export function splitTurn(input: {
   messages: SessionV1.WithParts[]
   turn: Turn
   model: Provider.Model

@@ -2101,3 +2101,60 @@ describe("SessionNs.getUsage", () => {
     expect(result.tokens.cache.write).toBe(300)
   })
 })
+
+describe("splitTurn: coste al conservar la parte reciente de un turno largo", () => {
+  const model = createModel({ context: 100_000, output: 8000 })
+  const sessionID = SessionID.make("ses_cola")
+  const id = MessageID.ascending()
+  const turno = (n: number) => ({
+    turn: { start: 0, end: n + 1, id },
+    messages: Array.from({ length: n + 1 }, (_, i) => {
+      const messageID = i ? MessageID.ascending() : id
+      return {
+        info: { id: messageID, sessionID, role: i ? "assistant" : "user", ...ref },
+        parts: [{ id: PartID.ascending(), messageID, sessionID, type: "text", text: String(i) + "ñ".repeat(3200) }],
+      } as SessionV1.WithParts
+    }),
+    model,
+  })
+  test("conserva el máximo posible sin convertir el historial centenares de veces", async () => {
+    const input = turno(160)
+    let llamadas = 0
+    const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) => {
+      llamadas++
+      return MessageV2.toModelMessagesEffect(messages, model).pipe(
+        Effect.map((msgs) => Token.estimate(JSON.stringify(msgs))),
+      )
+    }
+    const presupuesto = await Effect.runPromise(estimate({ messages: input.messages.slice(153) }))
+    llamadas = 0
+    const corte = await Effect.runPromise(SessionCompaction.splitTurn({ ...input, budget: presupuesto, estimate }))
+    expect(corte?.id).toBe(input.messages[153]!.info.id)
+    expect(llamadas).toBeLessThanOrEqual(10)
+  })
+  test("en cada límite devuelve la misma cola que la búsqueda exhaustiva, incluso con mensajes vacíos", async () => {
+    const input = turno(37)
+    for (let i = 1; i < input.messages.length; i += 4) input.messages[i]!.parts = []
+    const precios = input.messages.map((m) => m.parts.length * 2)
+    const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) =>
+      Effect.succeed(messages.reduce((n, m) => n + m.parts.length * 2, 0))
+    for (let budget = 0; budget <= 64; budget++) {
+      const i = precios.findIndex(
+        (_, j) => j > 0 && budget > 0 && precios.slice(j).reduce((a, b) => a + b, 0) <= budget,
+      )
+      const corte = await Effect.runPromise(SessionCompaction.splitTurn({ ...input, budget, estimate }))
+      expect(corte?.start ?? -1).toBe(i)
+    }
+  })
+  test("respeta el primer corte válido si hay adjuntos con límites compartidos", async () => {
+    const input = turno(30)
+    input.messages[7]!.parts.push({
+      type: "tool",
+      state: { status: "completed", attachments: [{ mime: "image/png" }] },
+    } as SessionV1.ToolPart)
+    const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) =>
+      Effect.succeed(messages.length === 28 ? 1 : 20)
+    const corte = await Effect.runPromise(SessionCompaction.splitTurn({ ...input, budget: 2, estimate }))
+    expect(corte?.start).toBe(3)
+  })
+})
