@@ -339,12 +339,56 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
-        const updateIndex = Effect.fnUntraced(function* (exclude?: string) {
-          // Solo se reutiliza la ruta durante esta captura. La primera escritura retira los
-          // archivos grandes de la lista anterior por si ahora son pequeños.
-          const file = exclude ?? (yield* excludes())
+        const arbol = () => git(args(["write-tree"]), { cwd: state.directory })
+
+        // Git publica cambios de índice reemplazando el archivo. Un enlace privado permite que
+        // write-tree actualice su caché sin tocar el índice de otra captura o de otro proceso.
+        const indice = path.join(state.gitdir, "index")
+        const identidad = (file: string) =>
+          Effect.promise(() =>
+            fsp
+              .lstat(file, { bigint: true })
+              .then((s) => (s.isFile() && s.ino ? `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}` : undefined))
+              .catch(() => undefined),
+          )
+
+        const adelanto = Effect.fnUntraced(function* () {
+          const copia = path.join(state.gitdir, "index-" + crypto.randomUUID())
+          return yield* Effect.acquireUseRelease(
+            Effect.promise(() =>
+              fsp.link(indice, copia).then(
+                () => true,
+                () => false,
+              ),
+            ),
+            (ok) =>
+              Effect.gen(function* () {
+                if (!ok) return
+                const id = yield* identidad(copia)
+                if (!id) return
+                const result = yield* git(args(["write-tree"]), {
+                  cwd: state.directory,
+                  env: { GIT_INDEX_FILE: copia },
+                })
+                if (result.code === 0) return { id, result }
+              }),
+            (ok) => (ok ? Effect.promise(() => fsp.unlink(copia).catch(() => undefined)) : Effect.void),
+          )
+        })
+
+        const updateIndex = Effect.fnUntraced(function* (
+          exclude?: string,
+          adelantar = false,
+        ): Effect.fn.Return<{ completa: boolean; arbol?: GitResult } | undefined> {
+          // Bajo el mismo bloqueo, Git puede calcular el árbol del índice privado mientras se
+          // consultan las reglas del proyecto. Solo sirve si ambos listados confirman cero cambios.
+          const [file, previo] = yield* Effect.all(
+            [exclude ? Effect.succeed(exclude) : excludes(), adelantar ? adelanto() : Effect.succeed(undefined)],
+            { concurrency: 2 },
+          )
           if (!file) return
           const rules = (yield* read(file)).trimEnd()
+          // Se quitan las exclusiones por tamaño de la captura anterior por si ahora los archivos son pequeños.
           yield* sync(rules)
           const [diff, other] = yield* Effect.all(
             [
@@ -364,13 +408,16 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               otherCode: other.code,
               otherStderr: other.stderr,
             })
-            return false
+            return { completa: false }
           }
 
           const tracked = diff.text.split("\0").filter(Boolean)
           const untracked = other.text.split("\0").filter(Boolean)
           const all = Array.from(new Set([...tracked, ...untracked]))
-          if (!all.length) return true
+          if (!all.length) {
+            if (previo && previo.id === (yield* identidad(indice))) return { completa: true, arbol: previo.result }
+            return { completa: true }
+          }
 
           // Resolve source-repo ignore rules against the exact candidate set.
           // --no-index keeps this pattern-based even when a path is already tracked.
@@ -385,7 +432,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
 
           const allow = all.filter((item) => !ignored.has(item))
-          if (!allow.length) return completa
+          if (!allow.length) return { completa }
 
           const large = new Set(
             (yield* Effect.all(
@@ -409,12 +456,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           if ((yield* read(file)).trimEnd() !== rules) return
           if (block.size) yield* sync(rules, Array.from(block))
           // Stage only the allowed candidate paths so snapshot updates stay scoped.
-          return (yield* stage(allow.filter((item) => !block.has(item)))) && completa
+          return { completa: (yield* stage(allow.filter((item) => !block.has(item)))) && completa }
         })
 
         /** Reintenta una vez si cambian las reglas o no se pudo determinar su ruta. */
-        const add = Effect.fnUntraced(function* (exclude?: string) {
-          return (yield* updateIndex(exclude)) ?? (yield* updateIndex()) ?? false
+        const add = Effect.fnUntraced(function* (exclude?: string, adelantar = false) {
+          return (yield* updateIndex(exclude, adelantar)) ?? (yield* updateIndex()) ?? { completa: false }
         })
 
         const cleanup = Effect.fnUntraced(function* () {
@@ -466,11 +513,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 yield* seed(paths.source)
                 yield* Effect.logInfo("initialized")
               }
-              const medida = yield* add(exclude)
-              const result = yield* git(args(["write-tree"]), { cwd: state.directory })
+              const medida = yield* add(exclude, existed && GitSeguro.activo())
+              const result = medida.arbol ?? (yield* arbol())
               const hash = result.text.trim()
               yield* Effect.logInfo("tracking", { hash, cwd: state.directory, git: state.gitdir })
-              return { hash, completa: medida && result.code === 0 }
+              return { hash, completa: medida.completa && result.code === 0 }
             }),
           )
         })

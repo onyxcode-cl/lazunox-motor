@@ -412,3 +412,74 @@ exec "${real}" "$@"
   }),
   { git: true },
 )
+
+posix(
+  "una captura limpia solapa consultas y descarta el árbol adelantado si se incorporan archivos",
+  Effect.gen(function* () {
+    const dir = (yield* TestInstance).directory
+    const snap = yield* Snapshot.Service
+    yield* escribir(dir, { "uno.txt": "original" })
+    const antes = (yield* snap.track())!
+    const real = Bun.which("git")!
+    const previo = process.env.PATH
+    yield* Effect.acquireUseRelease(
+      Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "lzx-arbol-"))),
+      (falso) =>
+        Effect.gen(function* () {
+          // Espera acotada por una señal, sin asumir una velocidad de disco concreta.
+          const guion = `#!/bin/sh
+case "$*" in
+  *rev-parse*--git-path*info/exclude*)
+    i=0
+    while [ ! -f "${falso}/arbol" ] && [ "$i" -lt 100 ]; do i=$((i+1)); sleep 0.01; done
+    if [ -f "${falso}/arbol" ]; then : > "${falso}/solape"; fi;;
+  *write-tree*)
+    printf x >> "${falso}/arbol"
+    if [ -f "${falso}/intercalar" ]; then
+      mv "${falso}/intercalar" "${falso}/intercalado"
+      "${real}" "$@" || exit 1
+      while [ "$#" -gt 0 ] && [ "$1" != "--git-dir" ]; do shift; done
+      [ "$#" -gt 1 ] || exit 1
+      unset GIT_INDEX_FILE
+      printf ajeno > "${dir}/uno.txt"
+      "${real}" --git-dir "$2" --work-tree "${dir}" add -- uno.txt
+      exit $?
+    fi;;
+esac
+exec "${real}" "$@"
+`
+          yield* Effect.promise(() => fs.writeFile(path.join(falso, "git"), guion, { mode: 0o755 }))
+          process.env.PATH = `${falso}:${previo}`
+          const inicial = yield* snap.capturar()
+          expect(inicial).toEqual({ completa: true, hash: antes })
+          expect(yield* leer(falso, "arbol")).toBe("x")
+          expect(yield* leer(falso, "solape")).toBe("")
+
+          // Otro proceso guarda un cambio justo después del write-tree. Ambos listados dan cero.
+          yield* escribir(falso, { intercalar: "" })
+          const externo = yield* snap.capturar()
+          expect(yield* leer(falso, "intercalado")).toBe("")
+          expect(yield* leer(dir, "uno.txt")).toBe("ajeno")
+          expect(externo.completa).toBe(true)
+          expect(externo.hash).not.toBe(antes)
+          expect(nombres((yield* snap.patchHasta(antes, externo)).files)).toEqual(["uno.txt"])
+
+          yield* escribir(dir, { "nuevo.txt": "nuevo", "uno.txt": "externo" })
+          const final = yield* snap.capturar()
+          expect(final.completa).toBe(true)
+          expect(final.hash).not.toBe(antes)
+          const cambio = yield* snap.patchHasta(antes, final)
+          expect(nombres(cambio.files)).toEqual(["nuevo.txt", "uno.txt"])
+          yield* snap.revert([cambio])
+          expect(yield* leer(dir, "uno.txt")).toBe("original")
+          expect(yield* leer(dir, "nuevo.txt")).toBeNull()
+        }),
+      (falso) =>
+        Effect.promise(async () => {
+          process.env.PATH = previo
+          await fs.rm(falso, { recursive: true, force: true })
+        }),
+    )
+  }),
+  { git: true },
+)
