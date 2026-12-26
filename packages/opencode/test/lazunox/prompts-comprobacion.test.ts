@@ -104,7 +104,17 @@ test("cada modelo recibe una sola copia de las siete reglas de comprensión, con
   expect(Token.estimate("\n" + rules.slice(5).join("\n"))).toBeLessThanOrEqual(65)
 })
 
-// Huellas de 7bac581 salvo default-compacto, revisado para cubrir límites y entradas discretas.
+test("agrupar llamadas independientes conserva el orden de dependencias y no exige herramientas inexistentes", () => {
+  for (const id of ["gpt-5", "deepseek-v4.1-flash", "mimo-v2.6-flash-free"]) {
+    const text = SystemPrompt.provider({ providerID: "test", api: { id } } as Provider.Model).join("\n")
+    expect(text).toContain("in one response")
+    expect(text).toContain("Wait for prerequisite results before dependent work")
+    expect(text).not.toContain("multi_tool_use.parallel")
+    if (id !== "gpt-5") expect(text).toContain("a verified progress update alongside independent work")
+  }
+})
+
+// Huellas de 7bac581 salvo default-compacto y gpt, revisados para agrupar trabajo independiente.
 // La prueba no necesita git ni reconstruye el resultado histórico con el código nuevo.
 test("los once textos base y la selección 1–4 coinciden con sus huellas revisadas", async () => {
   for (const [name, hash] of Object.entries(hashes)) {

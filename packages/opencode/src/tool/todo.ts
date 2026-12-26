@@ -322,13 +322,18 @@ export const TodoWriteTool = Tool.define(
 
               yield* todo.update({ sessionID: ctx.sessionID, turno, todos: final })
 
+              // Una comprobación aprobada solo añade su informe. Si heredamos un criterio, el modelo aún no ha visto la lista completa.
+              const resumir =
+                aviso === undefined &&
+                (resultados.length === 0 ||
+                  (recorteActivo("todo") &&
+                    fallos.size === 0 &&
+                    final.every((t, i) => t.verificar === params.todos[i]?.verificar)))
+
               return {
                 title: `${final.filter((x) => x.status !== "completed").length} todos`,
-                // Sin cambios respecto a lo enviado (ni aviso ni verificación): solo un resumen; si no, la lista final en JSON compacto.
                 output:
-                  (aviso === undefined && resultados.length === 0
-                    ? resumenLista(final)
-                    : JSON.stringify(final) + avanceLista(final, fallos.size > 0)) +
+                  (resumir ? resumenLista(final) : JSON.stringify(final) + avanceLista(final, fallos.size > 0)) +
                   (aviso ? `\n${aviso}` : "") +
                   informe(entrantes, resultados, final),
                 metadata: {

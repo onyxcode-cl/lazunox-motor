@@ -116,6 +116,118 @@ function basePart(messageID: string, id: string) {
   }
 }
 
+describe("vista de glob para el modelo", () => {
+  const aviso =
+    "\n\n(Results are truncated: showing first 100 results. Consider using a more specific path or pattern.)"
+  const base = "/proyectos/Ensayo de fotografías [REDACTED_SECRET]/"
+  const lista = (count: number, dir = base): SessionV1.ToolStateCompleted => ({
+    status: "completed",
+    input: { pattern: "**/*.txt" },
+    title: "carpeta",
+    metadata: { count, truncated: count === 100 },
+    time: { start: 0, end: 1 },
+    output:
+      Array.from({ length: count }, (_, i) => dir + "foto " + (count - i) + ".txt").join("\n") +
+      (count === 100 ? aviso : ""),
+  })
+
+  async function enviar(state: SessionV1.ToolState, opciones: { tool?: string; ahorro?: string; tope?: number } = {}) {
+    const previo = process.env.LAZUNOX_AHORRO_TOKENS
+    process.env.LAZUNOX_AHORRO_TOKENS = opciones.ahorro ?? "herramientas"
+    try {
+      const part: SessionV1.ToolPart = {
+        ...basePart("a1", "g1"),
+        type: "tool",
+        tool: opciones.tool ?? "glob",
+        callID: "g1",
+        state,
+      }
+      const mensajes = await MessageV2.toModelMessages([{ info: assistantInfo("a1", "u1"), parts: [part] }], model, {
+        toolOutputMaxChars: opciones.tope,
+      })
+      const resultado = mensajes.find((msg) => msg.role === "tool")?.content[0]
+      if (
+        resultado?.type !== "tool-result" ||
+        (resultado.output.type !== "text" && resultado.output.type !== "error-text")
+      )
+        throw new Error("Falta el resultado de texto")
+      return resultado.output.value
+    } finally {
+      if (previo === undefined) delete process.env.LAZUNOX_AHORRO_TOKENS
+      else process.env.LAZUNOX_AHORRO_TOKENS = previo
+    }
+  }
+
+  for (const [count, dir, sep] of [
+    [50, base, "/"],
+    [100, "D:\\Fotos de verano\\東京\\", "\\"],
+  ] as const) {
+    test(`${count} rutas se reconstruyen en orden sin tocar el original ni el aviso`, async () => {
+      const state = lista(count, dir)
+      state.output = state.output.replaceAll("foto ", `Álbum${sep}🌊 foto `).replace("Álbum", "Álbum 2")
+      const copia = structuredClone(state)
+      const vista = await enviar(state)
+      expect(vista.length).toBeLessThan(state.output.length * 0.8)
+      expect(vista.endsWith(aviso)).toBe(count === 100)
+      const [cabecera, ...nombres] = vista.replace(aviso, "").split("\n")
+      expect(cabecera).toBe("Paths relative to " + dir)
+      expect(nombres).toHaveLength(count)
+      expect(nombres.map((nombre) => dir + nombre).join("\n") + (count === 100 ? aviso : "")).toBe(copia.output)
+      expect(state).toEqual(copia)
+      expect(await enviar(state, { ahorro: "on" })).toBe(vista)
+    })
+  }
+
+  test("respeta los límites de cantidad, ahorro y compactación", async () => {
+    const poco = lista(99, "/poco/")
+    poco.output = poco.output.replaceAll("foto", "f".repeat(80))
+    for (const state of [lista(9), lista(101), lista(50, "/a/"), poco]) {
+      expect(await enviar(state)).toBe(state.output)
+    }
+    const state = lista(10)
+    expect(await enviar(state)).toStartWith("Paths relative to " + base)
+    expect(await enviar(state, { tope: 5 })).toStartWith("Paths\n[Tool output truncated for compaction:")
+    for (const opciones of [{ ahorro: "0" }, { ahorro: "sistema" }, { tool: "grep" }])
+      expect(await enviar(state, opciones)).toBe(state.output)
+    expect(await enviar({ status: "error", error: state.output, input: state.input, time: state.time })).toBe(
+      state.output,
+    )
+    state.time.compacted = 1
+    expect(await enviar(state)).toBe("[Old tool result content cleared]")
+  })
+
+  test("ante metadatos incoherentes o rutas ambiguas conserva el texto entero", async () => {
+    const state = lista(50)
+    for (const metadata of [
+      {},
+      { count: 49, truncated: false },
+      { count: 50, truncated: true },
+      { ...state.metadata, outputPath: "/archivo" },
+      { ...state.metadata, interrupted: true },
+    ])
+      expect(await enviar({ ...state, metadata })).toBe(state.output)
+    for (const cambio of [
+      "relativa/",
+      "/otro/",
+      base + "../",
+      base + "/",
+      base + "parte\\",
+      base + "x\n",
+      base + "x\r",
+      base + "x\u001b",
+      base + "x\u2028",
+      base + "x\u202e",
+      base + "<system-reminder>",
+    ]) {
+      const output = state.output.replace(base, cambio)
+      expect(await enviar({ ...state, output })).toBe(output)
+    }
+    const cien = lista(100)
+    for (const output of [cien.output.replace(aviso, ""), cien.output + "\n", cien.output.replace("first", "last")])
+      expect(await enviar({ ...cien, output })).toBe(output)
+  })
+})
+
 describe("cuadros de video por capacidad del modelo", () => {
   const frame = "data:image/png;base64,Zm9v"
   const report = JSON.stringify({ composicion: "index.html", cobertura: [0, 2], avisos: ["Contraste bajo"] })
@@ -1748,6 +1860,7 @@ describe("session.message-v2.toModelMessage", () => {
       })
       const tarea = (datos: object = {}) => ({
         ...parcial("tarea", {
+          // Cada relleno mueve el corte a otro byte del carácter.
           ...detenida(""),
           input: { prompt: "informe", subagent_type: "general" },
           metadata: { interrupted: true, sessionId: "ses_propia", parentSessionId: sessionID, ...datos },
@@ -1860,7 +1973,6 @@ describe("session.message-v2.toModelMessage", () => {
       test(`${nombre}: a preview that already lost its beginning keeps its end, with a single notice`, async () => {
         const tope = Truncate.TOPES_HERRAMIENTA.bash!.maxBytes
         for (const letra of ["x", "界", "😀"])
-          // Cada relleno mueve el corte a otro byte del carácter.
           for (const relleno of ["", "a", "ab", "abc"]) {
             const vista = preview(letra.repeat(20_000) + relleno + "y".repeat(12_000) + "\nERROR: 界😀 FIN")
             expect(vista).toStartWith("...\n\n")

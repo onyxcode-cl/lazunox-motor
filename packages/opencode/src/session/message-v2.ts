@@ -33,6 +33,7 @@ import { sql } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProviderError } from "@/provider/error"
 import { generaCuadros, REVISION_SIN_VISION } from "@/mcp/video"
+import { recorteActivo } from "@/tool/ahorro-tokens"
 import { iife } from "@/util/iife"
 import { errorMessage } from "@/util/error"
 import { isMedia } from "@/util/media"
@@ -59,6 +60,51 @@ export const SYNTHETIC_ATTACHMENT_PROMPT = "Attached media from tool result:"
 export { isMedia }
 
 const avisoOmitido = (chars: number) => `\n[Tool output truncated for compaction: omitted ${chars} chars]`
+
+/** Solo se comparte el prefijo literal de la salida ya saneada. No resolver rutas ni consultar el disco al reenviar. */
+function vistaGlob(state: SessionV1.ToolStateCompleted) {
+  const original = state.output
+  const count = state.metadata?.count
+  if (
+    !Number.isInteger(count) ||
+    count < 10 ||
+    count > 100 ||
+    state.metadata.truncated !== (count === 100) ||
+    state.metadata.outputPath !== undefined ||
+    state.metadata.interrupted ||
+    state.attachments?.length ||
+    !recorteActivo("herramientas")
+  )
+    return original
+
+  const aviso =
+    count === 100
+      ? "\n\n(Results are truncated: showing first 100 results. Consider using a more specific path or pattern.)"
+      : ""
+  if (!original.endsWith(aviso)) return original
+  const rutas = original.slice(0, original.length - aviso.length).split("\n", count + 1)
+  if (rutas.length !== count) return original
+
+  // Una sesión puede haberse creado en otro sistema. Admitir solo las rutas absolutas sin ambigüedad.
+  const primera = rutas[0]!
+  const sep = primera.startsWith("/") ? "/" : /^[A-Za-z]:\\/.test(primera) ? "\\" : undefined
+  if (!sep) return original
+  const comunes = primera.split(sep).slice(0, -1)
+  for (const ruta of rutas) {
+    if (/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}<>]/u.test(ruta) || ruta.includes(sep === "/" ? "\\" : "/"))
+      return original
+    const partes = ruta.split(sep)
+    if (partes.slice(1).some((p) => !p || p === "." || p === ".." || p.trim() !== p || p.includes(":"))) return original
+    let i = 0
+    while (i < partes.length - 1 && i < comunes.length && partes[i] === comunes[i]) i++
+    if (i < 2) return original
+    comunes.length = i
+  }
+
+  const base = comunes.join(sep) + sep
+  const vista = `Paths relative to ${base}\n${rutas.map((ruta) => ruta.slice(base.length)).join("\n")}${aviso}`
+  return original.length - vista.length >= 256 && vista.length <= original.length * 0.8 ? vista : original
+}
 
 /** Con `maxBytes`, el aviso cuenta dentro de ese tope. */
 function truncateToolOutput(text: string, maxChars?: number, maxBytes?: number) {
@@ -459,7 +505,9 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             const text = part.state.time.compacted
               ? SALIDA_ANTIGUA
               : truncateToolOutput(
-                  tarea?.resultado(part.state.output, part.state.status) ?? part.state.output,
+                  part.tool === "glob" && !part.metadata?.providerExecuted
+                    ? vistaGlob(part.state)
+                    : (tarea?.resultado(part.state.output, part.state.status) ?? part.state.output),
                   options?.toolOutputMaxChars,
                 )
             const recorte = omitidas?.get(part)

@@ -16,16 +16,16 @@
     "enabled": "aeaf6f482a8c3e5ef8f359f68be9bf52e698c27ec6897a748c1df19890f9e1e1"
   },
   "default-compacto": {
-    "base": "5ef041b0c026d97a33925f2c94e09668037d30636e92a751513851da0f0ab50a",
-    "enabled": "4c666997293692870cca4d709ee1332d0e46e2e64ffaa76460b80d5371478699"
+    "base": "c0fa94c3d0869998357ea1980150ea3b4dd2cfaf2fd12a6cbb34f9b8907fa4eb",
+    "enabled": "21b7f7744da8a3d97d9fb4786f8636990be94960867a117825a0ec3e4bdf5228"
   },
   "gemini": {
     "base": "3218be7cb22e9cc4097790baded47a5cf8ade20be56b5e7f72c2dba32de4c6a8",
     "enabled": "d00baf7c4c570f601d29b91a5e4760bcfaec491c908dced196d8cc4c1db69a10"
   },
   "gpt": {
-    "base": "cdde1c8804eac8d6e6296148ef73b7a5beab4340de0c916f14b34b834a24b76a",
-    "enabled": "5000d3e581c934344b6cde44c21d22e2fd8416ccb5dea65a3ddce792d56d0ac3"
+    "base": "4121339f4b2c51545aa0dff4a0de7f3ef628f0f4a2d85de1789105c6426112cf",
+    "enabled": "75b5908d892f20af97eae0423b3f1629f44d3e856961dda3053cc00e8164c9c4"
   },
   "gpt-astra": {
     "base": "888843cc5f8a407e1c902fbf8be3f0d0a4cde1000617fc4dd909e0352934d272",

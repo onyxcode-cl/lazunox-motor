@@ -652,29 +652,31 @@ const layer = Layer.effect(
       const ctx = yield* InstanceState.context
       const raiz = yield* Effect.promise(() => fsp.realpath(ctx.directory).catch(() => path.resolve(ctx.directory)))
       const delSistema = yield* instruction.systemPaths().pipe(Effect.orElseSucceed(() => new Set<string>()))
-      const rutas = [...new Set([...previo.instrucciones, ...nuevo.instrucciones])].slice(0, MAX_DOCUMENTOS * 2)
-      const instrucciones: Documento[] = []
-      for (const ruta of rutas) {
-        if (instrucciones.length >= MAX_DOCUMENTOS) break
-        const abs = path.resolve(ruta)
+      // El bloque anterior guarda rutas relativas al proyecto y las herramientas entregan rutas absolutas.
+      const rutas = new Set([...previo.instrucciones, ...nuevo.instrucciones].map((ruta) => path.resolve(raiz, ruta)))
+      const instrucciones = new Map<string, Documento>()
+      for (const abs of [...rutas].slice(0, MAX_DOCUMENTOS * 2)) {
+        if (instrucciones.size >= MAX_DOCUMENTOS) break
         if (delSistema.has(abs)) continue
         // Lazunox (4D): una regla por ruta se vuelve a validar HOY (sigue existiendo, dentro del proyecto, con `paths`).
         const regla = yield* instruction.regla(abs).pipe(Effect.orElseSucceed(() => undefined))
         if (regla) {
-          if (regla.contenido.trim()) instrucciones.push({ nombre: regla.nombre, contenido: regla.contenido })
+          if (regla.contenido.trim()) instrucciones.set(regla.nombre, regla)
           continue
         }
         const autentico = yield* instruction.find(path.dirname(abs)).pipe(Effect.orElseSucceed(() => undefined))
         if (autentico !== abs) continue
         const real = yield* Effect.promise(() => fsp.realpath(abs).catch(() => undefined))
-        if (!real || !real.startsWith(raiz + path.sep)) continue
+        if (!real || !real.startsWith(raiz + path.sep) || delSistema.has(real)) continue
+        const nombre = path.relative(raiz, real) || real
+        if (instrucciones.has(nombre)) continue
         const contenido = yield* Effect.promise(async () => {
           const st = await fsp.stat(real).catch(() => undefined)
           if (!st?.isFile()) return ""
           const fh = await fsp.readFile(real).catch(() => undefined)
           return fh ? fh.subarray(0, INSTRUCCION_MAX_BYTES).toString("utf-8") : ""
         })
-        if (contenido.trim()) instrucciones.push({ nombre: path.relative(raiz, real) || real, contenido })
+        if (contenido.trim()) instrucciones.set(nombre, { nombre, contenido })
       }
 
       // Ayudantes y trabajos en segundo plano vivos de ESTA sesión.
@@ -695,7 +697,7 @@ const layer = Layer.effect(
       return construirBloque({
         tareas,
         habilidades,
-        instrucciones,
+        instrucciones: [...instrucciones.values()],
         ayudantes: [...vivos.values()].slice(0, 50),
         ganchos: input.ganchos,
         descartados: input.descartados,

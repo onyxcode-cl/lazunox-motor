@@ -513,6 +513,7 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
       expect(fs.readFileSync(path.join(tmp.directory, "heredada.txt"), "utf8")).toBe("x\n")
       expect(r.output).toContain("verificación OK")
       expect(r.metadata.todos[0]!.verificar).toBe("$ echo x >> heredada.txt")
+      expect(r.output).toContain(JSON.stringify(r.metadata.todos))
       expect((yield* todos.get(sessionID))[0]!.status).toBe("completed")
     }),
   )
@@ -601,6 +602,40 @@ describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
       expect(r.output).toContain("verificación OK")
       expect(r.metadata.todos[0]!.status).toBe("completed")
       expect(yield* estados(sessionID)).toEqual(["completed"])
+    }),
+  )
+
+  it.instance(
+    "un plan largo aprobado muestra cada comprobación sin devolver la lista idéntica y respeta el ahorro desactivado",
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const tool = yield* herramienta
+      const todos = [
+        t("revisar entradas", "completed", { verificar: "$ echo entradas" }),
+        t("validar salida", "completed", { verificar: "$ echo salida" }),
+        ...Array.from({ length: 20 }, (_, i) => t("Revisar documento " + i)),
+      ]
+      const antes = process.env.LAZUNOX_AHORRO_TOKENS
+      try {
+        for (const ahorro of ["on", "0"]) {
+          process.env.LAZUNOX_AHORRO_TOKENS = ahorro
+          const sessionID = (yield* sessions.create({})).id
+          const r = yield* tool.execute({ todos }, contexto(sessionID))
+          expect(r.metadata.todos).toEqual(todos)
+          expect(r.output.match(/verificación OK/g)).toHaveLength(2)
+          expect(r.output.match(/código 0/g)).toHaveLength(2)
+          expect(r.output.indexOf("echo entradas")).toBeLessThan(r.output.indexOf("echo salida"))
+          if (ahorro === "0") expect(r.output).toContain(JSON.stringify(todos))
+          else {
+            expect(r.output).toStartWith("Lista guardada: 22 tareas")
+            expect(r.output).not.toContain("Revisar documento 19")
+            expect(r.output.length).toBeLessThan(JSON.stringify(todos).length / 2)
+          }
+        }
+      } finally {
+        if (antes === undefined) delete process.env.LAZUNOX_AHORRO_TOKENS
+        else process.env.LAZUNOX_AHORRO_TOKENS = antes
+      }
     }),
   )
 

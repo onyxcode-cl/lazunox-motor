@@ -249,19 +249,68 @@ describe("reinyección <contexto-vigente> tras compactar", () => {
         fs.mkdirSync(path.join(directory, "sub"), { recursive: true })
         fs.writeFileSync(path.join(directory, "sub", "notas.txt"), "NO-ES-INSTRUCCION")
         fs.writeFileSync(path.join(directory, "sub", "AGENTS.md"), "INSTRUCCION-LEGITIMA")
+        fs.writeFileSync(path.join(directory, "AGENTS.md"), "INSTRUCCION-DEL-SISTEMA")
+        fs.mkdirSync(path.join(directory, "alias"))
+        fs.symlinkSync(path.join(directory, "AGENTS.md"), path.join(directory, "alias", "AGENTS.md"))
         const { bloque } = yield* compactarConCarga({
           dir: directory,
           cargados: [
             path.join(fuera, "AGENTS.md"),
             path.join(directory, "enlace", "AGENTS.md"),
+            path.join(directory, "alias", "AGENTS.md"),
             path.join(directory, "sub", "notas.txt"),
             path.join(directory, "..", "..", "etc", "passwd"),
             path.join(directory, "sub", "AGENTS.md"),
           ],
         })
         expect(bloque!.text).toContain("INSTRUCCION-LEGITIMA")
-        for (const x of ["SECRETO-FUERA-DEL-PROYECTO", "NO-ES-INSTRUCCION", "root:"]) expect(bloque!.text).not.toContain(x)
+        for (const x of ["SECRETO-FUERA-DEL-PROYECTO", "NO-ES-INSTRUCCION", "INSTRUCCION-DEL-SISTEMA", "root:"])
+          expect(bloque!.text).not.toContain(x)
         fs.rmSync(fuera, { recursive: true, force: true })
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "al volver a compactar recupera las instrucciones del proyecto y evita duplicar una lectura por otra ruta",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const guia = path.join("sub", "AGENTS.md")
+        const regla = path.join(".opencode", "rules", "sub.md")
+        const alias = path.join(directory, "alias", "AGENTS.md")
+        fs.mkdirSync(path.join(directory, "sub"))
+        fs.mkdirSync(path.join(directory, ".opencode", "rules"), { recursive: true })
+        fs.mkdirSync(path.dirname(alias))
+        fs.writeFileSync(path.join(directory, guia), "GUIA-DEL-PROYECTO")
+        fs.writeFileSync(path.join(directory, regla), "---\npaths: sub/**\n---\nREGLA-ANTERIOR\n")
+        fs.symlinkSync(path.join(directory, guia), alias)
+        const primera = yield* compactarConCarga({
+          dir: directory,
+          cargados: [path.join(directory, guia), path.join(directory, regla)],
+        })
+        expect(primera.bloque?.text).toContain("REGLA-ANTERIOR")
+        expect(primera.bloque?.metadata?.lazunoxContextoVigente).toMatchObject({ instrucciones: [guia, regla] })
+
+        fs.writeFileSync(path.join(directory, regla), "---\npaths: sub/**\n---\nREGLA-ACTUAL\n")
+        const turno = yield* userMsg(primera.session.id, "Revisa otra vez el archivo")
+        yield* assistantMsg(primera.session.id, turno.id, {
+          tools: [
+            {
+              tool: "read",
+              input: { filePath: path.join(directory, "sub", "x.ts") },
+              output: "contenido",
+              metadata: { loaded: [path.join(directory, guia), alias] },
+            },
+          ],
+        })
+        const segunda = yield* compactar(primera.session.id)
+        expect(segunda.bloque?.metadata?.lazunoxContextoVigente).toMatchObject({ instrucciones: [guia, regla] })
+        const visibles = yield* MessageV2.filterCompactedEffect(primera.session.id)
+        const texto = JSON.stringify(yield* MessageV2.toModelMessagesEffect(visibles, modelo))
+        expect(texto.split("GUIA-DEL-PROYECTO")).toHaveLength(2)
+        expect(texto.split("REGLA-ACTUAL")).toHaveLength(2)
+        expect(texto).not.toContain("REGLA-ANTERIOR")
       }),
     { git: true },
   )

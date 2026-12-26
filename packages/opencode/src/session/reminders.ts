@@ -97,7 +97,7 @@ function falloDelLote(parts: readonly SessionV1.Part[]) {
 }
 
 const terminoMal = (codigo: unknown) =>
-  `terminó con código ${codigo}. Si debía pasar, corrige la causa y repítela antes de afirmar que pasó.`
+  `terminó con código ${codigo}. Identifica la causa. Si corriges el producto, repite la misma prueba con los mismos casos y resultados esperados. Si la prueba era incorrecta, justifica el cambio con el requisito y vuelve a ejecutarla.`
 
 /** Estimación acotada para llamadas sin el estado del bucle principal. */
 function avisadasAntes(messages: readonly SessionV1.WithParts[], userID: MessageID): ReadonlySet<string> {

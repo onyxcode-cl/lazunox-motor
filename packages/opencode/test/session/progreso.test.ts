@@ -261,6 +261,8 @@ describe("pruebas observadas en el turno", () => {
     const t = turno([[comando(1)]], false)
     const modelo = SessionReminders.recordarComprobacion(t.mensajes, t.user.id)
     expect(JSON.stringify(modelo)).toContain("terminó con código 1")
+    expect(JSON.stringify(modelo)).toContain("los mismos casos y resultados esperados")
+    expect(JSON.stringify(modelo)).toContain("justifica el cambio con el requisito")
     expect(JSON.stringify(t.mensajes)).not.toContain("terminó con código 1")
     for (const p of [
       comando(0),
