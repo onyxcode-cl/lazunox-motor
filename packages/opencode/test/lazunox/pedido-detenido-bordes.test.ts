@@ -83,6 +83,31 @@ describe("retomar lo detenido", () => {
     }),
   )
 
+  it.instance("al copiar antes de guardarse la parada, la orden sigue en el historial pero no se envía al modelo", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "Mantén DATO-PREVIO.")
+      const a = yield* x.enMarcha(id, A)
+      yield* retrasarParada(x)
+      const parar = yield* x.prompt.cancel(id).pipe(Effect.forkChild)
+      yield* Fiber.await(a.fibra)
+      expect(yield* x.parada(id)).toBeUndefined()
+      const copia = (yield* x.sessions.fork({ sessionID: id })).id
+      yield* Fiber.join(parar)
+      yield* pollWithTimeout(x.parada(id), "la parada no llegó a guardarse", "15 seconds")
+      yield* x.llm.reset
+      yield* x.hecho(id, B)
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      yield* x.hecho(copia, B)
+      // El historial que lee la persona conserva el pedido en las dos conversaciones.
+      for (const sesion of [id, copia]) expect(yield* mensaje(x, sesion, A)).toBeDefined()
+      const enviado = yield* ultimo(x)
+      expect(enviado).toContain("ORDEN-BETA")
+      expect(enviado).toContain("DATO-PREVIO")
+      expect(enviado).not.toContain("ORDEN-ALFA")
+    }),
+  )
 
   it.instance("vale aunque la parada se anote más tarde", () =>
     Effect.gen(function* () {

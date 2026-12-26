@@ -41,7 +41,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
-import { Effect, Layer, Option, Context, Schema, Types } from "effect"
+import { Effect, Layer, Option, Context, Schema, Scope, Types } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -426,7 +426,10 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
 
 export type NotFound = NotFoundError
 
+type PrepararCopia = (sessionID: SessionID) => Effect.Effect<void>
+
 export interface Interface {
+  readonly antesDeCopiar: (preparar: PrepararCopia) => Effect.Effect<void, never, Scope.Scope>
   readonly list: (input?: ListInput) => Effect.Effect<Info[]>
   readonly listGlobal: (input?: GlobalListInput) => Effect.Effect<GlobalInfo[]>
   readonly create: (input?: {
@@ -522,6 +525,14 @@ const layer: Layer.Layer<
     const snapshot = yield* Snapshot.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
+
+    // La sesión no depende del servicio de prompts. Cada instancia registra solo sus propias paradas.
+    const preparadores = new Set<PrepararCopia>()
+    const antesDeCopiar = (preparar: PrepararCopia) =>
+      Effect.acquireRelease(
+        Effect.sync(() => preparadores.add(preparar)),
+        () => Effect.sync(() => preparadores.delete(preparar)),
+      ).pipe(Effect.asVoid)
 
     const createNext = Effect.fn("Session.createNext")(function* (input: {
       id?: SessionID
@@ -728,6 +739,8 @@ const layer: Layer.Layer<
     }) {
       const ctx = yield* InstanceState.context
       const original = yield* get(input.sessionID)
+      // La copia tendrá otro ID. Una parada que termine de guardarse luego solo afectaría a la original.
+      for (const preparar of preparadores) yield* preparar(input.sessionID)
       const hija = input.hija
       const title = hija?.title ?? getForkedTitle(original.title)
       const session = yield* createNext({
@@ -977,6 +990,7 @@ const layer: Layer.Layer<
       list,
       listGlobal,
       create,
+      antesDeCopiar,
       fork,
       touch,
       get,

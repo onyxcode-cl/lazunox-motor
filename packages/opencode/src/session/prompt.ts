@@ -283,6 +283,23 @@ const layer = Layer.effect(
         Effect.catchCause((cause) => Effect.logWarning("no se pudieron ajustar las copias de un pedido", { cause })),
       )
 
+    // Copiar o resumir manualmente no escribe un pedido nuevo. También aquí se respetan las
+    // paradas pendientes y los mensajes borrados que antes autorizaban reanudar una tarea.
+    const prepararHistorial = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const cambios = yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const previos = yield* detenidos.deshacerRetomados(sessionID)
+              return previos.concat(yield* aplicarParadas(sessionID))
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+      if (cambios.length) yield* ajustarCopias(cambios)
+    })
+    yield* sessions.antesDeCopiar(prepararHistorial)
+
     /** Guarda la parada por su cuenta y con insistencia: no puede fallar para quien detiene. Mientras falte, los avisos esperan. */
     const guardarParada = (marca: Parada.Marca) =>
       db
@@ -2371,14 +2388,9 @@ const layer = Layer.effect(
     ) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
       "SessionPrompt.run",
     )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false, leidos = ComprobacionCambio.leidos(), previos = 0) {
-        // Compactar a mano no pasa por la escritura de un pedido. Al obtener el turno, ocultar
-        // lo detenido antes de leer el historial aunque siga pendiente el reintento de guardado.
-        if (enCurso.porAnotar(sessionID) !== undefined) {
-          const cambios = yield* db
-            .transaction(() => aplicarParadas(sessionID), { behavior: "immediate" })
-            .pipe(Effect.orDie)
-          if (cambios.length) yield* ajustarCopias(cambios)
-        }
+        // Una parada pudo llegar mientras se esperaba el turno. La vía habitual ya revisó
+        // las reanudaciones al guardar el pedido y no vuelve a recorrer las partes.
+        if (enCurso.porAnotar(sessionID) !== undefined) yield* prepararHistorial(sessionID)
         const ctx = yield* InstanceState.context
         // La fecha y las referencias se fijan al primer paso del turno, por modelo. El listado de la carpeta se lee una vez por turno.
         // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.
@@ -2927,7 +2939,11 @@ const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
+      return yield* state.ensureRunning(
+        input.sessionID,
+        lastAssistant(input.sessionID),
+        prepararHistorial(input.sessionID).pipe(Effect.andThen(runLoop(input.sessionID))),
+      )
     })
 
     const shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError> = Effect.fn(
