@@ -7,6 +7,9 @@
  * Lo que no encaje entero no es una orden: el modelo lo lee con el aviso y decide. Por eso no hay listas de negaciones, tiempos pasados ni
  * preguntas: «la tarea sigue» no encaja porque nada con contenido puede ir delante del verbo, y «sigue con el informe» porque el complemento
  * no señala a lo detenido.
+ *
+ * Cuanto más dice el verbo por sí solo que se vuelve a lo de antes («retoma»), menos se exige al complemento. «Vuelve a», «haz», «quiero» o
+ * «puedes» sirven para cualquier cosa, así que con ellos lo detenido tiene que ir nombrado (`DETENIDO`).
  */
 
 const o = (...formas: string[]) => `(?:${formas.join("|")})`
@@ -25,8 +28,9 @@ const NOMBRE = o(
   "petici[oó]n",
   "instrucci[oó]n",
 )
-const PARTICIPIO = o("detenid[oa]", "parad[oa]", "cancelad[oa]", "interrumpid[oa]", "pausad[oa]", "pendiente")
-const DETUVE = o(
+const PARADO = o("detenid[oa]", "parad[oa]", "cancelad[oa]", "interrumpid[oa]", "pausad[oa]")
+const PARTICIPIO = o(PARADO, "pendiente")
+const PARE = o(
   "detuve",
   "par[eé]",
   "cancel[eé]",
@@ -36,54 +40,139 @@ const DETUVE = o(
   "anul[eé]",
   "suspend[ií]",
   "fren[eé]",
-  "dej[eé]",
 )
+const DETUVE = o(PARE, "dej[eé]")
 const A_MEDIAS = o("a medias", "pendiente", "sin terminar", "en pausa")
-const RELATIVO =
+const PEDI = "(?:ped[ií]|encargu[eé]|mand[eé]|di|hab[ií]a (?:pedido|encargado|mandado|dado))"
+/** Dice que la persona lo detuvo, o que quedó a medias. */
+const QUE_PARE =
   "que " +
   o(
-    `(?:yo )?(?:te )?${DETUVE}` + quiza(o("antes", "reci[eé]n", "sin querer", "por error", A_MEDIAS)),
-    "te (?:ped[ií]|encargu[eé]|mand[eé]|di|hab[ií]a (?:pedido|encargado|mandado|dado))" + quiza("antes"),
-    "(?:he|hab[ií]a) (?:detenido|parado|cancelado|cortado|interrumpido|pausado|anulado|dejado)" + quiza(A_MEDIAS),
+    `(?:yo )?(?:te )?${PARE}` + quiza(o("antes", "reci[eé]n", "sin querer", "por error", A_MEDIAS)),
+    `te ${PEDI} antes de (?:detener|parar|cancelar|cortar|interrumpir)(?:te|l[oa])`,
+    "(?:he|hab[ií]a) (?:detenido|parado|cancelado|cortado|interrumpido|pausado|anulado)" + quiza(A_MEDIAS),
     "acabo de (?:detener|parar|cancelar|cortar|interrumpir|pausar|anular)",
-    "(?:detuvimos|dejamos)" + quiza(A_MEDIAS),
-    "(?:t[uú] )?(?:estabas|ibas|ven[ií]as)" + quiza("haciendo"),
-    "estaban? haciendo",
-    "dejaste" + quiza(A_MEDIAS),
-    "qued[oó] " + A_MEDIAS,
+    "detuvimos" + quiza(A_MEDIAS),
+    "(?:dej[eé]|dejaste|dejamos|qued[oó]) " + A_MEDIAS,
     "se (?:detuvo|cort[oó]|interrumpi[oó]|par[oó])",
   )
-const TAREA =
-  "(?:(?:el|la|mi|tu|es[ea]|est[ea]|aquel|aquella) )?(?:(?:[uú]ltim[oa]|mism[oa]) )?" +
-  NOMBRE +
-  quiza(o("anterior", "previ[oa]", "de antes", PARTICIPIO)) +
-  quiza(RELATIVO)
-const ESO = o(
-  "(?:eso|esto|ello|aquello)" + quiza(RELATIVO),
-  `lo ${o("mismo", "anterior", "de antes", PARTICIPIO, RELATIVO)}`,
+const QUE_HACIAS =
+  "que " + o("(?:t[uú] )?(?:estabas|ibas|ven[ií]as)" + quiza("haciendo"), "est[aá]bamos" + quiza("haciendo"))
+const RELATIVO = o(
+  QUE_PARE,
+  QUE_HACIAS,
+  "que estaban? haciendo",
+  `que te ${PEDI}` + quiza("antes"),
+  "que (?:yo )?(?:te )?dej[eé]" + quiza(o("antes", "reci[eé]n")),
+  "que (?:he|hab[ií]a) dejado" + quiza(A_MEDIAS),
+  "que (?:dejamos|dejaste)",
 )
-const COSA = o(TAREA, ESO)
+const EL = "(?:(?:el|la|mi|tu|es[ea]|est[ea]|aquel|aquella) )?"
+const nombrada = (que: string) => `${EL}(?:(?:[uú]ltim[oa]|mism[oa]) )?${NOMBRE} ${que}`
+const DETUVE_EN = "(?:stopped|paused|cancell?ed|interrupted)"
+const TAREA_EN = "(?:task|request|work|job)"
+
+/**
+ * Cada manera de nombrar algo se cambia por una letra antes de mirar la orden: así la gramática de las órdenes es corta y rápida. El texto ya
+ * está en minúsculas, de modo que una mayúscula solo puede ser una de estas. De arriba abajo, de lo más concreto a lo más vago.
+ */
+const NOMBRES = {
+  // «Lo que detuve», «eso que dejé a medias».
+  P: o(`lo ${o(PARADO, QUE_PARE)}`, `(?:eso|esto|aquello) ${QUE_PARE}`),
+  // «La tarea que detuve», «el trabajo cancelado».
+  Q: nombrada(o(PARADO + quiza(RELATIVO), QUE_PARE)),
+  // «Lo que estabas haciendo».
+  H: o(`(?:lo|eso|esto|aquello) ${QUE_HACIAS}`, nombrada(QUE_HACIAS)),
+  // «Lo que estaba haciendo»: usted, o la propia persona.
+  U: o("(?:lo|eso|esto|aquello) que estaban? haciendo", nombrada("que estaban? haciendo")),
+  // Lo demás que puede señalar a lo detenido, según el verbo.
+  O: o(
+    `(?:eso|esto|ello|aquello) ${RELATIVO}`,
+    `lo ${o("mismo", "anterior", "de antes", "pendiente", RELATIVO)}`,
+    nombrada(o(o("anterior", "previ[oa]", "de antes", "pendiente") + quiza(RELATIVO), RELATIVO)),
+  ),
+  E: "eso",
+  L: "ello",
+  T: `(?:el|la|es[ea]) ${NOMBRE}`,
+  V: o("esto", "aquello", `${EL}(?:(?:[uú]ltim[oa]|mism[oa]) )?${NOMBRE}`),
+  // En inglés.
+  X: o(
+    `what i (?:just )?${DETUVE_EN}`,
+    `(?:the|my|that|this|your) ${DETUVE_EN} ${TAREA_EN}`,
+    `(?:the|my|that|this|your) (?:(?:last|same|previous) )?${TAREA_EN} (?:that |which )?i (?:just )?${DETUVE_EN}`,
+  ),
+  Y: o(
+    "what (?:you|we) were (?:doing|working on)",
+    `(?:the|my|that|this|your) (?:(?:last|same|previous) )?${TAREA_EN} (?:that |which )?(?:you|we) were (?:doing|working on)`,
+  ),
+  Z: o(
+    `(?:the|my|that|this|your) (?:(?:last|same|previous) )?${TAREA_EN}` +
+      quiza("(?:that |which )?i (?:asked for|gave you)"),
+    "that",
+    "this",
+  ),
+  I: "it",
+}
+const NOMBRAR = new RegExp(
+  `(?<=^| )(?:${Object.entries(NOMBRES)
+    .map(([letra, forma]) => `(?<${letra}>${forma})`)
+    .join("|")})(?= |$)`,
+  "gu",
+)
+const nombrar = (dicho: string) =>
+  dicho.replace(NOMBRAR, (...a) => {
+    const grupos: Record<string, string | undefined> = a.at(-1)
+    return Object.keys(grupos).find((letra) => grupos[letra] !== undefined)!
+  })
+
+const COSA = "[PQHUOELTV]"
+/** Lo que la persona detuvo, dicho así. */
+const PARADA = "[PQ]"
+/** Lo detenido o lo que se estaba haciendo. No vale «lo anterior» ni «lo que te pedí»: pueden ser algo previo a lo detenido. */
+const DETENIDO = "[PQH]"
+const COSA_EN = "[XYZI]"
+const DETENIDO_EN = "[XY]"
 const DONDE = o(
-  "(?:desde |en |de )?donde (?:(?:te )?quedaste|(?:nos )?quedamos|ibas|estabas|(?:l[oa] )?(?:dejaste|dejamos))",
-  `desde (?:ah[ií]|donde (?:qued[oó]|(?:l[oa] )?${DETUVE}|se (?:detuvo|cort[oó]|interrumpi[oó]|par[oó])))`,
-  "en lo que (?:estabas|ibas)" + quiza("haciendo"),
+  "(?:desde |en |de )?donde (?:(?:te )?quedaste|(?:nos )?quedamos|ibas|estabas|est[aá]bamos|(?:l[oa] )?(?:dejaste|dejamos))",
+  `desde (?:ah[ií]|donde (?:qued[oó]|(?:l[oa] |te )?${DETUVE}|se (?:detuvo|cort[oó]|interrumpi[oó]|par[oó])))`,
+  "en H",
 )
 const CON = o(`(?:adelante )?con ${COSA}` + quiza(DONDE), "adelante", DONDE)
-const TRABAJANDO = o("trabajando", "haci[eé]ndolo", `haciendo ${ESO}`) + quiza(`en ${COSA}`)
+const TRABAJANDO = o("trabajando", "haci[eé]ndolo", `haciendo ${COSA}`) + quiza(`en ${COSA}`)
 
-const DETUVE_EN = "(?:stopped|paused|cancell?ed|interrupted)"
-const COSA_EN = o(
-  "it",
-  "that",
-  "this",
-  `what (?:you were doing|i ${DETUVE_EN})`,
-  `(?:the|my|that|this|your) (?:(?:previous|last|same|${DETUVE_EN}) )?(?:task|request|work|job)` +
-    quiza(`(?:that |which )?(?:i (?:just )?${DETUVE_EN}|i (?:asked for|gave you)|you were (?:doing|working on))`),
-)
 const DONDE_EN = "(?:from there|(?:from )?where (?:you|we) (?:left|stopped)(?: off)?)"
 
 const POR_FAVOR = o("por ?favor", "porfa(?:vor|vorcito|s)?", "porfis", "please")
-const E = `(?:(?: ,)? ${POR_FAVOR}(?: ,)?)? `
+const E = `(?:(?: ,)? ${POR_FAVOR}(?: ,)?| al ?tiro)? `
+
+const OTRA = o("de nuevo", "otra vez", "nuevamente")
+const PONER = o("con [PQHELT]", "a trabajar en [PQHEL]")
+/** Adónde se vuelve. «Vuelve a la versión anterior», «vuelve a eso» o «vuelve a empezar» pueden pedir deshacer o repetir. */
+const ADONDE = o(
+  "al? [PQH]",
+  "a L",
+  "con [PQHE]",
+  "(?:a )?donde (?:(?:te )?quedaste|(?:nos )?quedamos|l[oa] (?:dejaste|dejamos))",
+)
+/** Lo que se puede volver a hacer con lo detenido. */
+const HACER = o(
+  `(?:hacer|lanzar|ejecutar|correr|activar|iniciar|empezar|comenzar|arrancar|retomar|reanudar|continuar|trabajar en|(?:continuar|seguir|proseguir) con) ${DETENIDO}`,
+  "(?:retomar|reanudar)l[oa]",
+)
+/** Seguir con lo detenido, en infinitivo, detrás de «quiero» o «puedes»: a secas podría ser seguir hablando. */
+const SEGUIR = o(
+  `(?:retomar|reanudar) ${COSA}`,
+  "(?:retomar|reanudar)l[oa]",
+  `(?:continuar|reactivar|(?:continuar|seguir|proseguir) con) ${DETENIDO}`,
+  `(?:continuar|seguir|proseguir) ${DONDE}`,
+  `volver ${ADONDE}`,
+)
+const SEGUIR_EN = o(
+  `(?:resume|continue(?: with)?|(?:carry on|go on|keep going|proceed) with|(?:go back|get back|return) to|(?:keep|continue) working on) ${DETENIDO_EN}`,
+  `get back to I|(?:go|get) back to working on ${DETENIDO_EN}`,
+)
+
+const Y_TERMINALA = "(?: y (?:term[ií]nal[oa]|ac[aá]bal[oa]|compl[eé]tal[oa]))?"
 
 /** Formas que solo pueden ser una orden, o que con ese complemento se leen como una. */
 const CLARAS = [
@@ -93,7 +182,7 @@ const CLARAS = [
   `(?:sigan?|prosigan?|continúe|contin[uú]en|continuá|seguid|proseguid|continuad|sigamos|prosigamos|continuemos|seguir|proseguir|continuar)(?:${E}${o(CON, COSA, TRABAJANDO)})?`,
   // «Seguí» es también «yo seguí».
   `(?:pro)?segu[ií](?:${E}${DONDE})?`,
-  `(?:retom|reanud)(?:a|á|e|en|ad|emos|ar)(?:${E}${o(COSA + quiza(DONDE), CON)})?`,
+  `(?:retom|reanud)(?:a|á|e|en|ad|emos|ar)(?:${E}${o(COSA + quiza(DONDE), CON)})?${Y_TERMINALA}`,
   // Con el pronombre pegado detrás solo puede ser una orden, aunque lo detenido se nombre antes.
   `(?:${COSA}(?: ,)? )?${o(
     "(?:contin[uú]|ret[oó]m|rean[uú]d)(?:[aáe]|en)l[oa]",
@@ -101,13 +190,46 @@ const CLARAS = [
     "s[ií]g(?:ue|a|an)l[oa]",
   )}(?:${E}${DONDE})?`,
   "s[ií]guele",
-  `(?:quiero|necesito|te pido) que (?:l[oa] )?(?:siga[sn]?|prosiga[sn]?|contin[uú]e[sn]?|retome[sn]?|reanude[sn]?)(?: ${o(CON, COSA, TRABAJANDO)})?`,
+  "(?:sigue|prosigue|contin[uú]a) (?:t[uú]|vos)",
+  // Volver. El pronombre dice a quién se le habla: «vuelve a ponerte» es una orden y «vuelve a ponerse» habla de otro.
+  `(?:vuelve|volv[eé]|regres[aá]|volver|regresar)(?:${E}${o(ADONDE, `a ponerte ${PONER}`)})${Y_TERMINALA}`,
+  `(?:vuelvan?|regresen?)(?:${E}${o(ADONDE, "al? U", "con U", `a ponerse ${PONER}`)})${Y_TERMINALA}`,
+  `(?:volvamos|regresemos)(?:${E}${o(ADONDE, `a ponernos ${PONER}`)})${Y_TERMINALA}`,
+  `volved(?:${E}${o(ADONDE, `a poneros ${PONER}`)})${Y_TERMINALA}`,
+  `(?:volv[eé]|vuelvan?|volvamos|volved|volver)${E}a ${HACER}`,
+  `(?:ponte|ponete|p[oó]nga(?:n)?se|pong[aá]monos|poneos)${E}${o(
+    `${OTRA} ${PONER}`,
+    "(?:con|a trabajar en) [PQHE]" + quiza(OTRA),
+  )}`,
+  // Hacer lo detenido. «Termina la tarea que detuve» puede pedir que acabe de una vez, así que solo vale «lo que».
+  `(?:haz|hacé|hagan?|hagamos|haced|hacer)${E}${PARADA}`,
+  `ejecut(?:á|en|emos|ad|ar)${E}${PARADA}`,
+  `reactiv(?:a|á|e|en|emos|ad|ar)${E}${PARADA}`,
+  `(?:termin|acab|complet)(?:a|á|en|emos|ad|ar)${E}P`,
+  `${PARADA}(?: ,)? (?:hazl[oa]|hacel[oa]|h[aá]ganl[oa]|h[aá]gal[oa]|react[ií]v[ae]n?l[oa])`,
+  // Deseo y permiso.
+  `(?:quiero|necesito|quisiera|querr[ií]a|me gustar[ií]a) ${SEGUIR}`,
+  `(?:quiero|necesito|(?:te|les?) pido) que ${o(
+    `(?:vuelvas|regreses) ${o(ADONDE, `a ponerte ${PONER}`, `a ${HACER}`)}`,
+    `(?:vuelvan?|regresen?) ${o(ADONDE, `a ponerse ${PONER}`, `a ${HACER}`)}`,
+    `(?:te pongas|se pongan?) (?:${OTRA} )?${PONER}`,
+    `(?:haga[sn]?|ejecute[sn]?|reactive[sn]?) ${PARADA}`,
+    `(?:termine[sn]?|acabe[sn]?|complete[sn]?) P`,
+  )}`,
+  `(?:puedes|pod[eé]s|pod[eé]is) ${SEGUIR}`,
+  `(?:ya|ahora s[ií]) (?:puedes|pod[eé]s|pod[eé]is) ${o("continuar", "seguir", "proseguir", SEGUIR)}`,
+  `(?:quiero|necesito|(?:te|les?) pido) que (?:l[oa] )?(?:siga[sn]?|prosiga[sn]?|contin[uú]e[sn]?|retome[sn]?|reanude[sn]?)(?: ${o(CON, COSA, TRABAJANDO)})?`,
   `(?:lets )?(?:continue|carry on|go on|keep going)(?: (?:with )?${COSA_EN})?(?: ${DONDE_EN})?`,
   `(?:lets )?keep working(?: on ${COSA_EN})?`,
   // «Resume», sin más, en español pide un resumen.
   `(?:lets )?resume ${o(COSA_EN, DONDE_EN)}`,
-  `(?:lets )?pick (?:it )?(?:back )?up ${DONDE_EN}`,
-  `i (?:want|need) you to (?:continue|carry on|go on|keep going|resume)(?: (?:with )?${COSA_EN})?(?: ${DONDE_EN})?`,
+  `(?:lets )?pick (?:I )?(?:back )?up ${DONDE_EN}`,
+  `(?:lets )?${SEGUIR_EN}`,
+  `(?:lets )?(?:finish|complete|do) X`,
+  `i (?:want|need|would like) (?:you )?to ${SEGUIR_EN}`,
+  `i (?:want|need|would like) you to (?:finish|complete|do) X`,
+  `you (?:can|may) (?:now )?${o("continue", "resume", "carry on", "go on", "keep going", SEGUIR_EN)}`,
+  `i (?:want|need|would like) you to (?:continue|carry on|go on|keep going|resume)(?: (?:with )?${COSA_EN})?(?: ${DONDE_EN})?`,
 ]
 
 /** Formas que también pueden contar algo: «continúa la tarea», «sigue trabajando», «seguí con eso». Valen si el mensaje trae `SENAL`. */
@@ -115,6 +237,10 @@ const DOBLES = [
   `(?:contin[uú]a|continue)${E}${COSA}`,
   `(?:sigue|prosigue|contin[uú]a|continue)${E}${TRABAJANDO}`,
   `(?:pro)?segu[ií]${E}${o(CON, TRABAJANDO)}`,
+  // «Vuelve a ejecutar lo que detuve» es también la queja de quien ve que se repite.
+  `(?:vuelve|regresa)${E}a ${HACER}`,
+  `ejecut[ae]${E}${PARADA}`,
+  `(?:termine|acabe|complete)${E}P`,
 ]
 
 const PUES = "(?:pues|pos?|poh)"
@@ -134,6 +260,7 @@ const PEGADAS = o(
   "go ahead(?: and)?",
   POR_FAVOR,
 )
+const SIN_QUERER = "(?:(?:l[oa]|te) detuve (?:sin querer|por error)|i stopped (?:I|you) by (?:mistake|accident))"
 /** Sin una pausa detrás dirían otra cosa: «si sigue…» es una condición, y «ya sigue», «oye sigue» o «Claude sigue» cuentan algo. */
 const SUELTAS = o(
   "si",
@@ -156,7 +283,7 @@ const SUELTAS = o(
   "me arrepent[ií]",
   "cambi[eé] de (?:opini[oó]n|idea)",
   "fue (?:un error|sin querer)",
-  "l[oa] detuve (?:sin querer|por error)",
+  SIN_QUERER,
   "thanks",
   "sorry",
   "alright",
@@ -175,14 +302,11 @@ const COLETILLA = o(
   POR_FAVOR,
 )
 /** Tras una pausa, lo que confirma la orden. Un «perdón» o un «me arrepentí» detrás la pondrían en duda. */
-const DESPUES = o("sí", "ok", "okey", "okay", "dale", "vale", "adelante", "yes", LLAMADO, COLETILLA)
+const DESPUES = o("sí", "ok", "okey", "okay", "dale", "vale", "adelante", "yes", LLAMADO, SIN_QUERER, COLETILLA)
 
 const mensaje = (ordenes: readonly string[]) => {
   const orden = `${o(...ordenes)}(?: nom[aá]s| no m[aá]s)?(?: ${COLETILLA})*`
-  return new RegExp(
-    `^(?:, )?(?:${PEGADAS}(?: ,)? |${SUELTAS} , )*${orden}(?: ,(?: ${DESPUES} ,)* ${orden})*(?: , ${DESPUES})*(?: ,)?$`,
-    "u",
-  )
+  return new RegExp(`^(?:, )?(?:${PEGADAS}(?: ,)? |${SUELTAS} , )*(?:${orden}(?: , ${DESPUES})*(?: , | ,$|$))+$`, "u")
 }
 
 const CLARO = mensaje(CLARAS)
@@ -202,19 +326,21 @@ export function pideRetomar(texto: string) {
     .toLowerCase()
     .replace(GESTOS, " ")
     .replace(/\blet['’]s\b/g, "lets")
+    .replace(/\bi['’]d\b/g, "i would")
   if (AJENO.test(llano)) return false
   const dicho = llano
     .replace(/\s*[.,!¡…\n\r][\s.,!¡…]*/g, " , ")
     .replace(/\s+/g, " ")
     .trim()
-  return CLARO.test(dicho) || (SENAL.test(dicho) && CON_SENAL.test(dicho))
+  const orden = nombrar(dicho)
+  return CLARO.test(orden) || (SENAL.test(orden) && CON_SENAL.test(orden))
 }
 
 /**
  * Una orden de seguir que dice que es lo detenido («retoma», «continúa con lo que detuve»). Vale aunque se haya hablado de otra cosa después; un
- * «continúa» a secas, entonces, es seguir con eso otro. Solo tiene sentido para lo que `pideRetomar` acepta.
+ * «continúa» a secas, o un «volvamos a lo que estábamos haciendo», entonces, es seguir con eso otro. Solo tiene sentido para lo que `pideRetomar` acepta.
  */
 export const senalaLoDetenido = (texto: string) =>
-  /ret[oó]m|rean[uú]d|resume|detuv|det[ei]n|par[eéa]|cancel|cort[eéaó]|interr[uú]mp|paus|anul|suspend|fren[eé]|stopped/iu.test(
+  /ret[oó]m|rean[uú]d|react[ií]v|resume|detuv|det[ei]n|par[eéa]|cancel|cort[eéaó]|interr[uú]mp|paus|anul|suspend|fren[eé]|stopped/iu.test(
     texto.normalize("NFC"),
   )

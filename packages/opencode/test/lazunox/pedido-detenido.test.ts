@@ -320,6 +320,68 @@ describe("qué mensaje retoma lo detenido", () => {
       "pick up where you left off",
       "Let's continue",
     ],
+    "volver y ponerse": [
+      "Vuelve a ponerte con lo que detuve",
+      "vuelve a la tarea que detuve",
+      "Vuelve a la tarea que detuve y termínala",
+      "Volvamos a lo que estábamos haciendo",
+      "Vuelve con eso",
+      "Vuelve al trabajo que paré, por favor",
+      "Vuelve a donde te quedaste",
+      "Volvé a ponerte con la tarea que detuve",
+      "Vuelva a ponerse con lo que detuve",
+      "Vuelva a lo que estaba haciendo",
+      "Vuelvan a ponerse con la tarea detenida",
+      "Volvamos a ponernos con lo que detuve",
+      "Regresa a la tarea que cancelé",
+      "Volvamos a hacer lo que detuve",
+      "Vuelve a ejecutar lo que detuve, por favor",
+      "Ponte de nuevo con la tarea",
+      "Ponte otra vez con lo que detuve",
+      "Póngase de nuevo con lo que interrumpí",
+      "Ponte a trabajar en lo que detuve",
+    ],
+    "deseo y permiso": [
+      "Quiero retomar la tarea que detuve",
+      "quiero retomarla",
+      "Necesito continuar con lo que detuve",
+      "Quiero volver a la tarea que detuve",
+      "Me gustaría seguir con lo que estabas haciendo",
+      "Quiero que vuelvas a ponerte con lo que detuve",
+      "Quiero que hagas lo que detuve",
+      "Le pido que continúe con la tarea que detuve",
+      "Ya puedes continuar con lo que detuve",
+      "ya puedes seguir",
+      "Puedes seguir con la tarea que detuve",
+      "Podés retomar lo que paré",
+    ],
+    "hacer o terminar lo detenido": [
+      "Termina lo que detuve",
+      "Acaba lo que quedó a medias",
+      "Terminá lo que detuve",
+      "Terminen lo que detuve",
+      "Haz lo que te detuve",
+      "Haz lo que te había pedido antes de detenerte",
+      "Haga la tarea que detuve",
+      "Hagan el trabajo cancelado",
+      "Reactiva la tarea que detuve",
+      "Lo que detuve, hazlo",
+      "Continúa, la detuve sin querer",
+    ],
+    "las mismas formas en inglés": [
+      "Go back to what you were doing",
+      "Get back to the task I stopped",
+      "Let's get back to what we were doing",
+      "Get back to it",
+      "I want to resume the task I stopped",
+      "I'd like you to go back to the task I stopped",
+      "You can continue now",
+      "You can go on with what I stopped",
+      "Finish what I stopped",
+      "Do the task I cancelled",
+      "Proceed with the task I stopped",
+      "I stopped it by mistake, continue",
+    ],
   }
   const NO: Record<string, string[]> = {
     "indicativo: cuenta que algo sigue": [
@@ -442,6 +504,115 @@ describe("qué mensaje retoma lo detenido", () => {
       "Termina la tarea que detuve",
       "Continue the story",
     ],
+    "volver a otra cosa": [
+      "Vuelve a empezar",
+      "Vuelve a hacerlo todo",
+      "Vuelve a hacerlo",
+      "Vuelve a intentarlo",
+      "Vuelve atrás",
+      "Vuelve",
+      "Vuelve a la versión anterior",
+      "Vuelve a la tarea anterior",
+      "Vuelve a lo anterior",
+      "Vuelve a lo de antes",
+      "Vuelve a eso",
+      "Vuelve a lo que dejé",
+      "Volvamos a lo que teníamos",
+      "Volvamos a donde estábamos",
+      "Vuelve a ponerlo",
+      "Vuelve a poner lo que quité",
+      "Vuelve a ponerte con el informe",
+      "Ponte con el informe",
+      "Ponte con la tarea nueva",
+      "Go back",
+      "Go back to the previous version",
+      "Go back to the previous task",
+      "Go back to that",
+      "Get back to work",
+      "Start over",
+    ],
+    "quien vuelve es otro, o es una queja": [
+      "La tarea vuelve a ponerse con lo que detuve",
+      "El proceso vuelve a ponerse con lo que detuve",
+      "La tarea que detuve vuelve a empezar",
+      "La tarea que detuve vuelve",
+      "Vuelve a ponerse con lo que detuve",
+      "Vuelve a ejecutar lo que detuve",
+      "Vuelve a hacer lo que detuve",
+      "Otra vez vuelve a la tarea que detuve",
+      "Ya vuelve a la tarea que detuve",
+      "Sigue otra vez con lo que detuve",
+      "Sigue nomás con lo que detuve",
+      "Vuelve a lo que detuve y no quiero",
+      "Hace lo que detuve",
+      "Ejecuta lo que detuve",
+      "Puede seguir con la tarea que detuve",
+      "It goes back to what I stopped",
+      "The agent can continue the task I stopped",
+    ],
+    "volver, ponerse, querer y poder: negación, pregunta, condición, pasado y cita": [
+      "No vuelvas a la tarea que detuve",
+      "No vuelvas a ponerte con lo que detuve",
+      "No te pongas con lo que detuve",
+      "No quiero retomar la tarea que detuve",
+      "No puedes seguir con lo que detuve",
+      "Ya no puedes seguir con lo que detuve",
+      "No termines lo que detuve",
+      "No hagas lo que detuve",
+      "Nunca vuelvas a hacer lo que detuve",
+      "You can not continue",
+      "You can't continue the task I stopped",
+      "Do not go back to what I stopped",
+      "¿Vuelves a ponerte con lo que detuve?",
+      "¿Puedes seguir con lo que detuve?",
+      "Can you resume the task I stopped",
+      "Por qué vuelve a la tarea que detuve",
+      "Cuándo puedes seguir con lo que detuve",
+      "Puedo retomar la tarea que detuve",
+      "Si vuelves a la tarea que detuve",
+      "si puedes seguir con lo que detuve",
+      "Si vuelve a ponerse con lo que detuve, avísame",
+      "If you go back to what I stopped",
+      "Volvió a la tarea que detuve",
+      "Volví a la tarea que detuve",
+      "Volviste a ponerte con lo que detuve",
+      "Quería retomar la tarea que detuve",
+      "Terminé lo que detuve",
+      "Hice lo que detuve",
+      "Me puse de nuevo con lo que detuve",
+      "I went back to what I stopped",
+      "I finished what I stopped",
+      "«Vuelve a la tarea que detuve»",
+      "`vuelve a ponerte con lo que detuve`",
+      "Dijo que vuelvas a la tarea que detuve",
+      "Ana quiere que vuelvas a la tarea que detuve",
+      "Vuelve a la tarea que detuve. No, espera",
+    ],
+    "deseo, permiso o cierre que no señalan a lo detenido": [
+      "Quiero seguir",
+      "quiero seguir con eso",
+      "Quiero volver a empezar",
+      "Quiero saber qué detuve",
+      "Quiero retomar el informe",
+      "Quiero ponerme con lo que detuve",
+      "Me gustaría continuar",
+      "puedes seguir con eso",
+      "puedes seguir con el informe",
+      "Termina",
+      "Termina eso",
+      "Termina con lo que detuve",
+      "Acaba con la tarea que detuve",
+      "Termina lo que estabas haciendo",
+      "La tarea que detuve, termínala",
+      "Hazlo",
+      "Haz lo que te pedí",
+      "Haz un resumen de lo que detuve",
+      "Borra lo que detuve",
+      "Finish",
+      "Do it",
+      "I want to continue",
+      "Finish the task",
+    ],
     "sin orden": ["", "Gracias.", "sí", "dale", "por favor", "la tarea que detuve", "Ya, gracias", "..."],
   }
   for (const [grupo, frases] of Object.entries(SI))
@@ -451,9 +622,44 @@ describe("qué mensaje retoma lo detenido", () => {
 
   test("responde enseguida con un texto hecho para enredarlo", () => {
     const inicio = performance.now()
-    for (const t of ["sí, ", "ya, ", "sigue, ", "por favor ", "continúa por favor, ", "retoma lo que detuve, "])
+    for (const t of [
+      "sí, ",
+      "ya, ",
+      "sigue, ",
+      "por favor ",
+      "continúa por favor, ",
+      "retoma lo que detuve, ",
+      "vuelve a la tarea que detuve, ",
+      "quiero retomar el trabajo que ",
+      "puedes seguir con lo que te había pedido antes de ",
+    ])
       expect(Detenido.pideRetomar((t.repeat(60).slice(0, 157) + " x").trim())).toBe(false)
     expect(performance.now() - inicio).toBeLessThan(200)
+  })
+
+  test("solo quien nombra lo detenido lo trae de vuelta después de hablar de otra cosa", () => {
+    for (const si of [
+      "Vuelve a ponerte con lo que detuve",
+      "Vuelve a la tarea cancelada",
+      "Haz lo que te había pedido antes de pararte",
+      "Reactiva el trabajo que interrumpí",
+      "Quiero retomarla",
+      "Ya puedes seguir con lo que pausé",
+      "Go back to the task I paused",
+      "Finish what I cancelled",
+    ])
+      expect([si, Detenido.pideRetomar(si), Detenido.senalaLoDetenido(si)]).toEqual([si, true, true])
+    for (const no of [
+      "Volvamos a lo que estábamos haciendo",
+      "Vuelve con eso",
+      "Vuelve a donde te quedaste",
+      "Ponte de nuevo con la tarea",
+      "Ya puedes seguir",
+      "Quiero seguir con lo que estabas haciendo",
+      "Go back to what you were doing",
+      "You can continue now",
+    ])
+      expect([no, Detenido.pideRetomar(no), Detenido.senalaLoDetenido(no)]).toEqual([no, true, false])
   })
 
   test("solo si es lo único que la persona envió", () => {
@@ -491,6 +697,26 @@ describe("qué mensaje retoma lo detenido", () => {
         expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
       }
     }),
+  )
+
+  it.instance(
+    "«volvamos a lo que estábamos haciendo» sigue con lo último que se habló; «vuelve a lo que detuve», con lo detenido",
+    () =>
+      Effect.gen(function* () {
+        const x = yield* montar()
+        const cerca = yield* x.nueva()
+        yield* x.detenido(cerca.id, A)
+        yield* x.hecho(cerca.id, "Volvamos a lo que estábamos haciendo")
+        expect(yield* ultimo(x)).toContain("ORDEN-ALFA")
+
+        const { id } = yield* x.nueva()
+        yield* x.detenido(id, A)
+        yield* x.hecho(id, B)
+        yield* x.hecho(id, "Volvamos a lo que estábamos haciendo")
+        expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+        yield* x.hecho(id, "Vuelve a ponerte con lo que detuve")
+        expect(yield* ultimo(x)).toContain("ORDEN-ALFA")
+      }),
   )
 
   it.instance("con un adjunto que no se pudo leer tampoco", () =>
