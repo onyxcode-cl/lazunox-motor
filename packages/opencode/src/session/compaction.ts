@@ -6,6 +6,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { admiteAuxiliar, isFree } from "@/provider/free"
 import { MessageV2 } from "./message-v2"
+import { SessionRetry } from "./retry"
 import { Continuidad } from "./continuidad"
 import { PedidoPendiente } from "./pedido-pendiente"
 import { Permission } from "@/permission"
@@ -1349,7 +1350,31 @@ const layer = Layer.effect(
         if (processor.message.finish === "length") incompleto = true
       }
 
-      if (processor.message.error) return "stop"
+      if (processor.message.error) {
+        // Un resumen manual fallido se reintenta con la elección del pedido nuevo. Si el proveedor
+        // vuelve a rechazar el formato, cerrar solo ese intento y atender el pedido con el historial
+        // intacto. El error impide que completedSummary lo use para recortar la conversación.
+        const error = processor.message.error
+        if (
+          !input.auto &&
+          !input.overflow &&
+          siguiente &&
+          SessionV1.APIError.isInstance(error) &&
+          !error.data.isRetryable &&
+          [400, 415, 422].includes(error.data.statusCode ?? 0) &&
+          !SessionRetry.isQuota(error) &&
+          input.messages.some(
+            (m) => m.info.role === "assistant" && m.info.summary && m.info.parentID === input.parentID && m.info.error,
+          )
+        ) {
+          // Un envío desde la pausa exige un resumen válido. Si falló, el editor conserva el borrador.
+          if (yield* pausa.confirmar) return "stop"
+          processor.message.finish = "error"
+          yield* session.updateMessage(processor.message)
+          return "continue"
+        }
+        return "stop"
+      }
 
       // Desde este punto ya no se admite pausar. Sólo el resumen validado y guardado puede ceder el turno.
       const enviar = yield* pausa.confirmar
