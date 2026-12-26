@@ -661,7 +661,9 @@ for (const sample of ["local title", "ignored note", "chosen title"]) {
       })
       expect(result.parts.some((part) => part.type === "text" && part.text === "Listo")).toBe(true)
       expect(yield* savedTitle(chat.id)).toBe(preset ?? text)
-      expect((yield* llm.hits).map((hit) => hit.body.model)).toEqual(["paid"])
+      const hits = yield* llm.hits
+      expect(hits.map((hit) => hit.body.model)).toEqual(["paid"])
+      expect(JSON.stringify(hits[0].body)).toContain("Respect the user's requested output format")
     }),
   )
 }
@@ -688,6 +690,7 @@ for (const [reason, options, text, auxiliary] of [
       const hits = yield* llm.hits
       expect(hits).toHaveLength(2)
       expect(hits.find(isTitle)?.body.model).toBe(auxiliary)
+      expect(JSON.stringify(hits.find(isTitle)?.body)).not.toContain("Respect the user's requested output format")
       expect(hits.find((hit) => !isTitle(hit))?.body.model).toBe("paid")
     }),
   )

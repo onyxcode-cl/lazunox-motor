@@ -934,7 +934,7 @@ const como = (r: Resultado) =>
 const DOMINIO =
   "Mira qué valores admite cada entrada numérica: si puede llevar decimales, como una medida o una tasa, incluye en ese mismo recorrido valores no enteros con uno y con varios decimales; si solo puede ser entera, como un número de unidades, un índice o un conteo, no los pruebes."
 const UNA_ORDEN =
-  "Ejecútala como una sola orden que termine con error (assert) en la primera diferencia y muestre ese caso, sin tuberías ni nada detrás que tape su resultado."
+  "Usa una sola orden breve y repetible. Si hay muchos casos, genéralos en un bucle sin reducir la cobertura. Muestra la primera diferencia y termina con error (assert), sin tuberías ni nada detrás que tape su resultado."
 const REPETIR =
   "Si aparece una diferencia, corrige la causa y repite la comprobación completa, junto con las pruebas del proyecto, sobre la última versión."
 const PRUDENCIA =
