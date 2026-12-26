@@ -245,20 +245,44 @@ export function splitTurn(input: {
   estimate: (input: { messages: SessionV1.WithParts[]; model: Provider.Model }) => Effect.Effect<number>
 }) {
   return Effect.gen(function* () {
-    if (input.budget <= 0) return undefined
-    if (input.turn.end - input.turn.start <= 1) return undefined
-    for (let start = input.turn.start + 1; start < input.turn.end; start++) {
-      const size = yield* input.estimate({
-        messages: input.messages.slice(start, input.turn.end),
-        model: input.model,
-      })
-      if (size > input.budget) continue
-      return {
-        start,
-        id: input.messages[start]!.info.id,
-      } satisfies Tail
+    const { end } = input.turn
+    const first = input.turn.start + 1
+    if (input.budget <= 0 || first >= end) return undefined
+    const size = (start: number) => input.estimate({ messages: input.messages.slice(start, end), model: input.model })
+    const tail = (start: number): Tail => ({ start, id: input.messages[start]!.info.id })
+    // El pedido inicial puede ser lo único grande. En ese caso basta medir una vez.
+    if ((yield* size(first)) <= input.budget) return tail(first)
+    // Cada respuesta se convierte por separado. Quitar una del principio solo puede reducir el
+    // tamaño, salvo que cambie el reparto de adjuntos o se traslade un pedido. Para esos casos
+    // conservamos el recorrido exhaustivo, igual que para turnos cortos.
+    if (
+      end - first <= 8 ||
+      input.messages
+        .slice(first, end)
+        .some(
+          (m) =>
+            m.info.role !== "assistant" ||
+            m.parts.some(
+              (p) =>
+                p.type === "file" ||
+                (p.type === "tool" && p.state.status === "completed" && p.state.attachments?.length),
+            ),
+        )
+    ) {
+      for (let start = first + 1; start < end; start++) {
+        if ((yield* size(start)) <= input.budget) return tail(start)
+      }
+      return undefined
     }
-    return undefined
+    // Busca la primera cola que cabe, incluidos empates por partes vacías. end significa que no cabe ninguna.
+    let lo = first + 1
+    let hi = end
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2)
+      if ((yield* size(mid)) > input.budget) lo = mid + 1
+      else hi = mid
+    }
+    return lo === end ? undefined : tail(lo)
   })
 }
 
