@@ -968,3 +968,67 @@ for (const veredicto of ["SIGUE", "CUMPLIDO"]) {
     }),
   )
 }
+
+for (const objetivo of [false, true]) {
+  for (const interna of [false, true]) {
+    unix(`registro de verificación real: objetivo=${objetivo}, interna=${interna}`, () =>
+      Effect.gen(function* () {
+        Objetivo.reiniciarParaPruebas()
+        const { dir, llm, chat } = yield* nuevaSesion()
+        const archivo = path.join(dir, "pasos.txt")
+        yield* writeText(path.join(dir, "ejemplo.test.cjs"), "require('node:fs').appendFileSync('pasos.txt','x')")
+        const bash = { command: "node --test", description: "Comprobar" }
+        const plan = {
+          todos: [{ content: "pruebas", status: "completed", priority: "medium", verificar: "$ node --test" }],
+        }
+        if (interna) yield* llm.toolMatch(worker, "todowrite", plan)
+        else yield* llm.toolMatch(worker, "bash", bash)
+        yield* llm.textMatch(worker, "Ejecuté `node --test`. Las pruebas pasaron.")
+        // Solo se usará si el motor exige repetir.
+        yield* llm.toolMatch(worker, "bash", bash)
+        yield* llm.textMatch(worker, "Ejecuté `node --test`. Las pruebas pasaron.")
+        if (objetivo) {
+          yield* llm.textMatch(judge, "CUMPLIDO")
+          Objetivo.crear(chat.id, { condicion: "node --test debe pasar" }, MessageID.ascending())
+        }
+        yield* correr(chat.id, "Verifica el proyecto con node --test")
+        const { trabajador, juez } = yield* peticiones(llm)
+        expect(fs.readFileSync(archivo, "utf8")).toBe("x")
+        expect(trabajador).toHaveLength(2)
+        expect(juez).toHaveLength(objetivo ? 1 : 0)
+        if (objetivo) expect(Objetivo.obtener(chat.id)?.estado).toBe("cumplido")
+      }),
+    )
+  }
+}
+
+unix("registro de verificación real: criterio heredado, lista repetida y criterio actualizado", () =>
+  Effect.gen(function* () {
+    Objetivo.reiniciarParaPruebas()
+    const { dir, llm, chat, sessions } = yield* nuevaSesion()
+    const archivo = path.join(dir, "veces.txt")
+    yield* writeText(path.join(dir, "demo.test.cjs"), "require('node:fs').appendFileSync('veces.txt','x')")
+    for (const [status, verificar] of [
+      ["pending", "$ node --test"],
+      ["completed", undefined],
+      ["completed", undefined],
+      ["completed", "$ node --test demo.test.cjs"],
+    ] as const) {
+      yield* llm.toolMatch(worker, "todowrite", {
+        todos: [{ id: "paso", content: "comprobar", priority: "medium", status, verificar }],
+      })
+      yield* llm.textMatch(worker, "Lista guardada.")
+      yield* correr(chat.id, "Actualiza el plan")
+    }
+    const ms = yield* sessions.messages({ sessionID: chat.id })
+    const recibos = ms.flatMap((m) =>
+      m.parts.flatMap((p) =>
+        p.type === "tool" && p.tool === "todowrite" && p.state.status === "completed"
+          ? [!!p.state.metadata?.registroPlan]
+          : [],
+      ),
+    )
+    expect(recibos).toEqual([false, true, false, true])
+    expect(fs.readFileSync(archivo, "utf8")).toBe("xx")
+  }),
+)

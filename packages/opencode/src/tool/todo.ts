@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect"
 import { Plugin } from "@/plugin"
+import { huellaPlan, type RegistroPlan } from "../session/comando-verificacion"
 import { Tool } from "./tool"
 import DESCRIPTION_WRITE from "./todowrite.txt"
 import DESCRIPTION_WRITE_CORTA from "./todowrite-corto.txt"
@@ -14,6 +15,7 @@ export const Parameters = Schema.Struct({
 type Metadata = {
   todos: Todo.Info[]
   verificacionesFallidas?: number[]
+  registroPlan?: RegistroPlan
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -264,6 +266,7 @@ export const TodoWriteTool = Tool.define(
               const pendientes = porVerificar(previas, entrantes)
               let final: Todo.Info[] = entrantes
               const resultados: ResultadoVerificacion[] = []
+              const ejecuciones: RegistroPlan["ejecuciones"] = []
               const fallos = new Set<number>()
 
               if (pendientes.length > 0) {
@@ -293,8 +296,17 @@ export const TodoWriteTool = Tool.define(
                       throw new Error(
                         "Un gancho modificó la orden de verificación. Revisa el criterio antes de continuar.",
                       )
+                    const inicio = Date.now()
                     const r = yield* shell.execute({ command: comando }, shellCtx)
-                    const exit = (r.metadata as { exit?: number | null }).exit ?? null
+                    const meta = r.metadata as { exit?: number | null; running?: boolean; interrupted?: boolean }
+                    const exit = meta.exit ?? null
+                    ejecuciones.push({
+                      indice,
+                      inicio,
+                      fin: Date.now(),
+                      exit: meta.running || meta.interrupted || ctx.abort.aborted ? null : exit,
+                      huella: huellaPlan(comando),
+                    })
                     resultados.push({ indice, comando, ok: exit === 0, salida: r.output, exit })
                     if (exit !== 0) {
                       fallos.add(indice)
@@ -320,6 +332,17 @@ export const TodoWriteTool = Tool.define(
                   informe(entrantes, resultados, final),
                 metadata: {
                   todos: final,
+                  ...(ejecuciones.length && ctx.callID && typeof ctx.extra?.turno === "string"
+                    ? {
+                        registroPlan: {
+                          sessionID: ctx.sessionID,
+                          messageID: ctx.messageID,
+                          callID: ctx.callID,
+                          turno: ctx.extra.turno,
+                          ejecuciones,
+                        },
+                      }
+                    : {}),
                   ...(fallos.size > 0 ? { verificacionesFallidas: [...fallos] } : {}),
                 },
               }

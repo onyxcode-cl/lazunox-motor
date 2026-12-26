@@ -1,4 +1,5 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { createHash } from "node:crypto"
 import path from "node:path"
 import { OrdenShell } from "./orden-shell"
 
@@ -10,6 +11,14 @@ const pruebas = [
   /^(?:pytest|python3? -m (?:pytest|unittest))(?= |$)/,
   /^(?:(?:npx|bunx) )?(?:jest|vitest|eslint|tsc)(?= |$)/,
 ]
+
+/** Identifica también el ejecutor de la prueba (p. ej. npx vitest), sin incluir argumentos. */
+export function programa(orden: string) {
+  for (const patron of pruebas) {
+    const nombre = patron.exec(orden)?.[0]
+    if (nombre) return nombre
+  }
+}
 
 /** Solo declaraciones afirmativas simples en la condición. Nunca se ejecuta texto extraído de ella. */
 export function exigidas(condicion: string) {
@@ -53,7 +62,7 @@ function clave(input: SessionV1.ToolStateCompleted["input"]) {
   // Solo órdenes directas con argumentos simples. En una tubería o cadena el código puede ser de otra orden.
   if (!/^[\p{L}\p{N}._:@+,=/ \t-]+$/u.test(command)) return undefined
   const orden = igualar(command.trim().replace(/[ \t]+/g, " "))
-  if (!pruebas.some((p) => p.test(orden))) return undefined
+  if (!programa(orden)) return undefined
   if (/ (?:-h|--(?:help|version|collect-only|dry-run|list|listTests|showConfig))(?= |$)/.test(orden)) return undefined
   return { id: JSON.stringify([workdir, orden]), orden, workdir }
 }
@@ -69,6 +78,8 @@ interface Dato {
   sola: boolean
   /** Es la orden entera, sin nada alrededor. */
   directa: boolean
+  /** Una orden opaca del plan pudo cambiar lo comprobado hasta este instante. */
+  opacaHasta?: number
 }
 
 const MAX_ORDEN = 30_000
@@ -126,6 +137,97 @@ export interface Comprobacion extends Omit<Dato, "acredita" | "sola"> {
   version: number
 }
 
+export type RegistroPlan = {
+  sessionID: string
+  messageID: string
+  callID: string
+  turno: string
+  ejecuciones: { indice: number; inicio: number; fin: number; exit: number | null; huella: string }[]
+}
+
+/** La lista por sí sola no acredita nada. Solo se registra el shell que realmente terminó, sin duplicar texto ni salida. */
+export const huellaPlan = (comando: string) => createHash("sha256").update(comando).digest("hex")
+
+function delPlan(part: SessionV1.ToolPart, info?: SessionV1.Assistant) {
+  if (
+    !info ||
+    info.error ||
+    info.summary ||
+    !info.parentID ||
+    !info.id ||
+    !info.sessionID ||
+    part.state.status !== "completed" ||
+    info.id !== part.messageID ||
+    info.sessionID !== part.sessionID
+  )
+    return []
+  const { metadata, input, time } = part.state
+  const registro: RegistroPlan | undefined = metadata?.registroPlan
+  if (
+    !registro ||
+    metadata.running ||
+    metadata.interrupted ||
+    !part.callID ||
+    registro.sessionID !== part.sessionID ||
+    registro.messageID !== part.messageID ||
+    registro.turno !== info.parentID ||
+    registro.callID !== part.callID ||
+    !Array.isArray(registro.ejecuciones) ||
+    !Array.isArray(metadata.todos) ||
+    !Array.isArray(input?.todos)
+  )
+    return []
+  const datos: { dato: Dato; inicio: number; exit: number }[] = []
+  const vistos = new Set<number>()
+  // El SDK puede iniciar la herramienta antes de publicar el evento de inicio de la parte.
+  let desde = info.time?.created
+  for (const r of registro.ejecuciones) {
+    if (
+      !r ||
+      !Number.isSafeInteger(r.indice) ||
+      r.indice < 0 ||
+      vistos.has(r.indice) ||
+      (r.exit !== null && (!Number.isSafeInteger(r.exit) || r.exit < 0)) ||
+      !Number.isSafeInteger(r.inicio) ||
+      !Number.isSafeInteger(r.fin) ||
+      !(desde <= r.inicio && r.inicio <= r.fin && r.fin <= time?.end)
+    )
+      return []
+    vistos.add(r.indice)
+    desde = r.fin
+    const entrada = input.todos[r.indice]
+    const tarea = metadata.todos[r.indice]
+    if (
+      entrada?.status !== "completed" ||
+      !tarea ||
+      typeof tarea.content !== "string" ||
+      tarea.id !== entrada.id ||
+      tarea.content !== entrada.content ||
+      (r.exit === 0 &&
+        Array.isArray(metadata.verificacionesFallidas) &&
+        metadata.verificacionesFallidas.includes(r.indice)) ||
+      (r.exit !== null && (tarea.status === "completed") !== (r.exit === 0)) ||
+      typeof tarea.verificar !== "string" ||
+      !tarea.verificar.startsWith("$ ") ||
+      (entrada.verificar !== undefined && entrada.verificar !== tarea.verificar)
+    )
+      return []
+    const command = tarea.verificar.slice(2).trim()
+    if (huellaPlan(command) !== r.huella) return []
+    // No atribuir el código de una cadena o tubería a una prueba individual.
+    const dato = clave({ command })
+    // Una escritura o interrupción invalida éxitos anteriores incluso de otra llamada. Nunca oculta un fallo.
+    if (!dato || ESCRIBE.test(command) || r.exit === null) {
+      datos.push({
+        dato: { orden: "", workdir: ".", acredita: false, sola: false, directa: false, opacaHasta: r.fin },
+        inicio: r.inicio,
+        exit: r.exit ?? -1,
+      })
+    } else datos.push({ dato: { ...dato, acredita: true, sola: true, directa: true }, inicio: r.inicio, exit: r.exit })
+  }
+  return datos
+}
+
 /** Un seguimiento por petición. shell_wait no incluye el comando: solo se vincula al lanzamiento local observado. */
 export function seguimiento() {
   type Inicio = { datos: Dato[]; sessionID: string; messageID: string; inicio: number; version: number }
@@ -140,7 +242,12 @@ export function seguimiento() {
       resultado: exit !== 0 ? (sola ? "fallida" : "dudosa") : acredita ? "correcta" : "dudosa",
     }
   }
-  const resultados = (part: SessionV1.ToolPart, sessionID: string, version = 0): Comprobacion[] => {
+  const resultados = (
+    part: SessionV1.ToolPart,
+    sessionID: string,
+    version = 0,
+    info?: SessionV1.Assistant,
+  ): Comprobacion[] => {
     if (part.sessionID !== sessionID || part.metadata?.providerExecuted || part.state.status !== "completed") return []
     const { input, metadata, time } = part.state
     const shell = metadata?.shellId
@@ -166,8 +273,8 @@ export function seguimiento() {
         return [vista]
       })
     }
-    if (part.tool !== "bash" && part.tool !== "shell") return []
-    if (metadata?.running === true) {
+    if (part.tool !== "bash" && part.tool !== "shell" && part.tool !== "todowrite") return []
+    if (metadata?.running === true && part.tool !== "todowrite") {
       if (input?.background !== true || metadata.interrupted || metadata.exit !== null) return []
       if (typeof shell !== "string" || !/^sh_[a-z0-9]{1,64}$/.test(shell)) return []
       const datos = pruebasDe(input)
@@ -181,14 +288,18 @@ export function seguimiento() {
           recientes.set(id, { messageID: part.messageID, fallo: false })
       return []
     }
-    if (!termino(part)) return []
-    const datos = pruebasDe(input)
-    return datos.map((d) => {
-      const vista = comprobacion(d, metadata.exit, {
-        datos,
+    const pruebas =
+      part.tool === "todowrite"
+        ? delPlan(part, info)
+        : termino(part)
+          ? pruebasDe(input).map((dato) => ({ dato, inicio: time.start, exit: metadata.exit }))
+          : []
+    return pruebas.map(({ dato: d, inicio, exit }) => {
+      const vista = comprobacion(d, exit, {
+        datos: [],
         sessionID,
         messageID: part.messageID,
-        inicio: time.start,
+        inicio,
         version,
       })
       if (!d.id || vista.resultado === "dudosa") return vista

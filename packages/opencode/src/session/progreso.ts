@@ -12,6 +12,7 @@
 import { marcaCampoConfirmado } from "@/mcp/control"
 import { isRecord } from "@/util/record"
 import { seguimiento } from "./comando-verificacion"
+import { edita } from "./evidencia-turno"
 import { Continuidad } from "./continuidad"
 import type { TurnoDatos } from "./turnos"
 
@@ -140,6 +141,8 @@ function recuperoPrueba(
   comandos: ReturnType<typeof seguimiento>,
 ) {
   const recuperadas = new Set<string>()
+  let ultimaEdicion: number | undefined
+  let opacaHasta = -1
   for (const mensaje of turno.mensajes) {
     if (mensaje.info.role === "user") {
       if (Continuidad.pedidoReal(mensaje)) {
@@ -152,15 +155,50 @@ function recuperoPrueba(
     const fallidas = new Set<string>()
     for (const part of mensaje.parts) {
       if (part.type !== "tool" || part.state.status !== "completed") continue
-      const id = comandos.resultado(part, mensaje.info.sessionID)?.id
-      if (!id || pruebas.get(id) === "recuperada") continue
-      if (part.state.metadata.exit !== 0) {
-        pruebas.set(id, "fallida")
-        fallidas.add(id)
-        recuperadas.delete(id)
+      if (
+        part.tool === "todowrite" &&
+        (turno.user.sessionID !== mensaje.info.sessionID || turno.user.id !== mensaje.info.parentID)
+      )
         continue
+      for (const { id, directa, resultado, inicio, opacaHasta: fin } of comandos.resultados(
+        part,
+        mensaje.info.sessionID,
+        0,
+        mensaje.info,
+      )) {
+        if (fin !== undefined) {
+          opacaHasta = Math.max(opacaHasta, fin)
+          recuperadas.clear()
+          continue
+        }
+        if (!directa || !id || pruebas.get(id) === "recuperada") continue
+        if (resultado === "fallida") {
+          pruebas.set(id, "fallida")
+          fallidas.add(id)
+          recuperadas.delete(id)
+        } else if (resultado === "correcta" && pruebas.has(id) && !fallidas.has(id) && inicio > opacaHasta) {
+          if (part.tool === "todowrite") {
+            if (ultimaEdicion === undefined) {
+              ultimaEdicion = 0
+              for (const m of turno.mensajes) {
+                for (const p of m.parts) {
+                  if (
+                    p.type !== "tool" ||
+                    !edita(p.tool) ||
+                    p.metadata?.providerExecuted ||
+                    p.state.status !== "completed"
+                  )
+                    continue
+                  if (!p.state.metadata?.running && !p.state.metadata?.interrupted)
+                    ultimaEdicion = Math.max(ultimaEdicion, p.state.time.end)
+                }
+              }
+            }
+            if (inicio <= ultimaEdicion) continue
+          }
+          recuperadas.add(id)
+        }
       }
-      if (pruebas.has(id) && !fallidas.has(id)) recuperadas.add(id)
     }
   }
   for (const id of recuperadas) pruebas.set(id, "recuperada")

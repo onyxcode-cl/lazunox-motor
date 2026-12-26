@@ -72,8 +72,9 @@ export function aviso(
   // Sin ninguna herramienta el turno era de conversación: puede estar contando algo de antes.
   if (!PIDE_COMPROBAR.test(pedido) && !partes.some((p) => p.type === "tool" && !p.tool.startsWith("todo"))) return
   const final = texto(respuesta)
-  const programas = programasSinEjecutar(final, ejecutado(partes))
-  const evidencia = EvidenciaTurno.resumir(historial)
+  const acreditados = new Set<string>()
+  const evidencia = EvidenciaTurno.resumir(historial, "", acreditados)
+  const programas = programasSinEjecutar(final, [ejecutado(partes), ...acreditados].join("\n"))
   const pruebas =
     (evidencia.fallidas > 0 || evidencia.anteriores > 0 || !!evidencia.dudosas) &&
     final.split("\n").some((l) => PRUEBAS_BIEN.test(l) && !PRUEBAS_MAL.test(l) && !NO_HECHO.test(l))

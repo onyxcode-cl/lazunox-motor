@@ -22,7 +22,7 @@ export interface Resumen {
 }
 
 /** Solo hechos observables desde el último pedido real. Las claves de los comandos nunca salen de este cálculo. */
-export function resumir(messages: readonly SessionV1.WithParts[], condicion = ""): Resumen {
+export function resumir(messages: readonly SessionV1.WithParts[], condicion = "", programas?: Set<string>): Resumen {
   const inicio = messages.findLastIndex(Continuidad.pedidoReal)
   const resumen: Resumen = { ediciones: 0, correctas: 0, fallidas: 0, anteriores: 0 }
   const exigidas = ComandoVerificacion.exigidas(condicion)
@@ -37,6 +37,7 @@ export function resumir(messages: readonly SessionV1.WithParts[], condicion = ""
   const fallaron = new Set<string>()
   const seguimiento = ComandoVerificacion.seguimiento()
   let ultimaEdicion = 0
+  let opacaHasta = -1
   /** La última vez que corrió una prueba sin que se vea cuál. */
   let sinIdentificar: { version: number; inicio: number } | undefined
   for (let i = inicio; i < messages.length; i++) {
@@ -66,7 +67,12 @@ export function resumir(messages: readonly SessionV1.WithParts[], condicion = ""
         ultimaEdicion = Math.max(ultimaEdicion, time.end)
         continue
       }
-      for (const prueba of seguimiento.resultados(part, info.sessionID, resumen.ediciones)) {
+      if (part.tool === "todowrite" && messages[inicio]!.info.sessionID !== info.sessionID) continue
+      for (const prueba of seguimiento.resultados(part, info.sessionID, resumen.ediciones, info)) {
+        if (prueba.opacaHasta !== undefined) {
+          opacaHasta = Math.max(opacaHasta, prueba.opacaHasta)
+          continue
+        }
         // Se ejecutó igual que las del proyecto escritas con su ruta: la misma carpeta es la misma prueba.
         const workdir = path.relative(info.path.cwd, path.resolve(info.path.cwd, prueba.workdir)) || "."
         if (!prueba.id) {
@@ -101,10 +107,14 @@ export function resumir(messages: readonly SessionV1.WithParts[], condicion = ""
   for (const [id, prueba] of pruebas) {
     // Con una ejecución posterior que no se puede leer, no se puede decir que esta no se repitió.
     if (vigente(prueba) ? prueba.duda : oculta) resumen.dudosas = (resumen.dudosas ?? 0) + 1
-    else if (!vigente(prueba)) resumen.anteriores++
+    else if (!vigente(prueba) || (prueba.ok && prueba.inicio <= opacaHasta)) resumen.anteriores++
     else if (!prueba.ok) resumen.fallidas++
     else {
       resumen.correctas++
+      if (programas) {
+        const nombre = ComandoVerificacion.programa(prueba.orden)
+        if (nombre) programas.add(nombre)
+      }
       if (prueba.pertinente) exigidas.delete(prueba.orden)
       if (fallaron.has(id)) resumen.recuperadas = (resumen.recuperadas ?? 0) + 1
     }
