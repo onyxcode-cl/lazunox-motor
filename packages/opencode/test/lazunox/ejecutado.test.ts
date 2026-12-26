@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import { ResumenDegradado } from "../../src/session/resumen-degradado"
 
 const llamada = (tool: string, state: object) => ({
-  info: { role: "assistant" },
+  info: { role: "assistant", sessionID: "ses_actual" },
   parts: [{ type: "tool", tool, state }],
 })
 const bash = (command: string, extra: object = {}) =>
@@ -41,8 +41,24 @@ describe("registro de lo ejecutado", () => {
       llamada("bash", { status: "error", input: {}, error: "Tool execution aborted", metadata: { interrupted: true } }),
     ]
     expect(ResumenDegradado.ejecutado(nada)).toBeUndefined()
-    const ayudante = { status: "error", input: { prompt: "p" }, metadata: { interrupted: true, sessionId: "ses_1" } }
+    const ayudante = {
+      status: "error",
+      input: { prompt: "p" },
+      metadata: { interrupted: true, parentSessionId: "ses_actual", sessionId: "ses_1" },
+    }
     expect(ResumenDegradado.ejecutado([...nada, llamada("task", ayudante)])).toContain("- task (task_id: ses_1): ")
+  })
+
+  test("un resumen en una copia no ofrece reanudar al ayudante de la original", () => {
+    const sesion = (parentSessionId?: string) =>
+      llamada("task", {
+        status: "error",
+        input: { prompt: "informe" },
+        metadata: { interrupted: true, parentSessionId, sessionId: "ses_hija" },
+      })
+    expect(ResumenDegradado.ejecutado([sesion("ses_actual")])).toContain("task_id: ses_hija")
+    expect(ResumenDegradado.ejecutado([sesion()])).not.toContain("ses_hija")
+    expect(ResumenDegradado.ejecutado([sesion("ses_original")])).not.toContain("ses_hija")
   })
 
   test("con muchas llamadas no pierde la que se cortó y avisa de las que faltan", () => {

@@ -5,6 +5,7 @@ import { APICallError, generateText } from "ai"
 import { Effect } from "effect"
 import { Truncate } from "../../src/tool/truncate"
 import { MessageV2 } from "../../src/session/message-v2"
+import { Detenido } from "../../src/session/detenido"
 import { preview } from "../../src/tool/shell"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
@@ -1739,6 +1740,38 @@ describe("session.message-v2.toModelMessage", () => {
           : [],
       )
     }
+
+    test("a resumed task keeps its own interrupted helper even without compaction", async () => {
+      const marca = (retomado?: string) => ({
+        ...basePart("m-assistant", "marca"),
+        ...Detenido.marca({ tipo: "respuesta", retomado }),
+      })
+      const tarea = (datos: object = {}) => ({
+        ...parcial("tarea", {
+          ...detenida(""),
+          input: { prompt: "informe", subagent_type: "general" },
+          metadata: { interrupted: true, sessionId: "ses_propia", parentSessionId: sessionID, ...datos },
+        }),
+        tool: "task",
+      })
+      const si = marca("msg_continuar")
+      const [aviso] = await enviar([tarea(), si])
+      expect(aviso).toContain("Tool execution aborted")
+      expect(aviso).toContain("task_id: ses_propia")
+      const [avance] = await enviar([tarea({ output: "avance" }), si])
+      expect(avance).toContain("avance")
+      expect(avance).toContain("task_id: ses_propia")
+      for (const partes of [
+        [tarea()],
+        [tarea(), marca()],
+        [tarea({ parentSessionId: "ses_otra" }), si],
+        [tarea({ parentSessionId: undefined }), si],
+        [tarea({ sessionId: "ses_x\notra cosa" }), si],
+        [tarea({ background: true }), si],
+        [tarea({ interrupted: false }), si],
+      ])
+        expect(await enviar(partes)).toEqual(["Tool execution aborted"])
+    })
 
     test("a crash keeps what was printed and says the effects are unknown", async () => {
       const [texto] = await enviar([parcial("a1", caida("tabla clientes lista\n"))])

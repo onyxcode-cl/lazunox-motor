@@ -34,7 +34,7 @@ type Parte = {
   metadata?: Record<string, unknown>
   state?: { status?: string; input?: unknown; output?: unknown; error?: unknown; metadata?: Record<string, unknown> }
 }
-type Mensaje = { info: { role: string; summary?: unknown; finish?: string; error?: unknown }; parts: ReadonlyArray<Parte> }
+type Mensaje = { info: { role: string; sessionID?: string; summary?: unknown; finish?: string; error?: unknown }; parts: ReadonlyArray<Parte> }
 type Tarea = { content: string; status: string }
 
 const recortar = (texto: string, max: number) => {
@@ -252,6 +252,14 @@ const extremos = (texto: string, max: number) => {
   return limpio.length <= max ? limpio : `${limpio.slice(0, max / 2).replace(/[\uD800-\uDBFF]$/, "")} […] ${limpio.slice(-max / 2).replace(/^[\uDC00-\uDFFF]/, "")}`
 }
 
+/** Una copia conserva los efectos de la llamada, pero no es dueña de la sesión hija. */
+export function referenciaAyudante(sessionID: string | undefined, datos: Record<string, unknown>) {
+  const hija = datos["sessionId"]
+  if (!sessionID || datos["parentSessionId"] !== sessionID || datos["background"] === true || hija === sessionID) return ""
+  if (typeof hija !== "string" || !/^ses_[a-zA-Z0-9]{1,64}$/.test(hija)) return ""
+  return ` (task_id: ${hija})`
+}
+
 /**
  * Cada llamada en una línea, según lo que consta de ella: terminó, dio error, o se cortó al detener. De una cortada no se sabe si hizo todo,
  * una parte o nada, así que nunca va con las terminadas.
@@ -259,21 +267,22 @@ const extremos = (texto: string, max: number) => {
 function llamadas(messages: ReadonlyArray<Mensaje>) {
   return messages
     .filter((m) => m.info.role === "assistant")
-    .flatMap((m) => m.parts)
-    .flatMap((p) => {
-      const estado = p.state?.status
-      if (p.type !== "tool" || !p.tool || LECTURAS.has(p.tool) || !p.state || estado === "pending") return []
-      const datos = p.state.metadata ?? {}
-      const cortada = sinTerminar(p.state)
-      const entrada = (typeof p.state.input === "object" && p.state.input !== null ? p.state.input : {}) as Record<string, unknown>
-      // Los argumentos no terminaron de llegar: no llegó a ejecutarse.
-      if (cortada && !Object.keys(entrada).length) return []
-      const salida = [p.state.output, datos["output"], p.state.error].find((x) => typeof x === "string" && x.trim())
-      const codigo = typeof datos["exit"] === "number" && datos["exit"] !== 0 ? ` (código ${datos["exit"]})` : ""
-      const ayudante = p.tool === "task" && typeof datos["sessionId"] === "string" ? ` (task_id: ${datos["sessionId"]})` : ""
-      const linea = `- ${p.tool}${codigo}${ayudante}: ${encargo(entrada)}${typeof salida === "string" ? ` → ${inerte(extremos(salida, MAX_RESULTADO))}` : ""}`
-      return [{ tipo: cortada ? "cortada" : estado === "error" || codigo ? "error" : "terminada", linea: plano(linea) } as const]
-    })
+    .flatMap((m) =>
+      m.parts.flatMap((p) => {
+        const estado = p.state?.status
+        if (p.type !== "tool" || !p.tool || LECTURAS.has(p.tool) || !p.state || estado === "pending") return []
+        const datos = p.state.metadata ?? {}
+        const cortada = sinTerminar(p.state)
+        const entrada = (typeof p.state.input === "object" && p.state.input !== null ? p.state.input : {}) as Record<string, unknown>
+        // Los argumentos no terminaron de llegar: no llegó a ejecutarse.
+        if (cortada && !Object.keys(entrada).length) return []
+        const salida = [p.state.output, datos["output"], p.state.error].find((x) => typeof x === "string" && x.trim())
+        const codigo = typeof datos["exit"] === "number" && datos["exit"] !== 0 ? ` (código ${datos["exit"]})` : ""
+        const ayudante = p.tool === "task" ? referenciaAyudante(m.info.sessionID, datos) : ""
+        const linea = `- ${p.tool}${codigo}${ayudante}: ${encargo(entrada)}${typeof salida === "string" ? ` → ${inerte(extremos(salida, MAX_RESULTADO))}` : ""}`
+        return [{ tipo: cortada ? "cortada" : estado === "error" || codigo ? "error" : "terminada", linea: plano(linea) } as const]
+      }),
+    )
 }
 
 /**

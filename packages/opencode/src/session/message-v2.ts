@@ -491,6 +491,12 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             })
           }
           if (part.state.status === "error") {
+            // Sin compactar, el modelo recibe este resultado en lugar del registro de acciones.
+            // Al detener no se ofrece el ayudante hasta que la persona retome su pedido.
+            const ayudante =
+              part.tool === "task" && part.state.metadata?.interrupted === true && Detenido.datos(msg)?.retomado
+                ? ResumenDegradado.referenciaAyudante(msg.info.sessionID, part.state.metadata)
+                : ""
             const output =
               part.state.metadata?.interrupted === true
                 ? salidaParcial(part, antiguas.has(part), options?.toolOutputMaxChars)
@@ -501,7 +507,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-available",
                 toolCallId: part.callID,
                 input: modelToolInput(part.tool, part.state.input),
-                output,
+                output: output + ayudante,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })
@@ -511,7 +517,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-error",
                 toolCallId: part.callID,
                 input: modelToolInput(part.tool, part.state.input),
-                errorText: part.state.error,
+                errorText: part.state.error + ayudante,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })
