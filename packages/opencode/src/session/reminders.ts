@@ -1,3 +1,4 @@
+import { precisionDelLote } from "./precision"
 import { Detenido } from "./detenido"
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -42,13 +43,17 @@ export function falloPendiente(messages: readonly SessionV1.WithParts[], todos: 
         part.tool !== "todowrite" ||
         part.state.status !== "completed" ||
         part.metadata?.providerExecuted
-      ) continue
+      )
+        continue
       const { verificacionesFallidas, todos: lista } = part.state.metadata
       if (!Array.isArray(verificacionesFallidas) || !Array.isArray(lista)) continue
       for (const index of verificacionesFallidas) {
         if (!Number.isSafeInteger(index) || index < 0) continue
         const item: unknown = lista[index]
-        if (Schema.is(Todo.Info)(item) && pendientes.some((t) => t.verificar === item.verificar && Todo.mismaTarea(t, item)))
+        if (
+          Schema.is(Todo.Info)(item) &&
+          pendientes.some((t) => t.verificar === item.verificar && Todo.mismaTarea(t, item))
+        )
           return true
       }
     }
@@ -74,13 +79,33 @@ export function avanceEnResultado(todos: ReadonlyArray<Todo.Info>) {
 
 type Sugerencia = { id: PartID; texto: string }
 
+/** Solo una repetición de la misma prueba iniciada después del fallo puede resolverlo. */
+function falloDelLote(parts: readonly SessionV1.Part[]) {
+  const exitos = new Map<string, number>()
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i]!
+    if (part.type !== "tool" || part.state.status !== "completed" || part.state.time.compacted) continue
+    const id = ComandoVerificacion.identificador(part)
+    if (!id) continue
+    const inicio = exitos.get(id) ?? -Infinity
+    if (part.state.metadata.exit !== 0) {
+      if (inicio < part.state.time.end) return part
+      continue
+    }
+    exitos.set(id, Math.max(inicio, part.state.time.start))
+  }
+}
+
 /** Solo anota el resultado de este paso en la copia para el modelo. Nunca abre un turno adicional. */
 export function recordarComprobacion(messages: SessionV1.WithParts[], userID: MessageID, plan?: Sugerencia) {
   const last = messages.at(-1)
   if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
-  const part = plan
-    ? last.parts.find((item) => item.id === plan.id)
-    : last.parts.findLast((item) => item.type === "tool")
+  const fallo = falloDelLote(last.parts)
+  const precision = fallo ? undefined : precisionDelLote(last.parts)
+  const part =
+    fallo ??
+    precision?.part ??
+    (plan ? last.parts.find((item) => item.id === plan.id) : last.parts.findLast((item) => item.type === "tool"))
   if (
     part?.type !== "tool" ||
     part.metadata?.providerExecuted ||
@@ -88,15 +113,16 @@ export function recordarComprobacion(messages: SessionV1.WithParts[], userID: Me
     part.state.time.compacted
   )
     return messages
-  const fallo = part.state.metadata?.exit !== 0 && ComandoVerificacion.identificador(part)
   const edicion = process.env.LAZUNOX_COMPROBAR_EDICION === "1" && EvidenciaTurno.edita(part.tool)
   const aviso = fallo
     ? `La comprobación terminó con código ${part.state.metadata.exit}. Si debía pasar, corrige la causa y repítela antes de afirmar que pasó.`
-    : edicion
-      ? COMPROBAR_EDICION.trim()
-      : plan
-        ? textoParaElModelo(part.tool, plan.texto)
-        : undefined
+    : precision
+      ? textoParaElModelo(part.tool, precision.aviso)
+      : edicion
+        ? COMPROBAR_EDICION.trim()
+        : plan
+          ? textoParaElModelo(part.tool, plan.texto)
+          : undefined
   if (!aviso) return messages
   const state = { ...part.state, output: part.state.output + "\n\n" + aviso }
   const parts = last.parts.map((item) => (item === part ? { ...part, state } : item))
@@ -159,6 +185,8 @@ export function todoProgress() {
         )
       )
         return
+      // El aviso de avance añade un mensaje al final que ocultaría la advertencia del resultado.
+      if (precisionDelLote(parts)) return
       const actual = todos.find((todo) => todo.status === "in_progress")
       if (
         steps >= TODO_TOOL_STEPS ||

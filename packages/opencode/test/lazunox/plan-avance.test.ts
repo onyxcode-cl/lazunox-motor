@@ -146,6 +146,34 @@ for (const flag of [undefined, "1"]) {
   )
 }
 
+for (const plan of [false, true]) {
+  it.instance(`precisión al escribir ${plan ? "con" : "sin"} plan: una sola nota en la siguiente petición`, () =>
+    conEntorno("LAZUNOX_COMPROBACION", "0", () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig()
+        const { prompt, session } = yield* sesionConPeticion("guarda el cálculo del juego")
+        const todos = yield* Todo.Service
+        if (plan) yield* todos.update({ sessionID: session.id, todos: [tarea()] })
+        const filePath = path.join(dir, "juego.js")
+        const content = "export function puntos(a, b) {\n  return Math.floor(a * (1 - b / 100))\n}\n"
+        yield* llm.push(
+          reply().tool("write", { filePath, content }),
+          plan ? reply().tool("todowrite", { todos: [tarea("completed")] }) : pasos(1)[0]!,
+          reply().text("Guardado.").stop(),
+        )
+        yield* prompt.loop({ sessionID: session.id })
+        const inputs = yield* llm.inputs
+        const nota = "Precisión en Math.floor"
+        expect(inputs.map((input) => mensajes(input).split(nota).length - 1)).toEqual([0, 1, 0])
+        const resultados = (inputs[1]!.messages as { role: string; content: string }[]).filter((m) => m.role === "tool")
+        expect(resultados[0]!.content).toContain(nota)
+        expect(JSON.stringify((yield* todasLasPartes(session.id)).partes)).not.toContain(nota)
+        expect(yield* Effect.promise(() => Bun.file(filePath).text())).toBe(content)
+      }),
+    ),
+  )
+}
+
 describe("V28: avance del plan en el bucle real", () => {
   it.instance(
     "write exitoso añade un aviso efímero en la próxima petición con ambos nombres, una sola vez y sin guardarse",
@@ -315,6 +343,36 @@ describe("V28: avance del plan en el bucle real", () => {
       expect(sugerencias(input)).toBe(0)
     }),
   )
+
+  for (const otra of ["glob", "echo"]) {
+    it.instance(`aviso de lote: un fallo seguido de ${otra} mantiene el aviso en el resultado fallido`, () =>
+      Effect.gen(function* () {
+        const { llm } = yield* useServerConfig()
+        const { prompt, session } = yield* sesionConPeticion("comprueba el juego")
+        const todos = yield* Todo.Service
+        yield* todos.update({ sessionID: session.id, todos: [tarea()] })
+        const lote = reply().toolAt(0, "bash", {
+          command: "node --test ausente.test.mjs",
+          description: "Prueba ausente",
+        })
+        yield* llm.push(
+          otra === "glob"
+            ? lote.toolAt(1, "glob", { pattern: "*.txt" })
+            : lote.toolAt(1, "bash", { command: "echo listo", description: "Diagnóstico" }),
+          reply().tool("todowrite", { todos: [tarea("cancelled")] }),
+          reply().text("Falta la prueba").stop(),
+        )
+        yield* prompt.loop({ sessionID: session.id })
+        const inputs = yield* llm.inputs
+        const results = (inputs[1]!.messages as { role: string; content: string }[]).filter((m) => m.role === "tool")
+        const fallo = "La comprobación terminó con código"
+        expect(results.map((m) => m.content.includes(fallo))).toEqual([true, false])
+        expect(inputs.map((input) => mensajes(input).split(fallo).length - 1)).toEqual([0, 1, 0])
+        expect(JSON.stringify((yield* todasLasPartes(session.id)).partes)).not.toContain(fallo)
+        expect(sugerencias(inputs[1]!)).toBe(0)
+      }),
+    )
+  }
 
   it.instance("avance por lote: al completar por archivo no propone cerrar también el paso nuevo", () =>
     Effect.gen(function* () {
@@ -1044,8 +1102,12 @@ it.instance("V28 ronda 4: varios archivos conservan el avance del mismo plan al 
     expect((yield* todos.get(session.id))[0]!.status).toBe("completed")
     expect(mensajes((yield* llm.inputs).at(-1)!)).toContain("Plan: marqué «Crear index.html y menu.html» como lista.")
     // El archivo del primer turno se avisa en el pedido guardado, no en el recordatorio del plan, que solo existe en memoria.
-    const guardados = (yield* (yield* Session.Service).messages({ sessionID: session.id })).filter((m) => m.info.role === "user")
-    const conAviso = guardados.filter((m) => m.parts.some((p) => p.type === "text" && p.text.includes("<directory-snapshot>")))
+    const guardados = (yield* (yield* Session.Service).messages({ sessionID: session.id })).filter(
+      (m) => m.info.role === "user",
+    )
+    const conAviso = guardados.filter((m) =>
+      m.parts.some((p) => p.type === "text" && p.text.includes("<directory-snapshot>")),
+    )
     expect(conAviso).toHaveLength(1)
     expect(JSON.stringify(conAviso[0]!.parts)).toContain("sigue con el menú")
   }),

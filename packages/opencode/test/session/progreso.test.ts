@@ -272,6 +272,42 @@ describe("pruebas observadas en el turno", () => {
       expect(SessionReminders.recordarComprobacion(u.mensajes, u.user.id)).toBe(u.mensajes)
     }
   })
+
+  test("aviso de lote: solo una repetición posterior de la misma comprobación resuelve el fallo", () => {
+    const fallo = comando(7, "npm test", "web")
+    const repetir = (command = "npm run test", workdir = "web", start = 3) => {
+      const parte = comando(0, command, workdir)
+      return { ...parte, state: { ...parte.state, time: { start, end: 5 } } }
+    }
+    const exito = repetir()
+    const t = turno([[fallo, exito, comando(0, "echo listo")]], false)
+    expect(SessionReminders.recordarComprobacion(t.mensajes, t.user.id)).toBe(t.mensajes)
+    for (const otra of [
+      repetir("npm test -- unit"),
+      repetir("npm test", "api"),
+      repetir("npm test", "web", 1),
+      { ...exito, metadata: { providerExecuted: true } },
+      { ...exito, state: { ...exito.state, metadata: { exit: 0, interrupted: true } } },
+      { ...exito, state: { ...exito.state, metadata: { exit: 0, running: true } } },
+    ]) {
+      const u = turno([[fallo, otra]], false)
+      const modelo = SessionReminders.recordarComprobacion(u.mensajes, u.user.id)
+      expect(JSON.stringify(modelo)).toContain("terminó con código 7")
+      expect(modelo.at(-1)!.parts[1]).toBe(u.mensajes.at(-1)!.parts[1])
+      expect(JSON.stringify(u.mensajes)).not.toContain("terminó con código")
+    }
+  })
+
+  test("aviso de lote: avisa una sola vez del último fallo pendiente y no insiste en pasos posteriores", () => {
+    const pendientes = [comando(4), comando(5, "npm test"), comando(6, "go test")]
+    const exito = comando(0, "go test")
+    const lote = [...pendientes, { ...exito, state: { ...exito.state, time: { start: 3, end: 4 } } }]
+    const t = turno([lote], false)
+    const modelo = SessionReminders.recordarComprobacion(t.mensajes, t.user.id)
+    expect(JSON.stringify(modelo).match(/terminó con código \d+/g)).toEqual(["terminó con código 5"])
+    const u = turno([lote, [comando(0, "npm test")], [comando(0, "echo listo")]], false)
+    expect(SessionReminders.recordarComprobacion(u.mensajes, u.user.id)).toBe(u.mensajes)
+  })
 })
 
 describe("progreso de control del equipo", () => {
@@ -545,5 +581,73 @@ describe("identificación de comprobaciones locales", () => {
     ]) {
       expect(identificador({ ...parte, state: { ...parte.state, metadata } })).toBeUndefined()
     }
+  })
+})
+
+describe("precisión al editar", () => {
+  function edicion(texto: string, archivo = "src/convert.ts") {
+    const p = comando(0)
+    return {
+      ...p,
+      tool: "edit",
+      state: { ...p.state, input: { filePath: archivo }, metadata: { diff: "+  " + texto }, output: "Listo" },
+    } satisfies SessionV1.ToolPart
+  }
+  const cambio = "return Math.floor(a * (1 - b / 100))"
+  function comprobar(parts: SessionV1.ToolPart[]) {
+    const t = turno([parts], false)
+    const anterior = JSON.stringify(t.mensajes)
+    const copia = SessionReminders.recordarComprobacion(t.mensajes, t.user.id)
+    expect(JSON.stringify(t.mensajes)).toBe(anterior)
+    if (copia === t.mensajes) return ""
+    return JSON.stringify(copia.at(-1)?.parts)
+  }
+
+  test("señala un ejemplo reproducible sin guardar mensajes ni ejecutar la expresión", () => {
+    expect(comprobar([edicion(cambio)])).toContain("Precisión")
+    expect(comprobar([edicion("return Math.ceil(t * 0.07)")])).toContain("Precisión")
+    expect(comprobar([edicion("const n = Math.trunc(x / 100 * 100);")])).toContain("Precisión")
+    expect(comprobar([edicion("return Math.round(1.005 * 100)")])).toContain("Precisión")
+  })
+
+  test("no advierte en cambios seguros, archivos de texto, datos externos o sintaxis no admitida", () => {
+    for (const texto of [
+      "return Math.floor(a * (100 - b) / 100)",
+      "return Math.ceil(t / 25)",
+      "return Math.floor(fn(1.005) * 100)",
+      "// " + cambio,
+      "return Math.floor(x.y * 0.29)",
+      "return Math.floor(a * (b - c / 100))",
+      "return Math.round(1.005 * 100) + 1",
+      "return Math.trunc(1 / 0)",
+      "return Math.round(" + "(".repeat(30000),
+    ])
+      expect(comprobar([edicion(texto)])).toBe("")
+    const p = edicion(cambio)
+    expect(comprobar([edicion(cambio, "demo.md")])).toBe("")
+    expect(comprobar([edicion(cambio), edicion("return Math.floor(a * (100 - b) / 100)")])).toBe("")
+    expect(comprobar([edicion("return Math.floor(1234567890 - 0.00000001)")])).toBe("")
+    const entrada = {
+      ...p,
+      tool: "write",
+      state: { ...p.state, input: { filePath: "ejemplo.ts", content: "/*\n" + cambio + "\n*/" } },
+    }
+    expect(comprobar([entrada])).toBe("")
+    expect(
+      comprobar([
+        {
+          ...p,
+          tool: "apply_patch",
+          state: { ...p.state, metadata: { files: [{ filePath: "fuente.js", patch: "+" + cambio }] } },
+        },
+      ]),
+    ).toContain("Precisión")
+    expect(comprobar([{ ...p, metadata: { providerExecuted: true } }])).toBe("")
+    expect(comprobar([{ ...p, state: { ...p.state, metadata: { diff: "-" + cambio } } }])).toBe("")
+  })
+
+  test("una sola nota por lote, la prueba fallida conserva prioridad", () => {
+    expect(comprobar([edicion(cambio), edicion(cambio)]).split("Precisión")).toHaveLength(2)
+    expect(comprobar([edicion(cambio), comando(1)])).not.toContain("Precisión")
   })
 })
