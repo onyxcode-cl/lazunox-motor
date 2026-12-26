@@ -1153,7 +1153,36 @@ const layer = Layer.effect(
         )
       const sirve = (m: SessionV1.WithParts | undefined) => !!m && !!summaryText(m) && !MessageV2.resumenInventado(m)
 
-      const generar = Effect.fn("SessionCompaction.generar")(function* (recordatorio?: string, variante?: string) {
+      // Si el proveedor vuelve a rechazar el formato de un resumen manual, atender el pedido
+      // posterior con su propio modelo y el historial completo. No dar por terminado el turno.
+      let continuarTrasRechazo = false
+      const recuperarResumen = Effect.fnUntraced(function* (error: NonNullable<SessionV1.Assistant["error"]>) {
+        if (
+          input.auto ||
+          input.overflow ||
+          !siguiente ||
+          !SessionV1.APIError.isInstance(error) ||
+          error.data.isRetryable ||
+          ![400, 415, 422].includes(error.data.statusCode ?? 0) ||
+          SessionRetry.isQuota(error) ||
+          !input.messages.some(
+            (m) => m.info.role === "assistant" && m.info.summary && m.info.parentID === input.parentID && m.info.error,
+          )
+        ) {
+          return false
+        }
+        // Un envío desde la pausa exige un resumen válido. Si falló, el editor conserva el borrador.
+        if (yield* pausa.confirmar) return false
+        continuarTrasRechazo = true
+        return true
+      })
+
+      const generar = Effect.fn("SessionCompaction.generar")(function* (opciones: {
+        recordatorio?: string
+        variante?: string
+        recuperar?: typeof recuperarResumen
+      } = {}) {
+      const { recordatorio, variante } = opciones
       yield* pausa.esperar
       // Lazunox (resumen vacío): el reintento puede pedir otra variante de razonamiento (la mínima que admita el modelo).
       const user = { ...userMessage, model: variante === undefined ? eleccion : { ...eleccion, variant: variante } }
@@ -1191,6 +1220,7 @@ const layer = Layer.effect(
         // Sin respaldo, un modelo sin cuota dejaría la sesión llena aunque el turno ya siga con otro gratuito.
         respaldo: Respaldo.resolutor({ config, provider }),
         pausa,
+        recuperarResumen: opciones.recuperar,
       })
       const result = yield* processor.process({
         user,
@@ -1210,7 +1240,8 @@ const layer = Layer.effect(
       })
       return { processor, result }
       })
-      const primero = yield* generar()
+      const primero = yield* generar({ recuperar: recuperarResumen })
+      if (continuarTrasRechazo) return "continue"
       let processor = primero.processor
       let result = primero.result
 
@@ -1242,7 +1273,7 @@ const layer = Layer.effect(
           yield* Effect.logInfo("resumen robusto: el resumen no sigue la plantilla, un reintento")
           // El primero ya sirve. Se acepta antes de pedir otro, y un corte en el reintento no lo descarta.
           yield* aceptar(processor.message)
-          const segundo = yield* generar(RECORDATORIO_PLANTILLA).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          const segundo = yield* generar({ recordatorio: RECORDATORIO_PLANTILLA }).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 = segundo && segundo.result === "continue" && !segundo.processor.message.error ? yield* leer(segundo.processor.message.id) : undefined
           const quitar = (id: MessageID) =>
             session.removeMessage({ sessionID: input.sessionID, messageID: id }).pipe(Effect.catchCause(() => Effect.void))
@@ -1291,7 +1322,7 @@ const layer = Layer.effect(
             output: processor.message.tokens.output,
             variante: variante ?? "(sin variantes)",
           })
-          const otro = yield* generar(inventado ? RECORDATORIO_SIN_ACTIVIDAD : undefined, variante).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+          const otro = yield* generar({ recordatorio: inventado ? RECORDATORIO_SIN_ACTIVIDAD : undefined, variante }).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
           const t2 =
             otro && otro.result === "continue" && !otro.processor.message.error && otro.processor.message.finish !== undefined
               ? yield* leer(otro.processor.message.id)
@@ -1350,31 +1381,7 @@ const layer = Layer.effect(
         if (processor.message.finish === "length") incompleto = true
       }
 
-      if (processor.message.error) {
-        // Un resumen manual fallido se reintenta con la elección del pedido nuevo. Si el proveedor
-        // vuelve a rechazar el formato, cerrar solo ese intento y atender el pedido con el historial
-        // intacto. El error impide que completedSummary lo use para recortar la conversación.
-        const error = processor.message.error
-        if (
-          !input.auto &&
-          !input.overflow &&
-          siguiente &&
-          SessionV1.APIError.isInstance(error) &&
-          !error.data.isRetryable &&
-          [400, 415, 422].includes(error.data.statusCode ?? 0) &&
-          !SessionRetry.isQuota(error) &&
-          input.messages.some(
-            (m) => m.info.role === "assistant" && m.info.summary && m.info.parentID === input.parentID && m.info.error,
-          )
-        ) {
-          // Un envío desde la pausa exige un resumen válido. Si falló, el editor conserva el borrador.
-          if (yield* pausa.confirmar) return "stop"
-          processor.message.finish = "error"
-          yield* session.updateMessage(processor.message)
-          return "continue"
-        }
-        return "stop"
-      }
+      if (processor.message.error) return "stop"
 
       // Desde este punto ya no se admite pausar. Sólo el resumen validado y guardado puede ceder el turno.
       const enviar = yield* pausa.confirmar

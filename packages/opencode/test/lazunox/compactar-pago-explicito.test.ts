@@ -152,6 +152,7 @@ describe("un resumen a mano que falló y un pedido posterior", () => {
       yield* x.compactar("pago", false)
       expect(yield* x.modelos).toEqual(["pago"])
 
+      expect(x.errores).toHaveLength(1)
       // Un reintento con el nuevo modelo. El proveedor sí acepta el diálogo normal.
       yield* x.llm.error(400, { error: { message: "Tampoco se admite el resumen en este modelo" } })
       yield* x.llm.text("Respuesta al pedido gratuito.")
@@ -163,6 +164,8 @@ describe("un resumen a mano que falló y un pedido posterior", () => {
       expect(Array.isArray(dialogo.tools) && dialogo.tools.length > 0).toBe(true)
       expect(JSON.stringify(dialogo.messages)).toContain("LOTE-ORIGINAL")
       expect(JSON.stringify(dialogo.messages)).toContain("PEDIDO-NUEVO")
+      // Un error de sesión aquí dejaría el aviso de fallo encima de una respuesta correcta.
+      expect(x.errores).toHaveLength(1)
       expect(yield* resumenes(x.id)).toBe(0)
       const { msgs } = yield* todasLasPartes(x.id)
       expect(SoloGratis.activo(msgs)).toBe(true)
@@ -179,6 +182,7 @@ describe("un resumen a mano que falló y un pedido posterior", () => {
       yield* x.llm.text("No debe salir")
       yield* x.envia("test-model", true)
       expect(yield* x.modelos).toEqual(["pago", "test-model"])
+      expect(x.errores).toHaveLength(2)
       expect(yield* resumenes(x.id)).toBe(0)
     }),
   )

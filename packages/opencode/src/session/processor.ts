@@ -71,6 +71,8 @@ type Input = {
   model: Provider.Model
   /** Exclusivo del resumen. Una pausa conserva el intento y no cancela el trabajo de la sesión. */
   pausa?: Pick<PausaCompactacion.Turno, "esperar" | "plazo">
+  /** Un rechazo recuperado pertenece al intento de resumen, no termina el pedido de la persona. */
+  recuperarResumen?: (error: NonNullable<SessionV1.Assistant["error"]>) => Effect.Effect<boolean>
   /** Lazunox (6.10): respaldos válidos (solo config GLOBAL, coste cero). Sin él no hay respaldo. */
   respaldo?: Respaldo.Resolutor
 }
@@ -931,6 +933,11 @@ const layer = Layer.effect(
           return
         }
         ctx.assistantMessage.error = error
+        if (ctx.assistantMessage.summary && input.recuperarResumen && (yield* input.recuperarResumen(error))) {
+          // cleanup conserva el fallo en el historial. El diálogo sigue ocupado y puede responder.
+          ctx.assistantMessage.finish = "error"
+          return
+        }
         yield* events.publish(Session.Event.Error, {
           sessionID: ctx.assistantMessage.sessionID,
           error: ctx.assistantMessage.error,
