@@ -422,7 +422,8 @@ interface Pruebas {
 /** Con qué números compara un programa cada función. Sin definir si algo puede saltarse casos o no se sabe qué recibe. */
 function pruebas(programa: Texto, funciones: readonly Funcion[], exige: boolean): Pruebas | undefined {
   if (programa.codigo.length > MAX_CODIGO) return
-  const leido = leer(programa)
+  // Solo al medir cobertura. Las exigencias y el programa original se cotejan aparte.
+  const leido = leer(programa, "cobertura")
   if (!leido?.hechas.length) return
   const l = lector(leido.hechas, programa.python)
   if (l.azar || l.conEstado) return

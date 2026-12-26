@@ -97,11 +97,38 @@ export const cargados = (i: Instruccion) => {
   return trozos(nombres).map((n) => `${junto(n)} ${modulo}`)
 }
 
-export function leer({ codigo, python }: Texto): { hechas: Instruccion[]; carga: Set<string> } | undefined {
+/** Mostrar dos constantes si difieren no condiciona la comparación que viene justo después. */
+function muestraDiferencia(i: Instruccion, k: number, bloque: readonly Instruccion[]) {
+  const [si, condicion, salida, punto, metodo, args] = i.nodos
+  if (si !== "if" || i.nodos.length !== 6 || salida !== "console" || punto !== "." || metodo !== "log") return false
+  if (!esGrupo(condicion, "(") || condicion.nodos.length !== 3 || !esGrupo(args, "(")) return false
+  const [a, signo, b] = condicion.nodos
+  if (signo !== "!==" || typeof a !== "string" || typeof b !== "string" || a === b) return false
+  const declara = (n: number, nombre: string) => {
+    const nodos = bloque[n]?.nodos
+    return nodos?.[0] === "const" && nodos[1] === nombre && nodos[2] === "=" && NOMBRE.test(nombre)
+  }
+  if (!declara(k - 2, a) || !declara(k - 1, b)) return false
+  // Ninguna llamada, propiedad, interpolación ni asignación en el mensaje.
+  if (!args.nodos.every((x, j) => (j % 2 ? x === "," : typeof x === "string" && NOMBRE.test(x)))) return false
+  if (!args.nodos.includes(a) || !args.nodos.includes(b)) return false
+  const par = lados(bloque[k + 1]?.nodos ?? [], false)
+  return par?.length === 2 && par[0]?.length === 1 && par[0][0] === a && par[1]?.length === 1 && par[1][0] === b
+}
+
+export function leer(
+  { codigo, python }: Texto,
+  uso?: "cobertura",
+): { hechas: Instruccion[]; carga: Set<string> } | undefined {
   const vistos = new Set<string>()
-  const util = (i: Instruccion) => {
+  const diagnostico =
+    uso === "cobertura" &&
+    !python &&
+    codigo.includes("console.log") &&
+    codigo.indexOf("console") === codigo.lastIndexOf("console")
+  const util = (i: Instruccion, k: number, bloque: Instruccion[]) => {
     if (carga(i)) cargados(i).forEach((c) => vistos.add(c))
-    return cuenta(i)
+    return cuenta(i) && !(diagnostico && muestraDiferencia(i, k, bloque))
   }
   const piezas = (codigo.match(PIEZAS(python)) ?? []).filter(
     (p) => !/^(?:\/\/|\/\*)/.test(p) && !(python && p[0] === "#"),

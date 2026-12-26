@@ -291,6 +291,48 @@ describe("la comprobación vive en un archivo y la orden no cambia", () => {
   const verPrueba = (exit = 0) => orden("node --test ver.test.mjs", exit)
   const TOCA = editar("Math.round((t * 1) / c)")
 
+  const diagnostico = (instruccion: string, esperado = TECHO, tope = 60) =>
+    `for (let x = 0; x <= ${tope}; x++) for (let y = 1; y <= 20; y++) {
+  const obtenido = cajas(x, y)
+  const referencia = ${esperado}
+  ${instruccion}
+  assert.equal(obtenido, referencia)
+}`
+  const muestra = "if (obtenido !== referencia) console.log(x, y, obtenido, referencia)"
+  const trasDosFallos = (codigo: string) =>
+    seguir(
+      [editar("Math.floor(t / c)")],
+      [escribe(barre(TECHO))],
+      [ver(1)],
+      [escribe(codigo)],
+      [ver(1)],
+      [SUBE],
+      [ver()],
+    ).r
+
+  test("mostrar la diferencia antes de exigir la misma igualdad no vuelve a abrir el turno", () => {
+    const r = trasDosFallos(diagnostico(muestra))
+    expect(r.estado).toBe("suficiente")
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBeUndefined()
+    expect(ComprobacionCambio.falta(r)).toBe(false)
+  })
+
+  test.each([
+    ["otra expectativa", diagnostico(muestra, REDONDEO)],
+    ["menos entradas", diagnostico(muestra, TECHO, 6)],
+    ["omite la comparación", diagnostico("if (obtenido !== referencia) continue")],
+    ["salida anticipada", diagnostico("if (obtenido !== referencia) console.log(process.exit(0))")],
+    ["llamada adicional", diagnostico("if (obtenido !== referencia) console.log(ajusta(x))")],
+    ["reasigna la consola", "const console = otraConsola\n" + diagnostico(muestra)],
+    ["altera la referencia", diagnostico("if (obtenido !== referencia) console.log(obj.valor = obtenido)")],
+    ["rama alternativa", diagnostico(muestra + "; else continue")],
+  ])("el diagnóstico no borra el primer fallo si hay %s", (_, codigo) => {
+    const r = trasDosFallos(codigo)
+    expect(r.estado).not.toBe("suficiente")
+    expect(ComprobacionCambio.falta(r)).toBe(true)
+    expect(ComprobacionCambio.limite(r)).toBeTruthy()
+  })
+
   test("dos fallos con la misma orden conservan las dos exigencias", () => {
     const { r } = seguir(
       [editar("Math.floor(t / c)")],
