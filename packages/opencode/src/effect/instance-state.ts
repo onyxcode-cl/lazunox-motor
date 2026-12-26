@@ -1,4 +1,4 @@
-import { Deferred, Duration, Effect, ScopedCache, Scope } from "effect"
+import { Deferred, Effect, Exit, ScopedCache, Scope } from "effect"
 import { Cached } from "@opencode-ai/core/effect/cached"
 import type { InstanceContext } from "@/project/instance-context"
 import { InstanceRef, WorkspaceRef } from "./instance-ref"
@@ -7,11 +7,17 @@ import { WorkspaceContext } from "@/control-plane/workspace-context"
 
 const TypeId = "~opencode/InstanceState"
 
+interface Entry<A, E> {
+  readonly id: symbol
+  readonly ready: Deferred.Deferred<void>
+  result?: Exit.Exit<A, E>
+}
+
 export interface InstanceState<A, E = never, R = never> {
   readonly [TypeId]: typeof TypeId
-  readonly cache: ScopedCache.ScopedCache<string, A, E, R>
-  /** By directory: the signal of an init in progress, or `true` once its result is in the cache. */
-  readonly inits: Map<string, Deferred.Deferred<void> | true>
+  // Each init has its own key. Disposing an old one must never evict the replacement for the same directory.
+  readonly cache: ScopedCache.ScopedCache<symbol, A, E, R>
+  readonly inits: Map<string, Entry<A, E>>
 }
 
 export const context = Effect.gen(function* () {
@@ -31,28 +37,23 @@ export const make = <A, E = never, R = never>(
 ): Effect.Effect<InstanceState<A, E, Exclude<R, Scope.Scope>>, never, R | Scope.Scope> =>
   Effect.gen(function* () {
     const inits: InstanceState<A, E, R>["inits"] = new Map()
-    const cache = yield* ScopedCache.makeWith<string, A, E, R>({
+    const cache = yield* ScopedCache.make<symbol, A, E, R>({
       capacity: Number.POSITIVE_INFINITY,
-      // The init runs in the turn that first needs it. If the person stops that turn, keeping the interruption would end every
-      // later turn of the directory without a request or an error.
-      timeToLive: (exit) => (Cached.interrupted(exit) ? Duration.zero : Duration.infinity),
       lookup: () =>
         Effect.gen(function* () {
           return yield* init(yield* context)
         }),
     })
 
-    const off = registerDisposer((directory) => {
-      inits.delete(directory)
-      return Effect.runPromise(ScopedCache.invalidate(cache, directory))
-    })
-    yield* Effect.addFinalizer(() => Effect.sync(off))
-
-    return {
-      [TypeId]: TypeId,
-      cache,
-      inits,
-    }
+    const state: InstanceState<A, E, Exclude<R, Scope.Scope>> = { [TypeId]: TypeId, cache, inits }
+    const off = registerDisposer((key) => Effect.runPromise(remove(state, key)))
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        off()
+        inits.clear()
+      }),
+    )
+    return state
   })
 
 export const get = <A, E, R>(self: InstanceState<A, E, R>): Effect.Effect<A, E, R> =>
@@ -62,22 +63,27 @@ const read = <A, E, R>(self: InstanceState<A, E, R>, key: string): Effect.Effect
   Effect.uninterruptibleMask((restore) =>
     Effect.suspend(() => {
       const init = self.inits.get(key)
-      if (init === true) return restore(ScopedCache.get(self.cache, key))
-      // Whoever waits only learns that the init ended and looks again. If it was interrupted, one of them runs it.
-      if (init) return restore(Effect.andThen(Deferred.await(init), read(self, key)))
-      const mine = Deferred.makeUnsafe<void>()
+      if (init?.result) return restore(init.result)
+      if (init) return restore(Effect.andThen(Deferred.await(init.ready), read(self, key)))
+      const mine: Entry<A, E> = { id: Symbol(key), ready: Deferred.makeUnsafe<void>() }
       self.inits.set(key, mine)
-      return restore(ScopedCache.get(self.cache, key)).pipe(
-        Effect.onExit((exit) =>
-          Effect.sync(() => {
-            // Invalidated meanwhile: the directory already belongs to a newer init.
-            if (self.inits.get(key) === mine) {
-              if (Cached.interrupted(exit)) self.inits.delete(key)
-              else self.inits.set(key, true)
-            }
-            Deferred.doneUnsafe(mine, Effect.void)
-          }),
-        ),
+      return restore(ScopedCache.get(self.cache, mine.id)).pipe(
+        Effect.onExit((exit) => {
+          if (!Cached.interrupted(exit) && self.inits.get(key) === mine) {
+            mine.result = exit
+            return Deferred.succeed(mine.ready, undefined)
+          }
+          // Expiring at "now" would keep an interruption if the clock moves backwards. Close the entry
+          // before waking waiters, even when nobody will look up this directory again.
+          return ScopedCache.invalidate(self.cache, mine.id).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (self.inits.get(key) === mine) self.inits.delete(key)
+                Deferred.doneUnsafe(mine.ready, Effect.void)
+              }),
+            ),
+          )
+        }),
       )
     }),
   )
@@ -91,14 +97,21 @@ export const useEffect = <A, E, R, B, E2, R2>(
 
 export const has = <A, E, R>(self: InstanceState<A, E, R>) =>
   Effect.gen(function* () {
-    return yield* ScopedCache.has(self.cache, yield* directory)
+    const init = self.inits.get(yield* directory)
+    return init ? yield* ScopedCache.has(self.cache, init.id) : false
   })
 
+const remove = <A, E, R>(self: InstanceState<A, E, R>, key: string) =>
+  Effect.uninterruptible(
+    Effect.suspend(() => {
+      const init = self.inits.get(key)
+      if (!init) return Effect.void
+      self.inits.delete(key)
+      return ScopedCache.invalidate(self.cache, init.id).pipe(Effect.ensuring(Deferred.succeed(init.ready, undefined)))
+    }),
+  )
+
 export const invalidate = <A, E, R>(self: InstanceState<A, E, R>) =>
-  Effect.gen(function* () {
-    const key = yield* directory
-    self.inits.delete(key)
-    return yield* ScopedCache.invalidate(self.cache, key)
-  })
+  Effect.flatMap(directory, (key) => remove(self, key))
 
 export * as InstanceState from "./instance-state"

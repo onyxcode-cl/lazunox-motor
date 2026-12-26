@@ -2,7 +2,7 @@ import { expect } from "bun:test"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { $ } from "bun"
-import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
+import { Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import {
   disposeAllInstancesEffect,
@@ -440,5 +440,78 @@ it.live("InstanceState does not repeat an init that interrupts itself", () =>
     )
     expect(Exit.isFailure(yield* access(state, dir).pipe(Effect.exit))).toBe(true)
     expect(n).toBe(1)
+  }),
+)
+
+const preparing = Effect.gen(function* () {
+  const dir = yield* tmpdirScoped()
+  const started = yield* Deferred.make<void>()
+  const released: number[] = []
+  let n = 0
+  const state = yield* InstanceState.make(() =>
+    Effect.gen(function* () {
+      const mine = ++n
+      yield* Effect.addFinalizer(() => Effect.sync(() => void released.push(mine)))
+      if (mine > 1) return mine
+      yield* Deferred.succeed(started, undefined)
+      return yield* Effect.never
+    }),
+  )
+  return { dir, started, released, state }
+})
+
+it.live("InstanceState releases an interrupted init immediately even if the clock moves backwards", () =>
+  Effect.gen(function* () {
+    const { dir, started, released, state } = yield* preparing
+    const clock = yield* Clock.Clock
+    let now = clock.currentTimeMillisUnsafe()
+    const read = InstanceState.get(state).pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeMillis: Effect.sync(() => now),
+        currentTimeMillisUnsafe: () => now,
+        currentTimeNanos: clock.currentTimeNanos,
+        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+        sleep: (duration) => clock.sleep(duration),
+      }),
+      provideInstanceEffect(dir),
+    )
+    const owner = yield* read.pipe(Effect.forkChild)
+    yield* Deferred.await(started)
+    yield* Fiber.interrupt(owner)
+    now -= 3000
+    expect(released).toEqual([1])
+    expect(yield* InstanceState.has(state).pipe(provideInstanceEffect(dir))).toBe(false)
+    expect(yield* read).toBe(2)
+    expect(yield* read).toBe(2)
+  }),
+)
+
+it.live("an interrupted owner cannot remove the replacement after invalidation", () =>
+  Effect.gen(function* () {
+    const { dir, started, released, state } = yield* preparing
+    const owner = yield* access(state, dir).pipe(Effect.forkChild)
+    yield* Deferred.await(started)
+    yield* Effect.gen(function* () {
+      const waiting = yield* InstanceState.get(state).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* InstanceState.invalidate(state)
+      expect(yield* Fiber.join(waiting)).toBe(2)
+    }).pipe(provideInstanceEffect(dir))
+    yield* Fiber.interrupt(owner)
+    expect(yield* access(state, dir)).toBe(2)
+    expect(released).toEqual([1])
+  }),
+)
+
+it.live("InstanceState keeps non-interruption errors until explicitly invalidated", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    let n = 0
+    const state = yield* InstanceState.make(() =>
+      Effect.suspend(() => (++n === 1 ? Effect.fail("configuration error") : Effect.succeed(n))),
+    )
+    expect(yield* Effect.flip(access(state, dir))).toBe("configuration error")
+    expect(yield* Effect.flip(access(state, dir))).toBe("configuration error")
+    yield* InstanceState.invalidate(state).pipe(provideInstanceEffect(dir))
+    expect(yield* access(state, dir)).toBe(2)
   }),
 )
