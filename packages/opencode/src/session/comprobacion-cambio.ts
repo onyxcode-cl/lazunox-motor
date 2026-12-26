@@ -653,11 +653,14 @@ export function resumir(
       )
     )
   }
-  const mantiene = (ahora: Contrastes, antes: Contrastes) =>
-    repite(ahora, antes) ||
-    (!antes.programas.some((p) => reconstruidos.has(p)) &&
-      !ahora.programas.some((p) => reconstruidos.has(p)) &&
-      conFunciones(antes).every((v) => ValorEsperado.mantiene(conFunciones(ahora), v)))
+  const mantiene = (ahora: Contrastes, antes: Contrastes) => {
+    if (repite(ahora, antes)) return true
+    if (antes.programas.some((p) => reconstruidos.has(p)) || ahora.programas.some((p) => reconstruidos.has(p))) {
+      if (antes.programas.length !== 1 || ahora.programas.length !== 1) return false
+      if (!VerificadorEditado.renombraIndices(antes.programas[0]!, ahora.programas[0]!)) return false
+    }
+    return conFunciones(antes).every((v) => ValorEsperado.mantiene(conFunciones(ahora), v))
+  }
   let contraste: string | undefined
   let anterior = false
   let posterior: Resultado["posterior"]

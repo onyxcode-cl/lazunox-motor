@@ -1,7 +1,7 @@
 import { applyPatch } from "diff"
 import path from "node:path"
 import { LecturasSesion } from "./lecturas"
-import { esFuncion, leer, llano, locales, NOMBRE } from "./lectura-programa"
+import { esFuncion, leer, llano, locales, NOMBRE, PIEZAS } from "./lectura-programa"
 import { ProgramaComprobacion } from "./programa-comprobacion"
 
 // Conserva las dos huellas, nunca una segunda copia del archivo en la conversación.
@@ -111,6 +111,33 @@ export function reconstruir(ruta: string, historial: Cambio[], destinos: Program
     textos.push(nuevo)
   }
   return textos
+}
+
+/** Solo se renombran índices de bucles a nombres libres. Nunca propiedades, cadenas ni fórmulas. */
+export function renombraIndices(antes: ProgramaComprobacion.Programa, ahora: ProgramaComprobacion.Programa) {
+  if (antes.python !== ahora.python || antes.base !== ahora.base) return false
+  const a: string[] = antes.codigo.match(PIEZAS(antes.python)) ?? []
+  const b: string[] = ahora.codigo.match(PIEZAS(ahora.python)) ?? []
+  if (a.length !== b.length) return false
+  const nombres = new Map<string, string>()
+  for (const [i, x] of a.entries()) {
+    const y = b[i]!
+    if (x === y) {
+      if (nombres.has(x)) return false
+      continue
+    }
+    if (a[i - 1] === "." || a[i + 1] === ":" || a[i - 1] === "{" || a[i + 1] === "}") return false
+    const declara = antes.python
+      ? a[i - 1] === "for" && a[i + 1] === "in"
+      : a[i - 3] === "for" && a[i - 2] === "(" && a[i - 1] === "let" && a[i + 1] === "="
+    if (declara) {
+      if (nombres.size >= 8 || !NOMBRE.test(x) || !NOMBRE.test(y) || a.includes(y) || b.includes(x)) return false
+      if (nombres.has(x) || b.indexOf(y) !== i || a.indexOf(x) !== i) return false
+      nombres.set(x, y)
+    }
+    if (nombres.get(x) !== y) return false
+  }
+  return nombres.size > 0
 }
 
 export * as VerificadorEditado from "./verificador-editado"

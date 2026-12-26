@@ -13,6 +13,37 @@ const dos = guion("assert.equal(cajas(7, 3), 3)")
 const tres = guion("assert(cajas(9, 3) === 3)")
 const alta = { fin: 10, creado: uno, parche: "" }
 
+describe("renombrado de índices en una comprobación", () => {
+  const programa = (codigo: string, python = false) => ({ codigo, python, base: path.dirname(ruta) })
+  const js = "for (let i=0; i<100; i++) for (let j=1; j<10; j++) assert.equal(tasa(i, j), i / j)"
+  const cambia = js.replace(/\bi\b/g, "importe").replace(/\bj\b/g, "mes")
+  test("renombrado coherente con dos bucles y Python con sangría", () => {
+    expect(VerificadorEditado.renombraIndices(programa(js), programa(cambia))).toBe(true)
+    const py = "for n in range(80):\n    assert doble(n) == n * 2"
+    expect(VerificadorEditado.renombraIndices(programa(py, true), programa(py.replace(/\bn\b/g, "num"), true))).toBe(
+      true,
+    )
+  })
+  test.each([
+    cambia.replace("100", "99"),
+    cambia.replace("importe / mes", "mes / importe"),
+    cambia.replaceAll("mes", "importe"),
+    cambia.replaceAll("mes", "tasa"),
+    cambia.replace("tasa(importe", "tasa(i"),
+    cambia.replace("tasa(", "otra("),
+  ])("no equivale si cambia otra exigencia · %s", (texto) => {
+    expect(VerificadorEditado.renombraIndices(programa(js), programa(texto))).toBe(false)
+  })
+  test("un miembro o una clave abreviada también cambia la entrada", () => {
+    for (const arg of ["obj.i", "{i}"]) {
+      const original = js.replace("tasa(i,", "tasa(" + arg + ",")
+      expect(VerificadorEditado.renombraIndices(programa(original), programa(original.replace(/\bi\b/g, "k")))).toBe(
+        false,
+      )
+    }
+  })
+})
+
 function editar(antes: string, despues: string, inicio: number, archivo = ruta) {
   return {
     fin: inicio + 2,
