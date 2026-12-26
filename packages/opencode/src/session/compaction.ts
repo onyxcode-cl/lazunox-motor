@@ -66,6 +66,8 @@ export const compactacionSegura = MessageV2.compactacionSegura
 const summaryText = MessageV2.summaryText
 /** Marca del pedido reenviado tras un resumen. Su valor es la compactación que lo reenvió. */
 const REENVIO = "lazunox_reenvio"
+/** Marca del marcador cuando la persona eligió resumir con un modelo sin exigir tarifa cero, aunque su último pedido la exigiera. */
+const RESUMEN_ELEGIDO = "lazunox_resumen_elegido"
 /** Reintentos del resumen cuando el proveedor rechaza la petición por tamaño; cada uno reduce el presupuesto de la conversación. */
 export const REINTENTOS_DESBORDE = 3
 const FACTOR_DESBORDE = 0.7
@@ -353,7 +355,8 @@ export interface Interface {
     overflow?: boolean
     /** Lazunox: «compactar hasta aquí»; ya validado con `validateUpTo`. */
     tail?: MessageID
-    /** La elección actual exige tarifa cero. Sin ella se conserva la del último pedido. */
+    /** `true` exige tarifa cero. `false` es la elección expresa de `model` sin ese límite: vale para este resumen y para nada más.
+     * Sin el campo se conserva el límite del último pedido. */
     freeOnly?: boolean
   }) => Effect.Effect<void>
   /** Lazunox: comprueba un `upTo` antes de crear la compactación (mensaje de la persona visible y cola que cabe). */
@@ -823,7 +826,11 @@ const layer = Layer.effect(
         throw new Error(`Compaction parent must be a user message: ${input.parentID}`)
       }
       const userMessage = parent.info
-      const freeOnly = SoloGratis.activo(input.messages, userMessage.id)
+      const limite = SoloGratis.activo(input.messages, userMessage.id)
+      // Lo que la persona pidió después manda: un resumen que quedó pendiente no cobra a quien ya volvió a «solo gratis».
+      const posterior = SoloGratis.activo(input.messages.slice(index + 1))
+      const pagoElegido = parent.parts.some((part) => part.type === "text" && part.metadata?.[RESUMEN_ELEGIDO] === true)
+      const freeOnly = posterior || (limite && !pagoElegido)
       const compactionPart = parent.parts.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
 
       // El marcador solo lleva agente y modelo. El contrato pertenece al turno activo, nunca al resumen.
@@ -848,7 +855,8 @@ const layer = Layer.effect(
       const agent = yield* agents.get("compaction")
       // También al compactar a mano, el modelo elegido va en el marcador. El del agente es una preferencia auxiliar.
       const parentModel = yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
-      const model = agent.model
+      // Sin límite solo se eligió ese modelo. El del agente podría ser otro de pago.
+      const model = agent.model && !pagoElegido
         ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(
             Effect.map((candidate) => (admiteAuxiliar(parentModel, candidate) ? candidate : parentModel)),
             Effect.catchTag("ProviderModelNotFoundError", (error) =>
@@ -1013,7 +1021,7 @@ const layer = Layer.effect(
         const base = SoloGratis.marcador()
         yield* session.updatePart({
           ...base,
-          metadata: { ...(freeOnly ? base.metadata : {}), [REENVIO]: userMessage.id, [MessageV2.DE_COMPACTACION]: userMessage.id, [Continuidad.ORIGINAL]: Continuidad.identidad(pedido) },
+          metadata: { ...(limite ? base.metadata : {}), [REENVIO]: userMessage.id, [MessageV2.DE_COMPACTACION]: userMessage.id, [Continuidad.ORIGINAL]: Continuidad.identidad(pedido) },
           id: PartID.ascending(),
           sessionID: input.sessionID,
           messageID: copia.id,
@@ -1347,7 +1355,7 @@ const layer = Layer.effect(
                 [MessageV2.DE_COMPACTACION]: userMessage.id,
                 ...(aviso ? { [PedidoPendiente.AVISO]: aviso } : {}),
                 ...(conservado.citado ? { [Continuidad.CITADO]: true } : {}),
-                ...(freeOnly ? SoloGratis.marca : {}),
+                ...(limite ? SoloGratis.marca : {}),
               },
               synthetic: true,
               text,
@@ -1437,7 +1445,17 @@ const layer = Layer.effect(
         ...(input.tail ? { tail_start_id: input.tail, manual_tail: true } : {}),
       })
       // La marca viaja con el resumen: al compactar, el pedido que la llevaba puede salir del historial.
-      if (gratis) yield* session.updatePart({ id: PartID.ascending(), messageID: msg.id, sessionID: msg.sessionID, ...SoloGratis.marcador() })
+      // Con un pago elegido también: lo que el motor escriba después del resumen sigue teniendo el límite del pedido.
+      if (gratis) {
+        const base = SoloGratis.marcador()
+        yield* session.updatePart({
+          ...base,
+          metadata: { ...base.metadata, ...(input.freeOnly === false ? { [RESUMEN_ELEGIDO]: true } : {}) },
+          id: PartID.ascending(),
+          messageID: msg.id,
+          sessionID: msg.sessionID,
+        })
+      }
     })
 
     return Service.of({
