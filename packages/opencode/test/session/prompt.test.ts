@@ -696,6 +696,48 @@ for (const [reason, options, text, auxiliary] of [
   )
 }
 
+it.instance("an empty reply and a plan closure each keep one outstanding title per session", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const { prompt, sessions, chat } = yield* boot({})
+    const other = yield* sessions.create({})
+    const gate = defer<void>()
+    yield* Effect.addFinalizer(() => Effect.sync(() => gate.resolve()))
+    const isTitle = (hit: { body: unknown }) => JSON.stringify(hit.body).includes("Return it inside <title>")
+    yield* llm.pushMatch(
+      isTitle,
+      ...Array.from({ length: 4 }, () => reply().wait(gate.promise).text("<title>Plan del día</title>").stop()),
+    )
+
+    // Hold both title streams until the main turns have finished, including their automatic continuations.
+    yield* user(chat.id, "Consulta A\nResponde en una línea.")
+    yield* llm.text(" ")
+    yield* llm.text("Respuesta A")
+    const answer = yield* prompt.loop({ sessionID: chat.id })
+    expect(answer.parts.some((p) => p.type === "text" && p.text === "Respuesta A")).toBe(true)
+
+    yield* user(other.id, "Consulta B\nOrganiza el día.")
+    const todos = yield* Todo.Service
+    const task = { content: "Organizar el día", priority: "medium", status: "in_progress" }
+    yield* todos.update({ sessionID: other.id, todos: [task] })
+    yield* llm.text("Respuesta B")
+    yield* llm.tool("todowrite", { todos: [{ ...task, status: "completed" }] })
+    yield* prompt.loop({ sessionID: other.id })
+    expect((yield* todos.get(other.id))[0]?.status).toBe("completed")
+
+    yield* sessions.setTitle({ sessionID: chat.id, title: "Título manual" })
+    gate.resolve()
+    expect(yield* savedTitle(other.id)).toBe("Plan del día")
+    expect((yield* sessions.get(chat.id)).title).toBe("Título manual")
+    const hits = yield* llm.hits
+    const titles = hits.filter(isTitle)
+    expect(hits.length - titles.length).toBe(4)
+    expect(titles).toHaveLength(2)
+    for (const text of ["Consulta A", "Consulta B"])
+      expect(titles.filter((hit) => JSON.stringify(hit.body).includes(text))).toHaveLength(1)
+  }),
+)
+
 it.instance("loop calls LLM and returns assistant message", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

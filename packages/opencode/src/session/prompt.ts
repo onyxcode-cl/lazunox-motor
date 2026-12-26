@@ -415,6 +415,7 @@ const layer = Layer.effect(
       return parts
     })
 
+    const titulosEnCurso = yield* InstanceState.make(() => Effect.sync(() => new Set<SessionID>()))
     const title = Effect.fn("SessionPrompt.ensureTitle")(function* (input: {
       session: Session.Info
       history: SessionV1.WithParts[]
@@ -459,6 +460,23 @@ const layer = Layer.effect(
         if (!cfg.small_model && (gratis || (!cfg.agent?.title && !cfg.small_model_por_servicio?.[input.providerID])))
           return yield* guardar(fallback.trim())
       }
+      // Al recuperar una respuesta vacía o cerrar el plan, el bucle vuelve a su primer paso.
+      // Solo la fibra que reservó el título puede soltarlo, también al interrumpirse o fallar.
+      const pendientes = yield* InstanceState.get(titulosEnCurso)
+      const id = input.session.id
+      const reservado = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          if (pendientes.has(id)) return false
+          pendientes.add(id)
+          return true
+        }),
+        (propio) =>
+          Effect.sync(() => {
+            if (propio) pendientes.delete(id)
+          }),
+      )
+      // El título puede haberse guardado desde que el bucle leyó la sesión.
+      if (!reservado || !Session.isDefaultTitle((yield* sessions.get(id)).title)) return
       const candidato = ag.model
         ? yield* modeloDisponible(ag.model)
         : yield* provider.getSmallModel(input.providerID, input.modelID)
@@ -488,7 +506,7 @@ const layer = Layer.effect(
           Effect.orDie,
         )
       yield* guardar(finalTitle(text, fallback))
-    })
+    }, Effect.scoped)
 
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
       task: SessionV1.SubtaskPart
