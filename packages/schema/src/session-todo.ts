@@ -1,6 +1,7 @@
 export * as SessionTodo from "./session-todo"
 
 import { Schema } from "effect"
+import { optional } from "./schema"
 import { define, inventory } from "./event"
 import { SessionID } from "./session-id"
 
@@ -37,6 +38,8 @@ const Updated = define({
   schema: {
     sessionID: SessionID,
     todos: Schema.Array(Info),
+    // No se infiere del último mensaje. Una herramienta puede terminar después de admitir otro pedido.
+    turno: optional(Schema.String),
   },
 })
 export const Event = { Updated, Definitions: inventory(Updated) }

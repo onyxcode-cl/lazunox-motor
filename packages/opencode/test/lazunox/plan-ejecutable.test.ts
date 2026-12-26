@@ -1,6 +1,9 @@
 // Lazunox 2D (P09 + P35): plan ejecutable. Funciones puras + la herramienta `todowrite` con shell real y base de datos real.
 // Incluye la amenaza S2: `verificar` NO es una vía para ejecutar sin permiso.
 import { afterEach, describe, expect, test } from "bun:test"
+import { GlobalBus } from "@/bus/global"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -8,7 +11,7 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Permission } from "../../src/permission"
 import type { Tool } from "../../src/tool/tool"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Schema } from "effect"
 import { ChildProcessSpawner } from "effect/unstable/process"
 import fs from "fs"
 import path from "path"
@@ -297,6 +300,39 @@ it.instance(
     expect(r.output).toContain(
       "En curso: «primera». Al terminarla, márcala completed junto con la llamada que empiece «siguiente».",
     )
+  }),
+)
+
+it.instance(
+  "todo.updated conserva el turno de origen al entrar otro pedido antes de guardar, incluso al vaciar el plan",
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const sessionID = (yield* sessions.create({})).id
+    const tool = yield* herramienta
+    const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") }
+    const pedido = (id: MessageID) =>
+      sessions.updateMessage({ id, sessionID, model, agent: "build", role: "user", time: { created: Date.now() } })
+    const origen = MessageID.ascending()
+    const siguiente = MessageID.ascending()
+    yield* pedido(origen)
+    const flujo: unknown[] = []
+    const listener = ({ payload }: { payload: { type: string; properties?: Record<string, unknown> } }) => {
+      const props = payload.properties
+      if (props?.sessionID !== sessionID) return
+      if (payload.type === "message.updated") flujo.push("pedido")
+      if (payload.type === "todo.updated") flujo.push({ turno: props.turno, todos: props.todos })
+    }
+    GlobalBus.on("event", listener)
+    yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", listener)))
+    const encode = Schema.encodeSync(Todo.Event.Updated.data)
+    expect(encode({ sessionID, todos: [], turno: undefined })).not.toHaveProperty("turno")
+    expect(encode({ sessionID, todos: [], turno: siguiente })).toHaveProperty("turno", siguiente)
+    const ctx = contexto(sessionID, { extra: { turno: origen }, ask: () => pedido(siguiente).pipe(Effect.asVoid) })
+    const todos = [t("primera tarea", "completed")]
+    yield* tool.execute({ todos }, ctx)
+    yield* tool.execute({ todos: [] }, contexto(sessionID, { extra: { turno: siguiente } }))
+    yield* tool.execute({ todos }, contexto(sessionID))
+    expect(flujo).toEqual(["pedido", { turno: origen, todos }, { turno: siguiente, todos: [] }, { turno: undefined, todos }])
   }),
 )
 

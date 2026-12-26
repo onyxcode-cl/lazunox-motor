@@ -38,8 +38,10 @@ export function conservarVerificar(
   })
 }
 
+type Actualizacion = { sessionID: SessionID; todos: ReadonlyArray<Info>; turno?: string }
+
 export interface Interface {
-  readonly update: (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) => Effect.Effect<void>
+  readonly update: (input: Actualizacion) => Effect.Effect<void>
   readonly get: (sessionID: SessionID) => Effect.Effect<Info[]>
   readonly retirarCanceladas: (sessionID: SessionID, tareas: ReadonlyArray<Pick<Info, "id" | "content">>) => Effect.Effect<void>
 }
@@ -52,7 +54,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
 
-    const update = Effect.fn("Todo.update")(function* (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) {
+    const update = Effect.fn("Todo.update")(function* (input: Actualizacion) {
       const todos = yield* db
         .transaction((tx) =>
           Effect.gen(function* () {
@@ -87,7 +89,11 @@ const layer = Layer.effect(
           }),
         )
         .pipe(Effect.orDie)
-      yield* events.publish(Event.Updated, { sessionID: input.sessionID, todos })
+      yield* events.publish(Event.Updated, {
+        sessionID: input.sessionID,
+        todos,
+        ...(input.turno ? { turno: input.turno } : {}),
+      })
     })
 
     const get = Effect.fn("Todo.get")(function* (sessionID: SessionID) {

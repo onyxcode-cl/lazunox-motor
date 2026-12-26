@@ -229,7 +229,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 writtenFiles(item.id, args, output.metadata),
                 ctx.messages,
               )
-              if (completed) yield* todos.update({ sessionID: ctx.sessionID, todos: completed.todos })
+              if (completed)
+                yield* todos.update({
+                  sessionID: ctx.sessionID,
+                  turno: input.processor.message.parentID,
+                  todos: completed.todos,
+                })
               const aviso = completed?.notice ?? SessionReminders.avanceEnResultado(previous)
               if (aviso) output.output += `\n\n${aviso}`
             }

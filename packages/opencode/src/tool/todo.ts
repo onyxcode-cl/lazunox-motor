@@ -263,6 +263,7 @@ export const TodoWriteTool = Tool.define(
               const plan = ordenarDependencias(entrantes)
               if (typeof plan === "string") throw new Error(plan)
 
+              const turno = typeof ctx.extra?.turno === "string" ? ctx.extra.turno : undefined
               const pendientes = porVerificar(previas, entrantes)
               let final: Todo.Info[] = entrantes
               const resultados: ResultadoVerificacion[] = []
@@ -272,7 +273,7 @@ export const TodoWriteTool = Tool.define(
               if (pendientes.length > 0) {
                 // Estado provisional guardado ANTES de correr nada: si el permiso se niega o la llamada se cancela, la tarea
                 // ya quedó en curso (nunca «hecha» sin comprobar).
-                yield* todo.update({ sessionID: ctx.sessionID, todos: provisional(entrantes, pendientes, plan) })
+                yield* todo.update({ sessionID: ctx.sessionID, turno, todos: provisional(entrantes, pendientes, plan) })
                 // El shell recibe el contexto de ESTA llamada: mismas reglas de permiso, mismos topes y `soloLectura`. Su
                 // `metadata` se anula para que su salida no pise la de la lista.
                 const shellCtx = { ...ctx, metadata: () => Effect.void } as unknown as Tool.Context
@@ -319,7 +320,7 @@ export const TodoWriteTool = Tool.define(
                 final = aplicarFallos(entrantes, fallos, plan)
               }
 
-              yield* todo.update({ sessionID: ctx.sessionID, todos: final })
+              yield* todo.update({ sessionID: ctx.sessionID, turno, todos: final })
 
               return {
                 title: `${final.filter((x) => x.status !== "completed").length} todos`,
@@ -332,13 +333,13 @@ export const TodoWriteTool = Tool.define(
                   informe(entrantes, resultados, final),
                 metadata: {
                   todos: final,
-                  ...(ejecuciones.length && ctx.callID && typeof ctx.extra?.turno === "string"
+                  ...(ejecuciones.length && ctx.callID && turno !== undefined
                     ? {
                         registroPlan: {
                           sessionID: ctx.sessionID,
                           messageID: ctx.messageID,
                           callID: ctx.callID,
-                          turno: ctx.extra.turno,
+                          turno,
                           ejecuciones,
                         },
                       }
