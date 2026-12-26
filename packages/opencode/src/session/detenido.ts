@@ -55,10 +55,15 @@ export const es = (m: { parts: readonly Parte[] }) => vigente(m)?.tipo === "pedi
 export const marca = (d: Datos) =>
   ({ type: "text", text: "", synthetic: true, ignored: true, metadata: { [MARCA]: d } }) as const
 
+/** Metadato de la copia del pedido que acompaña al mensaje que lo retoma. La app no la repite, y para el modelo es texto de la persona. */
+export const RETOMADO = "lazunox_retomado"
+const esRetomado = (p: Parte) => p.type === "text" && p.metadata?.[RETOMADO] === true
+
 /** Todo lo que el pedido decía, con el contenido de los archivos de texto que adjuntó. */
 export function original(m: SessionV1.WithParts) {
   return m.parts
     .flatMap((p) => {
+      if (esRetomado(p)) return []
       if (p.type === "text") return p.ignored || !p.text.trim() ? [] : [p.text]
       if (p.type === "subtask") return [p.prompt]
       if (p.type === "file") return [`[Adjunto: ${p.filename ?? p.mime}]`]
@@ -102,8 +107,12 @@ const PLAN_PEGADO = /\n\nPlan: (?:si|marqué) «[^\n]*$/
 /** Las llamadas que solo repiten la orden: su lista de tareas, lo que se le encargó a un ayudante y la lectura del propio pedido. Lo demás son hechos. */
 export function sinOrden(p: Parte): Parte {
   if (p.type !== "tool") return p
-  if (p.state.status === "completed" && PedidoPendiente.nombraCopia(JSON.stringify(p.state.input)))
-    return { ...p, state: { ...p.state, input: {}, output: COPIA } }
+  if (p.state.status === "completed") {
+    if (PedidoPendiente.nombraCopia(JSON.stringify(p.state.input)))
+      return { ...p, state: { ...p.state, input: {}, output: COPIA } }
+    // Una búsqueda en la carpeta de salidas también la encuentra.
+    if (PedidoPendiente.nombraCopia(p.state.output)) return { ...p, state: { ...p.state, output: COPIA } }
+  }
   if (p.tool === "todowrite") {
     const state = { ...p.state, input: { todos: [] } }
     return { ...p, state: state.status === "completed" ? { ...state, output: LISTA } : state }
@@ -183,7 +192,17 @@ export function trasladada(p: Parte, id: (id: string) => string | undefined): Pa
 /** El mensaje tal como lo lee el modelo. Lo que no está detenido vuelve intacto, el mismo objeto. */
 export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.WithParts {
   const d = vigente(m)
-  if (!d) return m
+  // Como texto interno, un resumen hecho a mitad no lo contaría entre lo que pidió la persona, y lo que falta se perdería.
+  // Si este mensaje también se detuvo y se retomó, el pedido va con el que lo retomó a él.
+  if (!d)
+    return m.parts.some(esRetomado)
+      ? {
+          ...m,
+          parts: m.parts.flatMap((p) =>
+            !esRetomado(p) ? [p] : datos(m)?.retomado ? [] : [{ ...p, synthetic: false }],
+          ),
+        }
+      : m
   const propia = parte(m)!
   // El límite «solo gratis» y las demás marcas invisibles del mensaje siguen valiendo.
   const invisibles = m.parts.filter((p) => (p.type === "text" && p.ignored) || deEstado(p))
@@ -195,10 +214,7 @@ export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.Wit
         {
           ...propia,
           ignored: false,
-          text:
-            d.tipo === "aviso"
-              ? NOTA_AVISO
-              : nota(m.parts.some((p) => p.type === "file")),
+          text: d.tipo === "aviso" ? NOTA_AVISO : nota(m.parts.some((p) => p.type === "file")),
         },
         ...invisibles.filter((p) => p !== propia),
       ],

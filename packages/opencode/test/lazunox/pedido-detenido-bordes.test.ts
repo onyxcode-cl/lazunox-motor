@@ -492,6 +492,41 @@ describe("lo que quedó a medias al detener", () => {
     }),
   )
 
+  it.instance("volver a detenerlo lo anula otra vez, y retomarlo de nuevo lo trae una sola vez como pedido", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.detenido(id, A)
+      yield* x.hecho(id, B)
+      yield* x.detenido(id, "Retoma la tarea que detuve.")
+      yield* x.hecho(id, "Otra cosa.")
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      const texto = yield* ultimo(x)
+      expect(texto.match(/retoma con este mensaje[^"]*/g)).toHaveLength(1)
+      expect(texto.match(/retoma con este mensaje[^"]*/)![0].match(/ORDEN-ALFA/g)).toHaveLength(1)
+    }),
+  )
+
+  it.instance("lo retomado sobrevive a un resumen hecho a mitad", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "Hola.")
+      yield* x.detenido(id, A)
+      yield* compactar(x, id)
+      yield* x.llm.push(
+        reply()
+          .tool("bash", { command: "echo EFECTO-HECHO", description: "marca" })
+          .usage({ input: 99_000, output: 50 }),
+      )
+      yield* x.llm.text("## Objective\n- nada")
+      yield* x.llm.text("Hecho.")
+      yield* x.pide(id, "Retoma la tarea que detuve.")
+      expect(yield* ultimo(x)).toContain("ORDEN-ALFA")
+    }),
+  )
+
   it.instance("deshacer esa orden lo vuelve a detener", () =>
     Effect.gen(function* () {
       const x = yield* montar()
@@ -538,9 +573,7 @@ describe("lo que quedó a medias al detener", () => {
     const { id } = yield* x.nueva()
     const largo = `${A}\n${"Detalle del encargo. ".repeat(1_500)}`
     yield* x.llm.push(
-      reply()
-        .tool("bash", { command: "echo EFECTO-HECHO", description: "marca" })
-        .usage({ input: 99_000, output: 50 }),
+      reply().tool("bash", { command: "echo EFECTO-HECHO", description: "marca" }).usage({ input: 99_000, output: 50 }),
     )
     yield* x.llm.text("## Objective\nnada")
     yield* x.llm.hang
@@ -642,19 +675,38 @@ describe("lo que quedó a medias al detener", () => {
         {
           info: { id: "m1", role: "assistant" },
           parts: [
-            llamada("write", { status: "error", error: "cortada", input: { filePath: "RUTA.md", content: "ORDEN-ALFA" } }),
+            llamada("write", {
+              status: "error",
+              error: "cortada",
+              input: { filePath: "RUTA.md", content: "ORDEN-ALFA" },
+            }),
             llamada("edit", { status: "pending", input: {}, raw: "ORDEN-ALFA" }),
             llamada("bash", { status: "error", error: "cortada", input: { command: "rm COSA" } }),
-            llamada("read", { status: "completed", input: { filePath: PedidoPendiente.nuevaRuta("m0") }, output: "ORDEN-ALFA" }),
+            llamada("read", {
+              status: "completed",
+              input: { filePath: PedidoPendiente.nuevaRuta("msg_0") },
+              output: "ORDEN-ALFA",
+            }),
             llamada("grep", { status: "completed", input: { pattern: "x" }, output: "HALLADO" }),
+            llamada("write", {
+              status: "completed",
+              input: { filePath: "crear_pedido_test.py" },
+              output: "ESCRITO crear_pedido_msg.py",
+            }),
+            llamada("bash", {
+              status: "completed",
+              input: { command: "rg -r . ../tool-output" },
+              output: `${PedidoPendiente.nuevaRuta("msg_0")}: ORDEN-ALFA`,
+            }),
             Detenido.marca({ tipo: "respuesta" }),
           ],
         } as unknown as SessionV1.WithParts,
         () => "",
       ).parts,
     )
-    expect(visto).not.toMatch(/ORDEN-ALFA|_pedido_/)
-    for (const queda of ["RUTA.md", "rm COSA", "HALLADO"]) expect(visto).toContain(queda)
+    expect(visto).not.toMatch(/ORDEN-ALFA|_pedido_msg_\d/)
+    for (const queda of ["RUTA.md", "rm COSA", "HALLADO", "crear_pedido_test.py", "ESCRITO"])
+      expect(visto).toContain(queda)
   })
 })
 

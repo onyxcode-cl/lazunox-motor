@@ -203,7 +203,7 @@ export const marcar = (part: SessionV1.TextPart, max: number, ruta?: string, hue
 export const nuevaRuta = (mensaje: string) => path.join(TRUNCATION_DIR, `${ToolID.ascending()}${DE}${mensaje}`)
 const DE = "_pedido_"
 /** ¿Nombra este texto la copia de un pedido? */
-export const nombraCopia = (texto: string) => texto.includes(DE)
+export const nombraCopia = (texto: string) => /tool_\w+?_pedido_msg_\w/.test(texto)
 
 export async function guardar(ruta: string, texto: string) {
   await fs.mkdir(path.dirname(ruta), { recursive: true })
@@ -217,7 +217,9 @@ export async function copias(mensajes: ReadonlySet<string>) {
     const [, de] = nombre.split(DE)
     return de && mensajes.has(de) ? [{ de, ruta: path.join(TRUNCATION_DIR, nombre) }] : []
   })
-  return Promise.all(suyas.map(async (c) => ({ ...c, texto: await fs.readFile(c.ruta, "utf8") })))
+  // Una que no se pueda leer tampoco la lee el agente: no debe impedir retirar las demás.
+  const leidas = await Promise.allSettled(suyas.map(async (c) => ({ ...c, texto: await fs.readFile(c.ruta, "utf8") })))
+  return leidas.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []))
 }
 
 /** Una conversación duplicada tiene sus propias copias: retirarlas o reponerlas en una no toca la otra. */

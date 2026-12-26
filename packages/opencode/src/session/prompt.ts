@@ -1364,7 +1364,7 @@ const layer = Layer.effect(
               // Lo que se detuvo antes de escribir este deja de ser una orden antes de que el modelo lea los dos juntos.
               for (const marca of enCurso.sinAnotar(input.sessionID)) {
                 const corte = yield* Parada.corteDe(db, marca)
-                if (corte !== undefined) yield* detenidos.marcar(marca, corte)
+                if (corte !== undefined) cambiados.push(...(yield* detenidos.marcar(marca, corte)))
               }
               const ultimo = (yield* MessageV2.page({ sessionID: input.sessionID, limit: 1, partType: "compaction" }).pipe(
                 Effect.provideService(Database.Service, database),
@@ -1424,6 +1424,7 @@ const layer = Layer.effect(
                     type: "text",
                     synthetic: true,
                     text: `La persona retoma con este mensaje el pedido que había detenido:\n\n${retomado.texto}`,
+                    metadata: { [Detenido.RETOMADO]: true },
                   })
                   yield* sessions.updatePart(parte)
                   parts.push(parte)

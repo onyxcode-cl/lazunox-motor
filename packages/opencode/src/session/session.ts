@@ -756,6 +756,10 @@ const layer: Layer.Layer<
       for (const msg of copiar) idMap.set(msg.info.id, MessageID.ascending())
       const originales = new Set<string>(msgs.map((m) => m.info.id))
       const trasladar = (id: string) => (originales.has(id) ? idMap.get(id) : id)
+      // Un ayudante lee las copias de quien le encargó el trabajo: si tuviera las suyas, seguirían en disco al detener el pedido.
+      const suya = <P extends SessionV1.Part>(part: P) =>
+        hija && !Detenido.parte({ parts: [part] }) ? part : PedidoPendiente.trasladada(part, idMap)
+      const conCopias = new Map(hija ? [] : idMap)
 
       for (const msg of copiar) {
         const newID = idMap.get(msg.info.id)!
@@ -774,18 +778,19 @@ const layer: Layer.Layer<
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
-            ...PedidoPendiente.trasladada(Detenido.trasladada(part, trasladar), idMap),
+            ...suya(Detenido.trasladada(part, trasladar)),
             id: PartID.ascending(),
             messageID: cloned.id,
             sessionID: session.id,
           }
+          if (Detenido.vigente({ parts: [p] })) conCopias.delete(msg.info.id)
           if (p.type === "compaction" && p.tail_start_id) {
             p.tail_start_id = idMap.get(p.tail_start_id)
           }
           yield* updatePart(p)
         }
       }
-      yield* Effect.tryPromise(() => PedidoPendiente.duplicar(idMap)).pipe(
+      yield* Effect.tryPromise(() => PedidoPendiente.duplicar(conCopias)).pipe(
         Effect.catchCause((cause) => Effect.logWarning("no se pudieron duplicar las copias de los pedidos", { cause })),
       )
       return session

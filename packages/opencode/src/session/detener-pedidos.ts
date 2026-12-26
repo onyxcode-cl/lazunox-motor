@@ -233,6 +233,7 @@ export function crear(deps: {
     })
     const primero = nuevos[0]
     const deAyudantes: SessionV1.Info[] = []
+    const lejanos: SessionV1.Info[] = []
     if (primero) {
       const detenidos = new Set(nuevos.map((n) => n.m.info.id))
       // Con el reloj justo, la respuesta que se corta pudo crearse un instante después de pulsar Detener.
@@ -240,7 +241,8 @@ export function crear(deps: {
         (m, i) =>
           i > primero.i &&
           m.info.role === "assistant" &&
-          (m.info.time.created <= hora || detenidos.has(m.info.parentID)),
+          // Lo que contestó a un pedido ya terminado es de ese, aunque este se guardara justo antes.
+          (detenidos.has(m.info.parentID) || (m.info.time.created <= hora && m.info.parentID !== cierre?.parentID)),
       )
       const canceladas = suyas.some(lista) ? yield* cancelarTareas(sessionID, primero.m.info.id) : undefined
       for (const { m, tipo } of nuevos)
@@ -258,6 +260,11 @@ export function crear(deps: {
         primero.i,
         hora,
       )
+      // Si lo detenido era el mensaje que retomó otro pedido, ese también vuelve a quedar detenido, por lejos que esté.
+      const deNuevo = (d: Detenido.Datos, m: SessionV1.WithParts) =>
+        detenidos.has(d.retomado as MessageID) && !msgs.some((x) => x.info.id === m.info.id)
+      if ((yield* retomadores(sessionID)).some((id) => detenidos.has(id)))
+        lejanos.push(...(yield* cambiar(yield* leer(sessionID), deNuevo, undefined, hora)))
       // El encargo a un ayudante es parte del pedido: si después se le vuelve a hablar, tampoco debe leerlo como orden.
       for (const hija of yield* propios(sessionID, suyas)) {
         if (vistas.has(hija)) continue
@@ -274,7 +281,7 @@ export function crear(deps: {
     }
     // También los que marcó otra vuelta de esta misma parada: pudo cortarse antes de retirar sus copias.
     const marcados = msgs.filter((m) => m.info.role === "user" && Detenido.vigente(m)?.hora === hora)
-    return [...marcados, ...nuevos.map((n) => n.m)].map((m) => m.info).concat(deAyudantes)
+    return [...marcados, ...nuevos.map((n) => n.m)].map((m) => m.info).concat(lejanos, deAyudantes)
   })
 
   /** Un resumen hecho a mitad del pedido lo cuenta como trabajo en curso. Se sustituye por lo que consta guardado. */
@@ -343,7 +350,9 @@ export function crear(deps: {
           { behavior: "immediate" },
         )
         for (const [ruta, texto] of Object.entries(estado.copias))
-          yield* Effect.promise(() => (estado.vale ? PedidoPendiente.reponer(ruta, texto) : PedidoPendiente.quitar(ruta)))
+          yield* Effect.promise(() =>
+            estado.vale ? PedidoPendiente.reponer(ruta, texto) : PedidoPendiente.quitar(ruta),
+          )
       }
     },
     (efecto) => copiasDeUnaEnUna.withPermits(1)(efecto),
@@ -366,14 +375,34 @@ export function crear(deps: {
     })
   })
 
+  /** Los mensajes con los que se retomó algo en esta conversación. `instr` evita interpretar el JSON de cada parte de una muy larga. */
+  const retomadores = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const filas = yield* db
+      .select({ data: PartTable.data })
+      .from(PartTable)
+      .where(and(eq(PartTable.session_id, sessionID), sql`instr(${PartTable.data}, '"retomado"') > 0`))
+      .all()
+      .pipe(Effect.orDie)
+    return [
+      ...new Set(
+        filas.flatMap((x) => {
+          const id = Detenido.datos({ parts: [x.data as SessionV1.Part] })?.retomado
+          return id ? [MessageID.make(id)] : []
+        }),
+      ),
+    ]
+  })
+
   /**
    * Un pedido detenido y lo que se encargó por él a sus ayudantes se retoman, o se vuelven a detener, a la vez. Devuelve los mensajes que
    * cambiaron, para `ajustarCopias`.
    */
   const cambiar = Effect.fnUntraced(function* (
     msgs: readonly SessionV1.WithParts[],
-    suyo: (d: Detenido.Datos) => boolean,
+    suyo: (d: Detenido.Datos, m: SessionV1.WithParts) => boolean,
     retomado: MessageID | undefined,
+    /** Al volver a detenerlo, la hora de esa parada: se retoma junto con lo demás que detuvo. */
+    hora?: number,
   ) {
     const vistas = new Set<SessionID>()
     const cambiados: SessionV1.Info[] = []
@@ -386,9 +415,9 @@ export function crear(deps: {
         vistas.add(grupo.sessionID)
         const suyos = grupo.msgs.flatMap((m) => {
           const d = Detenido.datos(m)
-          return d && suyo(d) ? [{ m, d }] : []
+          return d && suyo(d, m) ? [{ m, d }] : []
         })
-        for (const { m, d } of suyos) yield* poner(m, { ...d, retomado })
+        for (const { m, d } of suyos) yield* poner(m, { ...d, retomado, hora: hora ?? d.hora })
         cambiados.push(...suyos.map((x) => x.m.info).filter((info) => info.role === "user"))
         yield* devolverTareas(
           grupo.sessionID,
@@ -414,21 +443,13 @@ export function crear(deps: {
 
   /** Deshacer el mensaje con el que se retomó devuelve lo detenido a como estaba. */
   const deshacerRetomados = Effect.fn("DetenerPedidos.deshacerRetomados")(function* (sessionID: SessionID) {
-    // Lo retomado puede quedar muy atrás. `instr` evita interpretar el JSON de cada parte de una conversación larga.
-    const marcas = yield* db
-      .select({ data: PartTable.data })
-      .from(PartTable)
-      .where(and(eq(PartTable.session_id, sessionID), sql`instr(${PartTable.data}, '"retomado"') > 0`))
-      .all()
-      .pipe(Effect.orDie)
-    const mensajes = marcas.flatMap((x) => Detenido.datos({ parts: [x.data as SessionV1.Part] })?.retomado ?? [])
     // En un ayudante, el mensaje que lo retomó está en la conversación de quien le encargó el trabajo.
     const cambiados: SessionV1.Info[] = []
-    for (const id of new Set(mensajes)) {
+    for (const id of yield* retomadores(sessionID)) {
       const sigue = yield* db
         .select({ id: MessageTable.id })
         .from(MessageTable)
-        .where(eq(MessageTable.id, MessageID.make(id)))
+        .where(eq(MessageTable.id, id))
         .get()
         .pipe(Effect.orDie)
       if (!sigue) cambiados.push(...(yield* cambiar(yield* leer(sessionID), (d) => d.retomado === id, undefined)))
@@ -448,7 +469,7 @@ export function crear(deps: {
     const avisos = yield* Parada.mensajesDeAviso(db, sessionID)
     let hallado: number | undefined
     let hablado = false
-    const msgs = yield* leer(sessionID, (m) => {
+    const cercanos = yield* leer(sessionID, (m) => {
       if (m.info.id === id) return false
       const d = Detenido.datos(m)
       if (d && (d.tipo === "pedido" || d.tipo === "aviso")) {
@@ -461,13 +482,21 @@ export function crear(deps: {
       hablado ||= hallado === undefined
       return hallado !== undefined || !loDetenido
     })
-    const marcados = msgs.flatMap((m) => {
-      const d = Detenido.vigente(m)
-      return d ? [{ m, d }] : []
-    })
-    const hora = marcados.findLast((x) => x.d.tipo === "pedido" || x.d.tipo === "aviso")?.d.hora
+    const hora = cercanos.map(Detenido.vigente).findLast((d) => d?.tipo === "pedido" || d?.tipo === "aviso")?.hora
     if (hora === undefined) return { cambiados: [] }
-    const suyos = marcados.filter((x) => x.d.hora === hora)
+    // Si se detuvo el mensaje que retomaba un pedido, ese pedido está más atrás, con otros en medio.
+    const marcas = yield* db
+      .select({ mensaje: PartTable.message_id })
+      .from(PartTable)
+      .where(and(eq(PartTable.session_id, sessionID), sql`instr(${PartTable.data}, ${`"hora":${hora}`}) > 0`))
+      .all()
+      .pipe(Effect.orDie)
+    const lejos = marcas.some((x) => !cercanos.some((m) => m.info.id === x.mensaje))
+    const msgs = lejos ? yield* leer(sessionID) : cercanos
+    const suyos = msgs.flatMap((m) => {
+      const d = Detenido.vigente(m)
+      return d?.hora === hora ? [{ m, d }] : []
+    })
     const cambiados = yield* cambiar(msgs, (d) => d.hora === hora && d.retomado === undefined, id)
     // Un resumen hecho después de detener ya no lo cuenta: su texto va con el mensaje que lo retoma.
     const aLaVista = new Set(
@@ -476,10 +505,9 @@ export function crear(deps: {
       ),
     )
     // Con otros mensajes en medio, también: «lo que detuve» ya no se distingue de lo demás.
-    const ocultos = suyos.filter((x) => x.d.tipo === "pedido" && (hablado || !aLaVista.has(x.m.info.id)))
+    const ocultos = suyos.filter((x) => x.d.tipo === "pedido" && (hablado || lejos || !aLaVista.has(x.m.info.id)))
     // Si el resumen se hizo a mitad de ese pedido, lo cuenta con sus palabras y con su cita.
-    if (!ocultos.length || suyos.some((x) => x.d.tipo === "resumen" && aLaVista.has(x.m.info.id)))
-      return { cambiados }
+    if (!ocultos.length || suyos.some((x) => x.d.tipo === "resumen" && aLaVista.has(x.m.info.id))) return { cambiados }
     const textos: string[] = []
     for (const { m } of ocultos) {
       const parts = yield* MessageV2.parts(m.info.id).pipe(Effect.provideService(Database.Service, database))
