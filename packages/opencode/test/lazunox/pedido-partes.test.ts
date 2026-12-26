@@ -19,6 +19,18 @@ const recortado = (m: ReturnType<typeof pedido>, hueco: number) => {
 }
 const enviado = (m: ReturnType<typeof pedido>) => m.parts.map(PedidoPendiente.enviado).filter(Boolean).join("\n")
 
+test("el mismo presupuesto conserva los mismos caracteres aunque cambien los identificadores de la copia", () => {
+  const m = pedido(["a".repeat(17_000)])
+  const cortes = Array.from({ length: 32 }, () => {
+    m.info.id = MessageID.ascending()
+    return PedidoPendiente.ajustar(m, 1600)[0]!.max
+  })
+  expect(cortes[0]).toBeGreaterThan(0)
+  expect(new Set(cortes).size).toBe(1)
+  const parte = PedidoPendiente.marcar(m.parts[0]!, cortes[0]!, PedidoPendiente.nuevaRuta(m.info.id))
+  expect(PedidoPendiente.peso([{ ...m, parts: [parte] }])).toBeLessThanOrEqual(1600)
+})
+
 test("con cualquier reparto en partes cabe en el sitio, avisos incluidos, o no se toca", () => {
   // Generador fijo: la misma secuencia en cada ejecución.
   let semilla = 11

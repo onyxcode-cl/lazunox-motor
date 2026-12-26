@@ -132,11 +132,9 @@ export function ajustar(msg: SessionV1.WithParts, hueco: number): Marca[] {
   const partes = textos(msg).map((part) => ({ part, tokens: tokens(part.text) }))
   const total = partes.reduce((n, p) => n + p.tokens, 0)
   if (total <= hueco) return []
-  // Solo para calcular lo que ocupa el aviso: basta un identificador del mismo largo que los de verdad.
-  const ruta = nuevaRuta(`msg_${"0".repeat(26)}`)
-  const aviso = tokens(avisar({ caracteres: 1e6, faltan: 1e6, desde: 1e5, hasta: 1e5, lineas: 1e5 }, ruta))
+  const aviso = tokens(avisar({ caracteres: 1e6, faltan: 1e6, desde: 1e5, hasta: 1e5, lineas: 1e5 }, rutaEstimada))
   const pesar = (marcas: Marca[]) => {
-    const marcadas = new Map(marcas.map((m) => [m.part.id, marcar(m.part, m.max, ruta, m.hueco)]))
+    const marcadas = new Map(marcas.map((m) => [m.part.id, marcar(m.part, m.max, rutaEstimada, m.hueco)]))
     return partes.reduce((n, p) => n + (marcadas.has(p.part.id) ? tokens(enviado(marcadas.get(p.part.id)!)) : p.tokens), 0)
   }
   // El reparto supone que un texto pesa igual por todas partes. Si los trozos que quedan son más densos, se repite con menos.
@@ -199,9 +197,16 @@ export const marcar = (part: SessionV1.TextPart, max: number, ruta?: string, hue
   metadata: { ...part.metadata, [MARCA]: { max, ...(ruta ? { ruta } : {}), ...(hueco ? { hueco } : {}) } },
 })
 
-/** Va con las salidas largas de herramientas: misma carpeta, mismos permisos y misma caducidad. El nombre dice de qué mensaje es. */
-export const nuevaRuta = (mensaje: string) => path.join(TRUNCATION_DIR, `${ToolID.ascending()}${DE}${mensaje}`)
 const DE = "_pedido_"
+const rutaCopia = (tool: string, mensaje: string) => path.join(TRUNCATION_DIR, `${tool}${DE}${mensaje}`)
+// Los dos identificadores tienen 26 caracteres alfanuméricos. Las cifras pesan más que las
+// letras en tokens(). Reservar el máximo evita generar nombres aleatorios para medir.
+const cifras = "0".repeat(26)
+const rutaEstimada = rutaCopia(`tool_${cifras}`, `msg_${cifras}`)
+
+/** Va con las salidas largas de herramientas: misma carpeta, mismos permisos y misma caducidad. El nombre dice de qué mensaje es. */
+export const nuevaRuta = (mensaje: string) => rutaCopia(ToolID.ascending(), mensaje)
+
 /** ¿Nombra este texto la copia de un pedido? */
 export const nombraCopia = (texto: string) => /tool_\w+?_pedido_msg_\w/.test(texto)
 
