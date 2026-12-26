@@ -92,6 +92,9 @@ describe("bucle: pedir la comprobación antes de la primera respuesta final", ()
         const peticiones = yield* s.llm.inputs
         expect(peticiones.map(veces)).toEqual([0, 1, 1])
         expect(JSON.stringify(peticiones[1])).toContain("crúzalas en el mismo recorrido")
+        expect(JSON.stringify(peticiones[1])).toContain("sin copiar la fórmula")
+        expect(JSON.stringify(peticiones[1])).toContain("incluido el caso fallido")
+        expect(JSON.stringify(peticiones[1])).toContain("Si ambas pasan en la versión final, cierra sin repetirlas")
         for (const [i, p] of peticiones.slice(0, -1).entries())
           expect(mensajes(peticiones[i + 1]!).slice(0, mensajes(p).length)).toEqual(mensajes(p))
       }),

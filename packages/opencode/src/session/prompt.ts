@@ -2024,18 +2024,15 @@ const layer = Layer.effect(
       )
         return
       const porLeer = ComprobacionCambio.porResolver(msgs).slice(-MAX_PARCHES)
-      const rapido = ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs), dadas)
-      const nota =
-        // Lo escrito entero ya se conoce: el disco solo hace falta para descartar que el cambio fuera de formato.
-        rapido || porLeer.some((c) => !c.conocido)
-          ? ComprobacionCambio.nota(
-              ComprobacionCambio.resumir(
-                msgs,
-                yield* leerParches(porLeer, yield* lectorParches(input.leidos, real?.info.id)),
-              ),
-              dadas,
-            )
-          : undefined
+      // Si falta una edición, espera su parche antes de analizar los programas. Con toda la
+      // información a la vista solo se vuelve a analizar si llega un parche distinto del vacío.
+      const conocido = porLeer.every((c) => c.conocido)
+      const rapido = conocido ? ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs), dadas) : undefined
+      if (conocido && !rapido) return
+      const parches = porLeer.length
+        ? yield* leerParches(porLeer, yield* lectorParches(input.leidos, real?.info.id))
+        : undefined
+      const nota = parches?.size || !conocido ? ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs, parches), dadas) : rapido
       if (!nota) return
       const { part, state } = destino
       const anotada = yield* sessions.updatePart({
@@ -2075,10 +2072,11 @@ const layer = Layer.effect(
           return
         // Lo que ya guardó cada herramienta basta casi siempre: sin código cambiado o con todo comprobado no se toca el disco.
         const porLeer = ComprobacionCambio.porResolver(historial).slice(-MAX_PARCHES)
-        if (porLeer.every((c) => c.conocido) && !ComprobacionCambio.falta(ComprobacionCambio.resumir(historial))) return
+        const directo = porLeer.every((c) => c.conocido) ? ComprobacionCambio.resumir(historial) : undefined
+        if (directo && !ComprobacionCambio.falta(directo)) return
         const leer = yield* lectorParches(input.leidos, real?.info.id)
-        const parches = yield* leerParches(porLeer, leer)
-        const visto = ComprobacionCambio.resumir(historial, parches)
+        const parches = porLeer.length ? yield* leerParches(porLeer, leer) : undefined
+        const visto = directo && !parches?.size ? directo : ComprobacionCambio.resumir(historial, parches)
         if (!ComprobacionCambio.falta(visto)) return
         // Antes de gastar una petición: lo que quedó igual que al empezar el pedido no hay que comprobarlo.
         const { desde, hasta, vistos } = ComprobacionCambio.extremos(historial)

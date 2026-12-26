@@ -181,6 +181,11 @@ export function porResolver(messages: readonly SessionV1.WithParts[]) {
   return turno(messages).flatMap(({ info, parts }) => {
     const desde = parts.find((p) => p.type === "step-start")?.snapshot
     const hasta = parts.findLast((p) => p.type === "step-finish")?.snapshot
+    if (!desde || !hasta) return []
+    const archivos = [...new Set(parts.flatMap((p) => (p.type === "patch" ? p.files : [])))].filter((f) =>
+      CambioLogica.esCodigo(f),
+    )
+    if (!archivos.length) return []
     const conParche = new Set(
       parts.flatMap((p) =>
         p.type === "tool" && p.tool !== "write"
@@ -188,9 +193,8 @@ export function porResolver(messages: readonly SessionV1.WithParts[]) {
           : [],
       ),
     )
-    if (!desde || !hasta) return []
-    return [...new Set(parts.flatMap((p) => (p.type === "patch" ? p.files : [])))]
-      .filter((f) => CambioLogica.esCodigo(f) && !conParche.has(path.normalize(f)))
+    return archivos
+      .filter((f) => !conParche.has(path.normalize(f)))
       .map((archivo) => ({
         messageID: info.id,
         archivo,
@@ -372,21 +376,16 @@ export function resumir(
               .replace(/\.\w+$/, "")
               .replaceAll("\\", "/")),
     )
-    const temas = [
-      ...new Set([
-        ...programas.flatMap((p) => ProgramaComprobacion.ejerce(p, objetivos, proyecto)),
-        ...lanzado.map((o) => o.ruta),
-      ]),
-    ]
     const vistos = programas.map((p) => {
       const codigo = ProgramaComprobacion.limpio(p)
       return {
         p,
         codigo,
         contrasta: CONTRASTA.test(codigo),
-        temas: ProgramaComprobacion.ejerce(p, objetivos, proyecto),
+        temas: ProgramaComprobacion.ejerce(p, objetivos, proyecto, codigo),
       }
     })
+    const temas = [...new Set([...vistos.flatMap((v) => v.temas), ...lanzado.map((o) => o.ruta)])]
     // Un tiempo agotado o una señal no demuestran ninguna diferencia.
     const parado = Number.isSafeInteger(c.exit) && c.exit !== 0 && noArranca(c.exit!, c.salida)
     const termino = Number.isSafeInteger(c.exit) && c.exit! >= 0 && c.exit! < 124
@@ -834,14 +833,13 @@ export function nota(r: Resultado, dadas: Dadas): { tipo: Nota; texto: string; c
     return {
       tipo: "antes",
       texto: [
-        `Cambiaste la lógica de ${lista(r.archivos)}. Cuando termines de editar y antes de escribir la respuesta final, haz una comprobación independiente. ${
-          r.motivo ? porque(r) : "Repetir las pruebas que ya existían no la sustituye."
-        }`,
+        `Cambiaste la lógica de ${lista(r.archivos)}. Al terminar de editar y antes de escribir la respuesta final, haz una comprobación independiente además de las pruebas relacionadas del proyecto.`,
+        ...(r.motivo ? [porque(r)] : []),
         como(r),
         UNA_ORDEN,
         REPETIR,
         PRUDENCIA,
-        "Escribe la respuesta final una sola vez, cuando ya esté comprobado: qué cambiaste, qué comprobaste y qué quedó sin comprobar.",
+        "Si ambas pasan en la versión final, cierra sin repetirlas. Informa del cambio, las pruebas y sus límites.",
       ].join(" "),
     }
   if (r.estado === "anterior" && !dadas.has("repetir"))
@@ -879,7 +877,7 @@ export function nota(r: Resultado, dadas: Dadas): { tipo: Nota; texto: string; c
   if (!tipo) return
   if (r.estado === "insuficiente" && r.motivo) {
     const { contraste } = r
-    const texto = [porque(r), "Complétala antes de escribir la respuesta final.", como(r), UNA_ORDEN].join(" ")
+    const texto = [porque(r), "Completa solo lo que falta antes de responder.", como(r), UNA_ORDEN].join(" ")
     const igual = NOTAS.map((n) => dadas.get?.(n)).find((n) => n?.texto === texto)
     if (!igual) return { tipo, texto, contraste }
     // Leer un archivo o mirar el estado no cambia nada: ya está dicho.
@@ -928,17 +926,17 @@ const REPASA =
 
 const como = (r: Resultado) =>
   r.nivel === "calculo"
-    ? `Llama al código modificado y recorre un rango barato, de cientos de casos, con los extremos y también los valores intermedios. Si el resultado depende de varias entradas, crúzalas en el mismo recorrido: magnitudes pequeñas, medianas y grandes de cada una con muchos valores de las demás. Variar una con las otras fijas no basta. ${DOMINIO} Calcula cada valor esperado por otra vía: enteros, fracciones o decimales exactos, la operación inversa o contar paso a paso. No copies la fórmula del código ni la llames en los dos lados.`
-    : "Llama al código modificado con casos que pasen por lo que cambió y con otros que no, y compara cada uno con el resultado que se deduce del pedido."
+    ? `Prueba el código real con cientos de casos baratos. Genera límites y valores intermedios con bucles cortos. Si hay varias entradas, crúzalas en el mismo recorrido. ${DOMINIO} Calcula el valor esperado por otra vía (biblioteca estándar, aritmética exacta o inversa), sin copiar la fórmula.`
+    : "Ejercita el código real a ambos lados de la condición y contrasta los resultados con el pedido."
 /** Un cálculo exacto con enteros puede fallar con decimales. Qué admite cada entrada lo dice el pedido, no nosotros. */
 const DOMINIO =
-  "Mira qué valores admite cada entrada numérica: si puede llevar decimales, como una medida o una tasa, incluye en ese mismo recorrido valores no enteros con uno y con varios decimales; si solo puede ser entera, como un número de unidades, un índice o un conteo, no los pruebes."
+  "Incluye uno y varios decimales solo en entradas que los admitan."
 const UNA_ORDEN =
-  "Usa una sola orden breve y repetible. Si hay muchos casos, genéralos en un bucle sin reducir la cobertura. Muestra la primera diferencia y termina con error (assert), sin tuberías ni nada detrás que tape su resultado."
+  "Usa una orden breve y repetible. Prefiere un assert estándar directo por caso, sin armar un banco de pruebas ni listar todos los datos. El primer fallo debe mostrar el caso y salir con error sin ocultarlo."
 const REPETIR =
-  "Si aparece una diferencia, corrige la causa y repite la comprobación completa, junto con las pruebas del proyecto, sobre la última versión."
+  "Si falla, corrige la causa y repite todo sobre la última versión, incluido el caso fallido."
 const PRUDENCIA =
-  "Donde el pedido no fije una regla, acepta cualquier resultado razonable y no cambies lo que ya está bien. No amplíes el pedido ni dejes archivos nuevos. Si no puedes comprobarlo o no tienes permiso, dilo con claridad."
+  "Respeta el alcance y los permisos. No impongas reglas no pedidas ni dejes archivos auxiliares. Declara lo que no pudiste comprobar."
 
 export function texto(aviso: Aviso, r: Resultado) {
   return [

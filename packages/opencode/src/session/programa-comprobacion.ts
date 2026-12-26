@@ -153,14 +153,15 @@ const redefine = (codigo: string, nombre: string) =>
   ).test(codigo)
 
 /** Archivos cambiados cuya lógica llama el programa. Cargar el módulo, nombrarlo o redefinir la función no es llamarla. */
-export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: boolean): string[] {
-  const codigo = limpio(p)
-  const usados = codigo.replace(/^\s*(?:import\b[^\n;]*?\bfrom\b|from\s+\S+\s+import\b)[^\n;]*/gm, "")
+export function ejerce(p: Programa, cambiados: readonly Cambiado[], proyecto: boolean, codigo = limpio(p)): string[] {
+  const usados = codigo
+    .replace(/^\s*(?:import\b[^\n;]*?\bfrom\b|from\s+\S+\s+import\b)[^\n;]*/gm, "")
+    .replace(/\b(?:async\s+)?(?:function\*?|def|fn|func)\s+[\p{L}_$][\p{L}\p{N}_$]*\s*\(/gu, "(")
   const llama = (nombre: string) =>
     new RegExp(
       `(?<![\\p{L}\\p{N}_$])${escapar(nombre)}(?:\\s*\\??\\.\\s*[\\p{L}_$][\\p{L}\\p{N}_$]*|::\\w+)*\\s*!?\\(`,
       "u",
-    ).test(usados.replace(/\b(?:async\s+)?(?:function\*?|def|fn|func)\s+[\p{L}_$][\p{L}\p{N}_$]*\s*\(/gu, "("))
+    ).test(usados)
   const define = (nombre: string) => redefine(codigo, nombre)
   const vistos = enlaces(p).map((e) => ({ ...e, destino: destino(e, p, cambiados) }))
   const ajenos = new Set(vistos.flatMap((e) => (e.destino === "copia" ? e.nombres : [])))
