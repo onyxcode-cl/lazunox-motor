@@ -725,21 +725,91 @@ describe("lo que quedó a medias al detener", () => {
     }),
   )
 
-  it.instance("sigue constando si otro resumen llega a mitad de lo retomado", () =>
+  const llena = (command: string) =>
+    reply().tool("bash", { command, description: "t" }).usage({ input: 99_000, output: 50 })
+  const RETOMA = "Retoma la tarea que detuve."
+
+  for (const [caso, resumen] of [
+    ["del modelo", "## Objective\n- nada"],
+    ["de respaldo", ""],
+  ] as const)
+    it.instance(
+      `sigue constando si a mitad de lo retomado llegan dos resúmenes ${caso}, y no después de contestarlo`,
+      () =>
+        Effect.gen(function* () {
+          const x = yield* montar()
+          const { id } = yield* x.nueva()
+          yield* conEfecto(x, id)
+          yield* compactar(x, id)
+          for (const n of ["TRES", "CUATRO"]) {
+            yield* x.llm.push(llena(`echo EFECTO-${n}`))
+            yield* x.llm.text(resumen)
+            // Un resumen vacío se vuelve a pedir una vez antes de armar el de respaldo.
+            if (!resumen) yield* x.llm.text(resumen)
+          }
+          yield* x.llm.text("Hecho.")
+          yield* x.pide(id, RETOMA)
+          const texto = yield* ultimo(x)
+          expect(texto.includes("[Resumen automático incompleto]")).toBe(!resumen)
+          expect(texto).toContain("ORDEN-ALFA")
+          expect(registro(texto).match(/echo SALIDA-DOS/g)).toHaveLength(1)
+          yield* compactar(x, id)
+          yield* x.hecho(id, "Otra cosa.")
+          expect(registro(yield* ultimo(x))).toBe("")
+        }),
+    )
+
+  it.instance("sigue constando si llega otro mensaje antes del resumen", () =>
     Effect.gen(function* () {
       const x = yield* montar()
       const { id } = yield* x.nueva()
       yield* conEfecto(x, id)
       yield* compactar(x, id)
-      yield* x.llm.push(
-        reply().tool("bash", { command: "echo EFECTO-TRES", description: "t" }).usage({ input: 99_000, output: 50 }),
-      )
+      yield* x.llm.push(llena("echo EFECTO-TRES; sleep 2"))
       yield* x.llm.text("## Objective\n- nada")
       yield* x.llm.text("Hecho.")
-      yield* x.pide(id, "Retoma la tarea que detuve.")
+      yield* x.llm.text("Hecho.")
+      const antes = yield* x.llm.calls
+      const uno = yield* x.pide(id, RETOMA).pipe(Effect.forkChild)
+      yield* x.llm.wait(antes + 1)
+      yield* Effect.sleep("500 millis")
+      const dos = yield* x.pide(id, "Con cuidado, ORDEN-BETA.").pipe(Effect.forkChild)
+      yield* Fiber.await(uno)
+      yield* Fiber.await(dos)
       const texto = yield* ultimo(x)
+      expect(texto).toContain("ORDEN-BETA")
       expect(texto).toContain("ORDEN-ALFA")
-      expect(registro(texto)).toContain("echo SALIDA-DOS")
+      expect(registro(texto).match(/echo SALIDA-DOS/g)).toHaveLength(1)
+    }),
+  )
+
+  it.instance("tras detener y retomar varias veces vuelven el pedido y lo ejecutado, una sola vez", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* conEfecto(x, id)
+      yield* compactar(x, id)
+      yield* x.detenido(id, RETOMA)
+      yield* x.detenido(id, RETOMA)
+      yield* x.detenido(id, RETOMA)
+      yield* x.hecho(id, RETOMA)
+      const texto = yield* ultimo(x)
+      expect(texto.match(/ORDEN-ALFA/g)).toHaveLength(1)
+      expect(registro(texto).match(/echo SALIDA-DOS/g)).toHaveLength(1)
+    }),
+  )
+
+  it.instance("se vuelve a detener lo retomado aunque se borrara el pedido que se contestó en medio", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "Hola.")
+      yield* x.detenido(id, A)
+      const enMedio = yield* x.hecho(id, B)
+      yield* x.sessions.removeMessage({ sessionID: id, messageID: enMedio })
+      yield* x.detenido(id, RETOMA)
+      yield* x.hecho(id, "Otra cosa.")
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
     }),
   )
 

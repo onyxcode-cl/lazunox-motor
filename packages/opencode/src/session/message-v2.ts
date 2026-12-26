@@ -42,6 +42,7 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
 import { ComprobacionCambio } from "./comprobacion-cambio"
 import { Detenido } from "./detenido"
+import { ResumenDegradado } from "./resumen-degradado"
 import { RecorteResumen } from "./recorte-resumen"
 import { PedidoPendiente } from "./pedido-pendiente"
 import { inventaActividad } from "./resumen-robusto"
@@ -817,7 +818,7 @@ export const compactacionSegura = () => process.env.LAZUNOX_COMPACTACION_SEGURA 
 /** Lo que escribió el modelo. El aviso de presupuesto lo pone el motor y no resume nada. */
 export function summaryText(msg: WithParts) {
   const text = msg.parts
-    .flatMap((part) => (part.type === "text" && !part.ignored && !part.metadata?.lazunox_presupuesto ? [part.text.trim()] : []))
+    .flatMap((part) => (part.type === "text" && !part.ignored && !part.metadata?.lazunox_presupuesto && !part.metadata?.[ResumenDegradado.EJECUTADO] ? [part.text.trim()] : []))
     .filter(Boolean)
     .join("\n\n")
   return text || undefined

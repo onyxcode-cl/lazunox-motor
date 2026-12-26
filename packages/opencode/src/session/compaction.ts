@@ -1084,6 +1084,29 @@ const layer = Layer.effect(
             text: RecorteResumen.redactar({ citas, huecos, dudosas }),
           })
         }
+        if (compactionPart && resumen.finish) {
+          const cola = history.findIndex((m) => m.info.id === conservado.tail)
+          // El pedido retomado se sigue citando después del resumen: lo que ya se había ejecutado por él va con él.
+          for (const text of ResumenDegradado.registros(history, cola < 0 ? history.length : cola))
+            yield* session.updatePart({
+              id: PartID.ascending(),
+              messageID: resumen.id,
+              sessionID: input.sessionID,
+              type: "text",
+              synthetic: true,
+              metadata: { [ResumenDegradado.EJECUTADO]: true },
+              text,
+            })
+          // Lo que estaba detenido al resumir no se cuenta aquí, aunque después se retome y se vuelva a detener.
+          const sin = history.filter((m) => m.info.role === "user" && Detenido.vigente(m)).map((m) => m.info.id)
+          if (sin.length && !aceptados.size)
+            yield* session.updatePart({
+              ...Detenido.sinPedidos(sin),
+              id: PartID.ascending(),
+              messageID: input.parentID,
+              sessionID: input.sessionID,
+            })
+        }
         yield* session.updateMessage(resumen)
         aceptados.add(resumen.id)
       })
@@ -1368,18 +1391,6 @@ const layer = Layer.effect(
                 end: Date.now(),
               },
             })
-            // El pedido se cita entero aunque se resuma. Si se retomó, lo que ya se había ejecutado por él tiene que ir a su lado.
-            const quedo = before.findIndex((m) => m.info.id === conservado.tail)
-            if (quedo < 0 || quedo > start)
-              for (const part of turn?.parts ?? []) {
-                if (part.type !== "text" || !part.metadata?.[ResumenDegradado.EJECUTADO]) continue
-                yield* session.updatePart({
-                  ...part,
-                  id: PartID.ascending(),
-                  messageID: continueMsg.id,
-                  sessionID: input.sessionID,
-                })
-              }
           }
         }
       }

@@ -261,8 +261,7 @@ export function crear(deps: {
         hora,
       )
       // Si lo detenido era el mensaje que retomó otro pedido, ese también vuelve a quedar detenido, por lejos que esté.
-      const deNuevo = (d: Detenido.Datos, m: SessionV1.WithParts) =>
-        detenidos.has(d.retomado as MessageID) && !msgs.some((x) => x.info.id === m.info.id)
+      const deNuevo = (d: Detenido.Datos) => detenidos.has(d.retomado as MessageID) && (d.hora ?? 0) < hora
       if ((yield* retomadores(sessionID)).some((id) => detenidos.has(id)))
         lejanos.push(...(yield* cambiar(yield* leer(sessionID), deNuevo, undefined, hora)))
       // El encargo a un ayudante es parte del pedido: si después se le vuelve a hablar, tampoco debe leerlo como orden.
@@ -292,16 +291,6 @@ export function crear(deps: {
     desde: number,
     hora: number,
   ) {
-    // Un resumen hecho mientras ese pedido ya estaba detenido, antes de que se retomara, no lo cuenta.
-    const yaDetenido = (d: SessionV1.WithParts, marcador: SessionV1.WithParts) => {
-      const antes = Detenido.datos(d)
-      const retomo = antes?.retomado && msgs.findIndex((m) => m.info.id === antes.retomado)
-      return (
-        typeof retomo === "number" &&
-        msgs.indexOf(marcador) < retomo &&
-        (antes!.hora ?? 0) <= marcador.info.time.created
-      )
-    }
     const resumidos = msgs.flatMap((m, i) => {
       if (i <= desde || !Continuidad.marcador(m) || Detenido.vigente(m)) return []
       const resumen = msgs.find(
@@ -309,7 +298,7 @@ export function crear(deps: {
       )
       if (!resumen) return []
       // También si el pedido quedó entero detrás: quien resume lo ve igualmente en las citas y en la lista de tareas.
-      const contados = detenidos.filter((d) => msgs.indexOf(d) < i && !yaDetenido(d, m))
+      const contados = detenidos.filter((d) => msgs.indexOf(d) < i && !Detenido.resumidoSin(m, d.info.id))
       if (!contados.length) return []
       return [{ marcador: m, resumen, pedidos: contados.flatMap((d) => [d.info.id, Continuidad.identidad(d)]) }]
     })

@@ -21,9 +21,9 @@ export const activo = (env: NodeJS.ProcessEnv = process.env) => env[ENV] === "1"
 export const topeBytes = (env: NodeJS.ProcessEnv = process.env) =>
   Math.min(4 * 1024 * 1024, Math.max(4096, Number.parseInt(env[ENV_MAX] ?? "", 10) || MAX_DEFECTO))
 
-/** Una parte interna del motor (`metadata.lazunox_*`: objetivo, presupuesto, avisos, resumen incompleto…) no viaja. */
+/** Una parte interna del motor (`metadata.lazunox_*`: objetivo, presupuesto, avisos, resumen incompleto…) no viaja. El pedido que se retomó sí: es lo que pidió la persona. */
 export const esInterna = (part: { metadata?: Record<string, unknown> }) =>
-  part.metadata !== undefined && Object.keys(part.metadata).some((k) => k.startsWith("lazunox_"))
+  part.metadata !== undefined && Object.keys(part.metadata).some((k) => k.startsWith("lazunox_") && k !== Detenido.RETOMADO)
 
 /** ¿Esta sesión ya es un fork heredado? Un fork no crea forks. */
 export const esFork = (metadata: Record<string, unknown> | undefined) => typeof metadata?.[MARCA_FORK] === "string"
