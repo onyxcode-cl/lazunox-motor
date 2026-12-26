@@ -135,7 +135,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
     const avisarSiTarda = <A, E, R>(cmd: string[], fx: Effect.Effect<A, E, R>) =>
       Effect.suspend(() => {
         const reloj = setTimeout(
-          () => anotar(Effect.logWarning("snapshot git still running", { operation: operacion(cmd), ms: AVISO_LENTO_MS })),
+          () =>
+            anotar(Effect.logWarning("snapshot git still running", { operation: operacion(cmd), ms: AVISO_LENTO_MS })),
           AVISO_LENTO_MS,
         )
         return fx.pipe(Effect.ensuring(Effect.sync(() => clearTimeout(reloj))))
@@ -282,6 +283,23 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           return result.code === 0 ? result.text.trim() || undefined : undefined
         })
 
+        // Las rutas son del proyecto, no del repositorio de instantáneas que se crea en paralelo.
+        // Si hay saltos de línea en una ruta o Git no acepta la consulta, vuelve a pedirlas por separado.
+        const origen = Effect.fnUntraced(function* () {
+          const result = yield* git(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-path", "info/exclude"],
+            { cwd: state.worktree },
+          )
+          const paths = result.text.replace(/\r?\n$/, "").split(/\r?\n/)
+          if (result.code === 0 && paths.length === 2 && paths.every((item) => path.isAbsolute(item)))
+            return { source: paths[0], exclude: paths[1] }
+
+          const common = yield* git(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+            cwd: state.worktree,
+          })
+          return { source: common.code === 0 ? common.text.trim() : undefined, exclude: undefined }
+        })
+
         const sync = Effect.fnUntraced(function* (rules: string, list: string[] = []) {
           const target = path.join(state.gitdir, "info", "exclude")
           const text = [rules, ...list.map((item) => `/${item.replaceAll("\\", "/")}`)].filter(Boolean).join("\n")
@@ -292,15 +310,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         // Reuse the hashes for the git storage between the original repo and snapshot
         // on huge repos like chromium checkout the git add --all rebuilding the
         // hashes can take minutes. By doing this we eliminating this at all
-        const seed = Effect.fnUntraced(function* () {
-          if (state.vcs !== "git") return
-
-          const commonDir = yield* git(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-            cwd: state.worktree,
-          })
-
-          if (commonDir.code !== 0) return
-          const source = commonDir.text.trim()
+        const seed = Effect.fnUntraced(function* (source?: string) {
           if (!source || !(yield* exists(source))) return
 
           // Share the source object database (and the source's own alternates,
@@ -329,10 +339,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
-        const updateIndex = Effect.fnUntraced(function* () {
+        const updateIndex = Effect.fnUntraced(function* (exclude?: string) {
           // Solo se reutiliza la ruta durante esta captura. La primera escritura retira los
           // archivos grandes de la lista anterior por si ahora son pequeños.
-          const file = yield* excludes()
+          const file = exclude ?? (yield* excludes())
           if (!file) return
           const rules = (yield* read(file)).trimEnd()
           yield* sync(rules)
@@ -403,8 +413,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         /** Reintenta una vez si cambian las reglas o no se pudo determinar su ruta. */
-        const add = Effect.fnUntraced(function* () {
-          return (yield* updateIndex()) ?? (yield* updateIndex()) ?? false
+        const add = Effect.fnUntraced(function* (exclude?: string) {
+          return (yield* updateIndex(exclude)) ?? (yield* updateIndex()) ?? false
         })
 
         const cleanup = Effect.fnUntraced(function* () {
@@ -431,10 +441,13 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               if (!(yield* enabled())) return { hash: undefined, completa: false }
               const existed = yield* exists(state.gitdir)
               yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
+              let exclude: string | undefined
               if (!existed) {
-                yield* git(["init"], {
-                  env: { GIT_DIR: state.gitdir, GIT_WORK_TREE: state.worktree },
-                })
+                const [paths] = yield* Effect.all(
+                  [origen(), git(["init"], { env: { GIT_DIR: state.gitdir, GIT_WORK_TREE: state.worktree } })],
+                  { concurrency: 2 },
+                )
+                exclude = paths.exclude
                 if (GitSeguro.activo()) {
                   // Lazunox (motor-18, B): la config del repositorio de fotos la escribe el motor entera (la misma de abajo, canónica) y la
                   // vuelve a imponer antes de cada uso.
@@ -450,10 +463,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   yield* git(["--git-dir", state.gitdir, "config", "index.threads", "true"])
                   yield* git(["--git-dir", state.gitdir, "config", "core.untrackedCache", "true"])
                 }
-                yield* seed()
+                yield* seed(paths.source)
                 yield* Effect.logInfo("initialized")
               }
-              const medida = yield* add()
+              const medida = yield* add(exclude)
               const result = yield* git(args(["write-tree"]), { cwd: state.directory })
               const hash = result.text.trim()
               yield* Effect.logInfo("tracking", { hash, cwd: state.directory, git: state.gitdir })

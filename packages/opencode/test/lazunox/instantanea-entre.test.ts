@@ -266,3 +266,53 @@ for (const orden of ["diff-files", "ls-files", "add", "rm"]) {
     { git: true },
   )
 }
+
+for (const ambigua of [false, true]) {
+  posix(
+    ambigua
+      ? "una salida ambigua al pedir las dos rutas de Git vuelve a consultarlas por separado"
+      : "la primera captura usa una sola consulta para el índice de origen y las exclusiones",
+    Effect.gen(function* () {
+      const dir = (yield* TestInstance).directory
+      const snap = yield* Snapshot.Service
+      yield* escribir(dir, { ".git/info/exclude": "oculto.txt\n", "oculto.txt": "privado", "uno.txt": "original" })
+      const real = Bun.which("git")!
+      const previo = process.env.PATH
+      const inicial = yield* Effect.acquireUseRelease(
+        Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "lzx-git-inicio-"))),
+        (falso) =>
+          Effect.gen(function* () {
+            const guion = `#!/bin/sh
+case "$*" in
+  *rev-parse*--git-common-dir*--git-path*info/exclude*)
+    printf d >> "${falso}/consultas"
+    ${ambigua ? 'printf "/origen\\nextra\\n/excluir\\n"; exit 0' : ":"};;
+  *rev-parse*--git-common-dir*) printf o >> "${falso}/consultas";;
+  *rev-parse*--git-path*info/exclude*) printf e >> "${falso}/consultas";;
+esac
+exec "${real}" "$@"
+`
+            yield* Effect.promise(() => fs.writeFile(path.join(falso, "git"), guion, { mode: 0o755 }))
+            process.env.PATH = `${falso}:${previo}`
+            const captura = yield* snap.capturar()
+            expect(yield* leer(falso, "consultas")).toBe(ambigua ? "doe" : "d")
+            return captura
+          }),
+        (falso) =>
+          Effect.promise(async () => {
+            process.env.PATH = previo
+            await fs.rm(falso, { recursive: true, force: true })
+          }),
+      )
+      expect(inicial.completa).toBe(true)
+      expect(inicial.hash).toBeTruthy()
+      yield* escribir(dir, { "uno.txt": "modificado", "oculto.txt": "otro" })
+      const cambio = yield* snap.patch(inicial.hash!)
+      expect(nombres(cambio.files)).toEqual(["uno.txt"])
+      yield* snap.revert([cambio])
+      expect(yield* leer(dir, "uno.txt")).toBe("original")
+      expect(yield* leer(dir, "oculto.txt")).toBe("otro")
+    }),
+    { git: true },
+  )
+}
