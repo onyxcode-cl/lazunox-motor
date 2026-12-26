@@ -853,7 +853,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         const numstat = Effect.fnUntraced(function* (from: string, to: string) {
-          if (!validHash(from) || !validHash(to)) return []
+          if (from === to || !validHash(from) || !validHash(to)) return []
           const [names, nums] = yield* Effect.all(
             [
               git(
@@ -971,6 +971,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         const diffFull = Effect.fnUntraced(function* (from: string, to: string) {
+          // El resumen del paso compara árboles ya guardados. Si es el mismo, no ocupa el
+          // candado de la próxima captura. Una captura incompleta se sigue comprobando en patchHasta.
+          if (from === to && validHash(from)) return []
           return yield* locked(
             Effect.gen(function* () {
               type Row = {

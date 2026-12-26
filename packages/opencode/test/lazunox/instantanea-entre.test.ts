@@ -316,3 +316,46 @@ exec "${real}" "$@"
     { git: true },
   )
 }
+
+posix(
+  "el resumen no lanza git diff para comparar el mismo árbol y sí para árboles distintos",
+  Effect.gen(function* () {
+    const dir = (yield* TestInstance).directory
+    const snap = yield* Snapshot.Service
+    yield* escribir(dir, { "uno.txt": "primero\n" })
+    const antes = (yield* snap.track())!
+    yield* escribir(dir, { "uno.txt": "después\n" })
+    const despues = (yield* snap.track())!
+    expect(antes).toBeTruthy()
+    expect(despues).toBeTruthy()
+    expect(antes).not.toBe(despues)
+    const real = Bun.which("git")!
+    const previo = process.env.PATH
+    yield* Effect.acquireUseRelease(
+      Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "lzx-git-resumen-"))),
+      (falso) =>
+        Effect.gen(function* () {
+          const guion = `#!/bin/sh
+case "$*" in
+  *" diff "*) printf x >> "${falso}/consultas";;
+esac
+exec "${real}" "$@"
+`
+          yield* Effect.promise(() => fs.writeFile(path.join(falso, "git"), guion, { mode: 0o755 }))
+          process.env.PATH = `${falso}:${previo}`
+          expect(yield* snap.diffFull(antes, antes)).toEqual([])
+          expect(yield* snap.numstat(antes, antes)).toEqual([])
+          expect(yield* leer(falso, "consultas")).toBeNull()
+          expect((yield* snap.diffFull(antes, despues)).map((f) => f.file)).toEqual(["uno.txt"])
+          expect((yield* snap.numstat(antes, despues)).map((f) => f.file)).toEqual(["uno.txt"])
+          expect(yield* leer(falso, "consultas")).toBeTruthy()
+        }),
+      (falso) =>
+        Effect.promise(async () => {
+          process.env.PATH = previo
+          await fs.rm(falso, { recursive: true, force: true })
+        }),
+    )
+  }),
+  { git: true },
+)
