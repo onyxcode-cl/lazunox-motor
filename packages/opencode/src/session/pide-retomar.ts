@@ -85,11 +85,13 @@ const NOMBRES = {
   H: o(`(?:lo|eso|esto|aquello) ${QUE_HACIAS}`, nombrada(QUE_HACIAS)),
   // «Lo que estaba haciendo»: usted, o la propia persona.
   U: o("(?:lo|eso|esto|aquello) que estaban? haciendo", nombrada("que estaban? haciendo")),
+  // Referencia relativa al pedido anterior. Por sí sola no identifica lo detenido tras un cambio de tema.
+  A: nombrada(o("anterior", "previ[oa]", "de antes") + quiza(RELATIVO)),
   // Lo demás que puede señalar a lo detenido, según el verbo.
   O: o(
     `(?:eso|esto|ello|aquello) ${RELATIVO}`,
     `lo ${o("mismo", "anterior", "de antes", "pendiente", RELATIVO)}`,
-    nombrada(o(o("anterior", "previ[oa]", "de antes", "pendiente") + quiza(RELATIVO), RELATIVO)),
+    nombrada(o("pendiente" + quiza(RELATIVO), RELATIVO)),
   ),
   E: "eso",
   L: "ello",
@@ -125,7 +127,7 @@ const nombrar = (dicho: string) =>
     return Object.keys(grupos).find((letra) => grupos[letra] !== undefined)!
   })
 
-const COSA = "[PQHUOELTV]"
+const COSA = "[PQHUAOELTV]"
 /** Lo que la persona detuvo, dicho así. */
 const PARADA = "[PQ]"
 /** Lo detenido o lo que se estaba haciendo. No vale «lo anterior» ni «lo que te pedí»: pueden ser algo previo a lo detenido. */
@@ -217,7 +219,8 @@ const CLARAS = [
     `(?:termine[sn]?|acabe[sn]?|complete[sn]?) P`,
   )}`,
   `(?:puedes|pod[eé]s|pod[eé]is) ${SEGUIR}`,
-  `(?:ya|ahora s[ií]) (?:puedes|pod[eé]s|pod[eé]is) ${o("continuar", "seguir", "proseguir", SEGUIR)}`,
+  // «Ya puedes» da permiso ahora. Sin esa señal se conserva la lectura prudente de una posible pregunta.
+  `(?:ya|ahora s[ií]) (?:puedes|pod[eé]s|pod[eé]is) ${o("(?:continuar|seguir|proseguir)(?: con A)?", SEGUIR)}`,
   `(?:quiero|necesito|(?:te|les?) pido) que (?:l[oa] )?(?:siga[sn]?|prosiga[sn]?|contin[uú]e[sn]?|retome[sn]?|reanude[sn]?)(?: ${o(CON, COSA, TRABAJANDO)})?`,
   `(?:lets )?(?:continue|carry on|go on|keep going)(?: (?:with )?${COSA_EN})?(?: ${DONDE_EN})?`,
   `(?:lets )?keep working(?: on ${COSA_EN})?`,

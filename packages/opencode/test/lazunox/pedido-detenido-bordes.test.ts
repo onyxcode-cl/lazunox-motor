@@ -509,6 +509,8 @@ describe("lo que quedó a medias al detener", () => {
       yield* x.hecho(id, B)
       yield* x.hecho(id, "continúa")
       expect(yield* ultimo(x)).not.toMatch(/ORDEN-ALFA|ORDEN-VIEJA/)
+      yield* x.hecho(id, "Ya puedes continuar con la tarea anterior.")
+      expect(yield* ultimo(x)).not.toMatch(/ORDEN-ALFA|ORDEN-VIEJA/)
       yield* x.hecho(id, "Retoma la tarea que detuve.")
       const retomado = yield* ultimo(x)
       expect(retomado).toMatch(/retoma con este mensaje.*ORDEN-ALFA/)
