@@ -206,6 +206,10 @@ export function todoProgress() {
       const texto = avanceEnResultado(todos)
       if (texto) resultado = { id: last.id, texto }
     },
+    /** El aviso hablaba de un paso que el resumen ya ocultó. La cuenta sigue: vuelve tras el próximo trabajo, no antes. */
+    compactado() {
+      aviso = undefined
+    },
     next() {
       if (!aviso) return
       const text = aviso

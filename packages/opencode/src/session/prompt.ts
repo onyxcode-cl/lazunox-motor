@@ -2544,6 +2544,7 @@ const layer = Layer.effect(
               cierreDeResumen = true
               break
             }
+            todoProgress.compactado()
             continue
           }
 
