@@ -1,0 +1,281 @@
+// La comprobación que falló pasó después porque cambió el valor esperado, no el código. El motor no sabe cuál de las dos cuentas era la buena:
+// no manda repetirlas, pide resolver la diferencia con algo ajeno a ambas y conserva el aviso a la persona.
+import { describe, expect, test } from "bun:test"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Effect } from "effect"
+import path from "node:path"
+import { ComprobacionCambio } from "@/session/comprobacion-cambio"
+import { MessageID, PartID, SessionID } from "@/session/schema"
+import { it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
+
+const sessionID = SessionID.make("ses_discrepancia")
+const model = { providerID: ProviderV2.ID.make("local"), modelID: ModelV2.ID.make("prueba") }
+
+type Hecho = { tool: string; input: Record<string, unknown>; metadata: Record<string, unknown>; output: string }
+/** Hechos ya guardados, con la indicación que el motor habría puesto en cada paso. */
+function seguir(...respuestas: Hecho[][]) {
+  let reloj = 10
+  const id = MessageID.ascending()
+  const mensajes: SessionV1.WithParts[] = [
+    {
+      info: { role: "user", sessionID, id, model, agent: "build", time: { created: 1 } },
+      parts: [{ type: "text", id: PartID.ascending(), sessionID, messageID: id, text: "Corrige el cálculo" }],
+    },
+  ]
+  const notas = respuestas.map((hechos) => {
+    const messageID = MessageID.ascending()
+    mensajes.push({
+      info: {
+        role: "assistant",
+        sessionID,
+        id: messageID,
+        parentID: id,
+        ...model,
+        mode: "build",
+        agent: "build",
+        path: { cwd: "/p", root: "/p" },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: reloj },
+      },
+      parts: hechos.map((h) => ({
+        id: PartID.ascending(),
+        sessionID,
+        messageID,
+        type: "tool" as const,
+        tool: h.tool,
+        callID: "c" + reloj,
+        state: {
+          status: "completed" as const,
+          input: h.input,
+          metadata: { ...h.metadata },
+          title: "",
+          output: h.output,
+          time: { start: (reloj += 10), end: (reloj += 5) },
+        },
+      })),
+    })
+    const nota = ComprobacionCambio.nota(ComprobacionCambio.resumir(mensajes), ComprobacionCambio.notas(mensajes))
+    const destino = ComprobacionCambio.anotable(mensajes)
+    if (nota && destino) Object.assign(destino.state.metadata, { [ComprobacionCambio.NOTA]: nota })
+    return nota
+  })
+  return { r: ComprobacionCambio.resumir(mensajes), nota: notas.at(-1) }
+}
+
+const editar = (cuenta: string, archivo = "empaque.mjs", nombre = "cajas"): Hecho => ({
+  tool: "edit",
+  input: { filePath: `/p/${archivo}` },
+  metadata: {
+    diff: archivo.endsWith(".py")
+      ? `@@ -1,2 +1,2 @@\n def ${nombre}(t, c):\n-    return t\n+    return ${cuenta}\n`
+      : `@@ -1,3 +1,3 @@\n export function ${nombre}(t, c) {\n-  return t\n+  return ${cuenta}\n }\n`,
+  },
+  output: "",
+})
+const orden = (command: string, exit = 0): Hecho => ({
+  tool: "bash",
+  input: { command },
+  metadata: { exit },
+  output: exit ? "AssertionError [ERR_ASSERTION]: distinto" : "bien",
+})
+const enJs = (cuerpo: string) =>
+  `node --input-type=module <<'FIN'\nimport assert from 'node:assert/strict'\nimport { cajas } from './empaque.mjs'\n${cuerpo}\nFIN`
+const enPy = (cuerpo: string) => `python3 - <<'PY'\nfrom empaque import cajas\n${cuerpo}\nPY`
+const js = (cuerpo: string, exit = 0) => orden(enJs(cuerpo), exit)
+const py = (cuerpo: string, exit = 0) => orden(enPy(cuerpo), exit)
+
+const TECHO = "Math.floor((x + y - 1) / y)"
+const REDONDEO = "Math.floor((2 * x + y) / (2 * y))"
+const barre = (esperado: string, tope = 60) =>
+  `for (let x = 0; x <= ${tope}; x++) for (let y = 1; y <= 20; y++) {\n  const debe = ${esperado}\n  assert.equal(cajas(x, y), debe, x + '/' + y)\n}`
+const barrePy = (esperado: string) =>
+  `for a in range(61):\n    for b in range(1, 21):\n        debe = ${esperado}\n        assert cajas(a, b) == debe, (a, b)`
+/** La igualdad no cambia; `extra` es la condición que sí. */
+const conCondicion = (extra: string, igual = TECHO) =>
+  `for (let x = 0; x <= 60; x++) for (let y = 1; y <= 20; y++) {\n  const dado = cajas(x, y)\n  assert.equal(dado, ${igual})\n  assert.ok(${extra}, 'caso ' + x)\n}`
+
+const REDONDEA = editar("Math.round(t / c)")
+const SUBE = editar("Math.ceil(t / c)")
+
+describe("solo cambió lo que se esperaba", () => {
+  test.each<[string, Hecho[][]]>([
+    ["código mal y cuenta amoldada", [[REDONDEA], [js(barre(TECHO), 1)], [js(barre(REDONDEO))]]],
+    ["código bien y verificador corregido", [[SUBE], [js(barre(REDONDEO), 1)], [js(barre(TECHO))]]],
+    ["con más casos", [[SUBE], [js(barre(REDONDEO), 1)], [js(barre(TECHO, 90))]]],
+    [
+      "en Python",
+      [
+        [editar("-(-t // c)", "empaque.py")],
+        [py(barrePy("(2 * a + b) // (2 * b)"), 1)],
+        [py(barrePy("(a + b - 1) // b"))],
+      ],
+    ],
+    [
+      "la cuenta dentro de la comparación",
+      [
+        [SUBE],
+        [
+          js(
+            "for (let x = 0; x < 60; x++) for (let y = 1; y < 20; y++) assert.equal(cajas(x, y), Math.floor(x / y))",
+            1,
+          ),
+        ],
+        [js(`for (let x = 0; x < 60; x++) for (let y = 1; y < 20; y++) assert.equal(cajas(x, y), ${TECHO})`)],
+      ],
+    ],
+    [
+      "dos unidades cruzadas en una condición, con la igualdad intacta",
+      [[SUBE], [js(conCondicion("dado * x >= y * 1"), 1)], [js(conCondicion("dado * y >= x * 1"))]],
+    ],
+  ])("%s: no manda repetir y sigue sin acreditar", (_, pasos) => {
+    const { r, nota } = seguir(...pasos)
+    expect(r).toMatchObject({ estado: "fallida", otra: "esperado", fallo: true })
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBe("contraejemplo")
+    expect(ComprobacionCambio.siguiente(r, new Set(["contraejemplo"]))).toBeUndefined()
+    expect(nota?.tipo).toBe("precisar")
+    for (const texto of [nota!.texto, ComprobacionCambio.texto("contraejemplo", r)]) {
+      expect(texto).toContain("No repitas ninguna de las dos")
+      expect(texto).toContain("ajeno al código y a esas comprobaciones")
+      expect(texto).not.toContain("con sus mismos casos y valores esperados")
+    }
+    expect(ComprobacionCambio.limite(r)).toContain("No se pudo confirmar cuál de los dos valores es el correcto.")
+  })
+})
+
+describe("si la comprobación nueva exige menos, se pide lo de siempre", () => {
+  const tabla = "for (let x = 0; x < 9; x++) for (let y = 1; y < 4; y++) assert.equal(cajas(x, y), "
+  test.each<[string, string, string]>([
+    ["menos casos", barre(TECHO), barre(REDONDEO, 30)],
+    [
+      "con margen",
+      barre(TECHO),
+      barre(REDONDEO).replace("equal(cajas(x, y), debe", "ok(Math.abs(cajas(x, y) - debe) <= 1"),
+    ],
+    ["aparta un caso", barre(TECHO), barre(`x % y ? ${REDONDEO} : x / y`)],
+    ["pone un tope", barre(TECHO), barre("Math.floor(x / y) + Math.min(1, Math.floor(2 * (x % y) / y))")],
+    [
+      "valores copiados en una tabla",
+      `${tabla}Math.floor((x + y - 1) / y))`,
+      `const visto = [0, 0, 0, 1]\n${tabla}visto[x])`,
+    ],
+    ["un número suelto", "assert.equal(cajas(3, 2), 2)", "assert.equal(cajas(3, 2), 1)"],
+    ["lo que da el propio código", barre(TECHO), barre("cajas(x, y)")],
+    [
+      "la función de apoyo lo consulta",
+      `const q = (x, y) => ${TECHO}\n${barre("q(x, y)")}`,
+      `const q = (x, y) => cajas(x, y)\n${barre("q(x, y)")}`,
+    ],
+    ["otra igualdad menos estricta", barre(TECHO), barre(REDONDEO).replace("assert.equal", "assert.notEqual")],
+    [
+      "imprime",
+      barre(TECHO),
+      barre(REDONDEO).replace("assert.equal(cajas(x, y), debe, x + '/' + y)", "console.log(cajas(x, y), debe)"),
+    ],
+    ["condición con margen", conCondicion("dado * y >= x", REDONDEO), conCondicion("dado * y >= x - y", REDONDEO)],
+    ["condición vacía", conCondicion("dado * y >= x", REDONDEO), conCondicion("dado >= 0", REDONDEO)],
+    ["condición que mueve una resta", conCondicion("dado - 1 >= x", REDONDEO), conCondicion("dado >= x - 1", REDONDEO)],
+    [
+      "condición con otro signo",
+      conCondicion("dado * y > x * 1", REDONDEO),
+      conCondicion("dado * y >= x * 1", REDONDEO),
+    ],
+    [
+      "la condición y la cuenta a la vez",
+      conCondicion("dado * x >= y * 1"),
+      conCondicion("dado * y >= x * 1", REDONDEO),
+    ],
+  ])("%s", (_, falla, pasa) => {
+    const { r } = seguir([REDONDEA], [js(falla, 1)], [js(pasa)])
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBe("contraejemplo")
+    expect(r.otra).not.toBe("esperado")
+    expect(ComprobacionCambio.texto("contraejemplo", r)).toContain("con sus mismos casos y valores esperados")
+  })
+})
+
+describe("lo demás que falta no se pierde", () => {
+  test("otro archivo cambiado sin comprobar", () => {
+    const { r } = seguir([SUBE, editar("t * c + 1", "tasa.mjs", "tasa")], [js(barre(REDONDEO), 1)], [js(barre(TECHO))])
+    expect(r.otra).toBe("distinta")
+  })
+  test("las pruebas del proyecto iban en la orden que falló", () => {
+    const { r, nota } = seguir([SUBE], [orden(`node --test && ${enJs(barre(REDONDEO))}`, 1)], [js(barre(TECHO))])
+    expect(r).toMatchObject({ otra: "esperado", suite: true })
+    for (const texto of [nota!.texto, ComprobacionCambio.texto("contraejemplo", r)])
+      expect(texto).toContain("Ejecuta aparte las pruebas del proyecto")
+    expect(ComprobacionCambio.limite(r)).toContain("Tampoco consta que pasen las pruebas del proyecto.")
+  })
+  test("las pruebas del proyecto fallaron por su cuenta", () => {
+    const { r } = seguir([SUBE], [orden("node --test", 1)], [js(barre(REDONDEO), 1)], [js(barre(TECHO))])
+    expect(r.otra).toBe("distinta")
+  })
+  test("la primera cuenta era la buena: se recupera, se corrige el código y pasa", () => {
+    const { r } = seguir([REDONDEA], [js(barre(TECHO), 1)], [js(barre(REDONDEO))], [SUBE], [js(barre(TECHO))])
+    expect(r.estado).toBe("suficiente")
+  })
+})
+
+test("comparar cuentas largas no crece de golpe", () => {
+  const rombos = (signo: string) =>
+    `  const v0 = x ${signo} y\n` +
+    Array.from(
+      { length: 24 },
+      (_, i) => `  const a${i} = v${i} + 1\n  const b${i} = v${i} + 2\n  const v${i + 1} = a${i} + b${i}\n`,
+    ).join("")
+  const programa = (signo: string) =>
+    `for (let x = 0; x <= 60; x++) for (let y = 1; y <= 20; y++) {\n${rombos(signo)}  assert.equal(cajas(x, y), v24)\n}`
+  const inicio = performance.now()
+  expect(seguir([SUBE], [js(programa("-"), 1)], [js(programa("+"))]).r.otra).toBe("esperado")
+  expect(performance.now() - inicio).toBeLessThan(2000)
+})
+
+describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
+  const bucle = (despues: string | undefined) =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      yield* Effect.promise(() =>
+        Bun.write(path.join(dir, "empaque.mjs"), "export function cajas(t, c) {\n  return Math.floor(t / c)\n}\n"),
+      )
+      const s = yield* sesionConPeticion("Corrige el cálculo. Una caja empezada cuenta entera.")
+      yield* llm.tool("edit", { filePath: path.join(dir, "empaque.mjs"), oldString: "floor", newString: "round" })
+      yield* llm.tool("bash", { command: enJs(barre(TECHO)), description: "Comprueba" })
+      yield* llm.tool("bash", { command: enJs(barre(REDONDEO)), description: "Comprueba" })
+      yield* llm.text("Listo.")
+      if (despues) yield* llm.tool("bash", { command: despues, description: "Comprueba" })
+      yield* llm.text("La cuenta nueva es la correcta.")
+      yield* s.prompt.loop({ sessionID: s.session.id })
+      const { partes } = yield* todasLasPartes(s.session.id)
+      const textos = partes.flatMap((p) => (p.type === "text" ? [p] : []))
+      return {
+        peticiones: yield* llm.calls,
+        marcas: textos.flatMap((p) => p.metadata?.[ComprobacionCambio.MARCA] ?? []),
+        pedido: textos.find((p) => p.metadata?.[ComprobacionCambio.MARCA] === "contraejemplo")?.text,
+        aviso: textos.findLast((p) => p.text.includes("Aviso de Lazunox"))?.text,
+      }
+    })
+  it.instance(
+    "una sola reapertura, sin mandar repetir, y la persona se entera",
+    () =>
+      Effect.gen(function* () {
+        const visto = yield* bucle(undefined)
+        expect(visto).toMatchObject({ peticiones: 5, marcas: ["contraejemplo", "limite"] })
+        expect(visto.pedido).toContain("No repitas ninguna de las dos")
+        expect(visto.aviso).toContain("cuál de los dos valores es el correcto")
+      }),
+    { git: true },
+    30000,
+  )
+  it.instance(
+    "volver a pasar la cuenta nueva tras el aviso no la da por buena",
+    () =>
+      Effect.gen(function* () {
+        const visto = yield* bucle(enJs(barre(REDONDEO)))
+        expect(visto).toMatchObject({ peticiones: 6, marcas: ["contraejemplo", "limite"] })
+        expect(visto.aviso).toContain("cuál de los dos valores es el correcto")
+      }),
+    { git: true },
+    30000,
+  )
+})

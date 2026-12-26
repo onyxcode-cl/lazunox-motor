@@ -6,6 +6,7 @@ import { OrdenShell } from "./orden-shell"
 import { ProgramaAmpliado } from "./programa-ampliado"
 import { ProgramaComprobacion } from "./programa-comprobacion"
 import { PruebasElegidas } from "./pruebas-elegidas"
+import { ValorEsperado } from "./valor-esperado"
 import { VariedadCasos } from "./variedad-casos"
 
 /** Marca del aviso. Queda en el historial guardado: reiniciar o compactar no da otra oportunidad. */
@@ -41,8 +42,13 @@ export interface Resultado {
   corta?: boolean
   /** Funciones que llamaba la comprobación que sigue fallando. */
   funciones?: string[]
-  /** Después de ese fallo se comprobó la versión final sin resolverlo: no consta que repita aquella, no se ve si falló o no arrancó. */
-  otra?: "distinta" | "tapada" | "arranque"
+  /**
+   * Después de ese fallo se comprobó la versión final sin resolverlo: no consta que repita aquella, no se ve si falló, no arrancó, o es la misma
+   * con otro valor esperado y el mismo código. En ese último caso repetir cualquiera de las dos daría lo mismo: falta saber cuál tenía razón.
+   */
+  otra?: "distinta" | "tapada" | "arranque" | "esperado"
+  /** Con `esperado`: la orden que falló llevaba también las pruebas del proyecto, y no consta que pasaran. */
+  suite?: boolean
   /** Lo único que corrió sobre la versión final, si no llega a ser una comprobación del cambio. */
   posterior?: "proyecto" | "mirada" | "junto"
   /** Archivos que cambiaron después de la última comprobación. */
@@ -380,8 +386,7 @@ export function resumir(
           )
         : []
     const python =
-      /^(?:py|python[\d.]*|pytest|\$\{?\w*PYTHON\w*\}?)(?=\s|$)/.test(texto) ||
-      elegidos.some((a) => a.endsWith(".py"))
+      /^(?:py|python[\d.]*|pytest|\$\{?\w*PYTHON\w*\}?)(?=\s|$)/.test(texto) || elegidos.some((a) => a.endsWith(".py"))
     const nombradas = corredor ? PruebasElegidas.filtros(palabras, python) : []
     // Con un filtro por nombre, terminar bien no dice que corriera lo escrito en el pedido. Si falla, algo corrió.
     const usados = elegidos.filter(
@@ -540,6 +545,16 @@ export function resumir(
   /** O está escrito de otra forma, pero pasa por las mismas entradas que probaba el que falló. */
   const incluye = (ahora: Contrastes, antes: Contrastes) =>
     antes.programas.length > 0 && conFunciones(antes).every((v) => ProgramaAmpliado.incluye(conFunciones(ahora), v))
+  /** O es la misma, comparada igual de estricta, y solo cambia lo que se esperaba. */
+  const discrepa = (ahora: Contrastes, antes: Contrastes) => {
+    const funciones = [...conFunciones(ahora), ...conFunciones(antes)].flatMap((x) => x.funciones.map((f) => f.local))
+    return (
+      antes.programas.length > 0 &&
+      antes.programas.every((v) =>
+        ahora.programas.some((n) => ProgramaAmpliado.contiene(n, v) || ValorEsperado.cambia(n, v, funciones)),
+      )
+    )
+  }
   let contraste: string | undefined
   let anterior = false
   let posterior: Resultado["posterior"]
@@ -633,41 +648,56 @@ export function resumir(
             // Repetir entera la que falló, o ampliarla, supera aquel caso. Si además basta para el cambio se juzga aparte.
             (repite(r, p) || (p.temas.every((t) => bien.has(t)) && incluye(r, p)))
         const misma = id === r.id && (existente || cubre)
-        const revisada =
-          cubre &&
-          (ediciones.some(
+        const corregido =
+          propia ||
+          ediciones.some(
             (e) =>
               logica.has(path.normalize(e.archivo)) &&
               e.fin >= p.inicio &&
               e.fin <= c.inicio &&
               // Lo que escribió la orden que falló ya estaba puesto cuando falló.
               e.parte !== p.corrida,
-          ) ||
-            propia ||
-            contraejemplo(messages, p.inicio, c.inicio))
+          )
+        const revisada =
+          cubre &&
+          (corregido ||
+            // Avisar no resuelve una discrepancia: con el mismo código, volver a pasar la cuenta nueva no dice que la primera fuera la mala.
+            (contraejemplo(messages, p.inicio, c.inicio) && (!p.discrepa || (r.resultado === "visto" && repite(r, p)))))
         if (misma || revisada) pendientes.delete(id)
-        else if (vigente && r.resultado === "visto" && r.programas.length)
-          p.otra = r.limpia ? "distinta" : r.parada ? (p.otra ?? "arranque") : "tapada"
+        else if (vigente && r.resultado === "visto" && r.programas.length) {
+          const esperado = r.limpia && !p.existente && !corregido && p.temas.every((t) => bien.has(t)) && discrepa(r, p)
+          p.discrepa ||= esperado
+          p.otra = esperado ? "esperado" : r.limpia ? "distinta" : r.parada ? (p.otra ?? "arranque") : "tapada"
+        }
       }
     }
   }
   const editados = cambiados.flatMap(([ruta, l]) => (l.fin > ultimaPrueba ? [path.basename(ruta)] : []))
   const base = { nivel, archivos, rutas, fallo: pendientes.size > 0, contraste, posterior, editados }
+  // Comprobar una cuenta no dice nada de otra que también cambió.
+  const faltan = cambiados.flatMap(([ruta, l]) => (l.nivel === "calculo" && !cubiertos.has(ruta) ? [ruta] : []))
+  const bien = [...vigentes].some((t) => cubiertos.has(t))
   if (pendientes.size) {
     const quedan = [...pendientes.values()]
     const codigo = quedan.flatMap((p) => p.programas.map(ProgramaComprobacion.limpio)).join("\n")
+    // De una orden encadenada que falla no se sabe qué parte falló: las pruebas del proyecto que iban con ella quedan por ver, y se piden aparte.
+    const discrepan = new Set(quedan.filter((p) => p.otra === "esperado").map((p) => p.corrida))
+    const esperado =
+      bien &&
+      !faltan.length &&
+      discrepan.size > 0 &&
+      quedan.every((p) => p.otra === "esperado" || (p.existente && discrepan.has(p.corrida)))
     return {
       ...base,
       estado: quedan.some((p) => p.vigente) ? "fallida" : quedan.some((p) => p.otra) ? "por_confirmar" : "anterior",
       funciones: [...new Set(funcionesDe(quedan.flatMap((p) => p.temas)))].filter((n) =>
         new RegExp(`(?<![\\p{L}\\p{N}_$])${escapar(n)}\\s*\\(`, "u").test(codigo),
       ),
-      otra: quedan.flatMap((p) => p.otra ?? [])[0],
+      // Resolver la discrepancia solo basta si es lo único que falta.
+      otra: esperado ? "esperado" : quedan.flatMap((p) => (p.otra === "esperado" ? "distinta" : (p.otra ?? [])))[0],
+      ...(esperado && quedan.some((p) => p.existente) ? { suite: true } : {}),
     }
   }
-  // Comprobar una cuenta no dice nada de otra que también cambió.
-  const faltan = cambiados.flatMap(([ruta, l]) => (l.nivel === "calculo" && !cubiertos.has(ruta) ? [ruta] : []))
-  const bien = [...vigentes].some((t) => cubiertos.has(t))
   const corto = (bien ? faltan : rutas).find((t) => motivos.has(t))
   const motivo = corto === undefined ? undefined : motivos.get(corto)
   const formula = motivo === "copia" ? formulas.get(corto!) : undefined
@@ -700,6 +730,8 @@ interface Pendiente {
   programas: ProgramaComprobacion.Programa[]
   proyecto: boolean
   otra?: Resultado["otra"]
+  /** Ya pasó la misma con otro valor esperado y el mismo código. */
+  discrepa?: boolean
 }
 type Prueba = { motivo: NonNullable<Resultado["motivo"]>; formula?: string } | { motivo?: undefined; casos: Caso[] }
 
@@ -904,6 +936,14 @@ export function nota(r: Resultado, dadas: Dadas): { tipo: Nota; texto: string; c
           : `Volviste a editar ${lista(editados(r))} después de comprobarlo.`
       } Antes de responder, repite sobre esta versión la comprobación completa y las pruebas del proyecto relacionadas.`,
     }
+  if (r.fallo && r.otra === "esperado" && !dadas.has("precisar"))
+    return {
+      tipo: "precisar",
+      texto: [pendiente(r), RESUELVE, r.suite ? SUITE : "", "Hazlo antes de la respuesta final e inclúyelo en ella."]
+        .filter(Boolean)
+        .join(" "),
+      contraste: r.contraste,
+    }
   // Decirlo ahora, y con el punto que falta, evita redactar un cierre que habría que repetir.
   if (r.fallo && r.otra && !dadas.has("precisar"))
     return {
@@ -966,6 +1006,8 @@ const porque = (r: Resultado) =>
     ? `La comprobación que hiciste repite la misma fórmula del código, \`${r.formula}\`, así que comparte sus errores. Calcula por otra vía los casos que pasan por esa línea.`
     : POR_QUE[r.motivo!]
 const DESPUES: Record<NonNullable<Resultado["otra"]>, string> = {
+  esperado:
+    "Después pasó por los mismos casos porque cambió lo que se esperaba, no el código. Eso no dice cuál de las dos cuentas es la correcta.",
   distinta: "Después pasó otra, pero no se puede confirmar que repita los casos que fallaron.",
   tapada: `La versión final no ha pasado esa misma comprobación. ${POR_QUE.salida}`,
   arranque: `La versión final no ha pasado esa misma comprobación. ${POR_QUE.arranque}`,
@@ -976,6 +1018,10 @@ const pendiente = (r: Resultado) =>
   }`
 const REPASA =
   "Averigua qué lado se equivocaba y, si era el código, corrige la causa. Después ejecuta de nuevo sobre la última versión la comprobación que falló, con sus mismos casos y valores esperados; puedes añadir más."
+/** Las dos ya se ejecutaron sobre este código: repetirlas no aporta nada. Lo que decide tiene que venir de otro sitio. */
+const RESUELVE =
+  "No repitas ninguna de las dos: darían lo mismo. Resuelve el caso que falló con algo ajeno al código y a esas comprobaciones: lo que dice el pedido, una especificación del proyecto o ese caso calculado a mano paso a paso. Si la primera cuenta era la correcta, recupérala, corrige el código y repite la comprobación completa. Si lo era la nueva, no la ejecutes otra vez: di el caso, el valor que corresponde y de dónde sale. Si nada lo decide, dilo."
+const SUITE = "Ejecuta aparte las pruebas del proyecto: iban en la orden que falló y no consta que pasaran."
 
 const como = (r: Resultado) =>
   r.nivel === "calculo"
@@ -986,12 +1032,19 @@ const DOMINIO =
   "Para cada entrada, si puede llevar decimales incluye valores con una y varias cifras decimales en ese mismo recorrido. Omítelos si solo puede ser entera."
 const UNA_ORDEN =
   "Usa una orden breve y repetible. Prefiere un assert estándar directo por caso, sin armar un banco de pruebas ni listar todos los datos. El primer fallo debe mostrar el caso y salir con error sin ocultarlo."
-const REPETIR =
-  "Si falla, corrige la causa y repite todo sobre la última versión, incluido el caso fallido."
+const REPETIR = "Si falla, corrige la causa y repite todo sobre la última versión, incluido el caso fallido."
 const PRUDENCIA =
   "Respeta el alcance y los permisos. No impongas reglas no pedidas ni dejes archivos auxiliares. Declara lo que no pudiste comprobar."
 
 export function texto(aviso: Aviso, r: Resultado) {
+  if (aviso === "contraejemplo" && r.otra === "esperado")
+    return [
+      pendiente(r),
+      RESUELVE,
+      r.suite ? SUITE : "Ejecuta las pruebas del proyecto solo si no han corrido sobre esta versión.",
+      PRUDENCIA,
+      "Al terminar responde de nuevo completo: qué cambiaste, qué comprobaste, cómo resolviste la discrepancia y qué quedó sin comprobar.",
+    ].join(" ")
   return [
     aviso === "contraejemplo"
       ? `${pendiente(r)} ${REPASA} Ejecuta también las pruebas del proyecto.`
@@ -1010,6 +1063,8 @@ export function texto(aviso: Aviso, r: Resultado) {
 
 const editados = (r: Resultado) => (r.editados?.length ? r.editados : r.archivos)
 const SIN_CONFIRMAR: Record<NonNullable<Resultado["otra"]>, string> = {
+  esperado:
+    "pasó por los mismos casos porque cambió el valor esperado, no el código. No se pudo confirmar cuál de los dos valores es el correcto.",
   distinta: "pasó otra comprobación, pero no se pudo confirmar que repita los casos que antes fallaron.",
   tapada: "se hizo otra comprobación, pero no permite ver si falló. Lo que antes falló quedó sin confirmar.",
   arranque: "la comprobación que se intentó no llegó a arrancar. Lo que antes falló quedó sin confirmar.",
@@ -1023,7 +1078,9 @@ const SOLO = {
 export function limite(r: Resultado) {
   const de = lista(r.archivos)
   if (r.estado === "fallida" && r.otra)
-    return `Aviso de Lazunox: una comprobación de ${de} falló. Después ${SIN_CONFIRMAR[r.otra]}`
+    return `Aviso de Lazunox: una comprobación de ${de} falló. Después ${SIN_CONFIRMAR[r.otra]}${
+      r.suite ? " Tampoco consta que pasen las pruebas del proyecto." : ""
+    }`
   if (r.fallo && r.estado === "fallida")
     return `Aviso de Lazunox: una comprobación de ${de} falló y sigue sin resolverse, así que el cambio no está confirmado.`
   if (r.estado === "por_confirmar" && r.otra)
