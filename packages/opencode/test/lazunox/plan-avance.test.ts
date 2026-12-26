@@ -873,6 +873,15 @@ for (const platform of ["darwin", "win32"] as const) {
   )
 }
 
+test("la nota pegada al resultado permite seguir sin tocar el plan, como el aviso de avance", () => {
+  for (const todos of [[tarea()], [tarea(), siguiente()]]) {
+    expect(SessionReminders.avanceEnResultado(todos)).toEndWith("; si no, sigue sin llamar a todowrite.")
+    expect(SessionReminders.avisoAvance(tarea().content, todos[1]?.content).toLowerCase()).toContain(
+      "si no, sigue sin llamar a todowrite.",
+    )
+  }
+})
+
 test("ronda 3: escrituras PowerShell, apply_patch y verificaciones exitosas; nunca errores ni procesos vivos", () => {
   for (const tool of ["write", "edit", "apply_patch", "multiedit", "bash", "shell"]) {
     expect(SessionReminders.avisaResultado(tool, { exit: 0 })).toBe(true)

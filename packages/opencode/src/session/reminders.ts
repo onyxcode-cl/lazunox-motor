@@ -74,7 +74,7 @@ export function avanceEnResultado(todos: ReadonlyArray<Todo.Info>) {
   if (!actual) return
   const siguiente = todos.find((todo) => todo !== actual && todo.status === "pending")
   const nombre = (text: string) => text.replace(/\s+/g, " ").slice(0, 120)
-  return `Plan: si «${nombre(actual.content)}» quedó lista, márcala completed${siguiente ? ` y pon «${nombre(siguiente.content)}» in_progress` : ""} junto con tu próxima herramienta.`
+  return `Plan: si «${nombre(actual.content)}» quedó lista, márcala completed${siguiente ? ` y pon «${nombre(siguiente.content)}» in_progress` : ""} junto con tu próxima herramienta; si no, sigue sin llamar a todowrite.`
 }
 
 type Sugerencia = { id: PartID; texto: string }
