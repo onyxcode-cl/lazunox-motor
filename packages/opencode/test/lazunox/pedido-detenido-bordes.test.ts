@@ -799,6 +799,45 @@ describe("lo que quedó a medias al detener", () => {
     }),
   )
 
+  it.instance("vuelven también si se resumió dos veces seguidas mientras estaba detenido", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* conEfecto(x, id)
+      yield* compactar(x, id)
+      yield* compactar(x, id)
+      yield* x.detenido(id, RETOMA)
+      yield* x.hecho(id, RETOMA)
+      const texto = yield* ultimo(x)
+      expect(texto.match(/ORDEN-ALFA/g)).toHaveLength(1)
+      expect(registro(texto).match(/echo SALIDA-DOS/g)).toHaveLength(1)
+    }),
+  )
+
+  it.instance("al detener lo retomado, el resumen de en medio tampoco lo cita si antes se habló de otra cosa", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* conEfecto(x, id)
+      yield* x.hecho(id, B)
+      yield* x.llm.push(llena("echo EFECTO-TRES"))
+      yield* x.llm.text("## Objective\n- ORDEN-ALFA")
+      yield* x.llm.hang
+      const antes = yield* x.llm.calls
+      const fibra = yield* x.pide(id, RETOMA).pipe(Effect.forkChild)
+      yield* x.llm.wait(antes + 3)
+      yield* x.prompt.cancel(id)
+      yield* Fiber.await(fibra)
+      yield* x.llm.reset
+      yield* x.hecho(id, "Otra cosa.")
+      const parado = yield* ultimo(x)
+      expect(parado).not.toMatch(/ORDEN-ALFA|RESTO-DOS/)
+      expect(parado).toContain("EFECTO-TRES")
+      yield* x.hecho(id, RETOMA)
+      expect(yield* ultimo(x)).toMatch(/retoma con este mensaje.*ORDEN-ALFA/)
+    }),
+  )
+
   it.instance("se vuelve a detener lo retomado aunque se borrara el pedido que se contestó en medio", () =>
     Effect.gen(function* () {
       const x = yield* montar()

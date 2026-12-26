@@ -253,6 +253,11 @@ export function crear(deps: {
           ...(m === primero.m && canceladas ? { tareas: canceladas } : {}),
         })
       for (const m of suyas) if (libre(m) && !m.info.summary) yield* poner(m, { tipo: "respuesta", hora })
+      // Si lo detenido era el mensaje que retomó otro pedido, ese también vuelve a quedar detenido, por lejos que esté.
+      const deNuevo = (d: Detenido.Datos) => detenidos.has(d.retomado as MessageID)
+      if ((yield* retomadores(sessionID)).some((id) => detenidos.has(id)))
+        lejanos.push(...(yield* cambiar(yield* leer(sessionID), deNuevo, undefined, hora)))
+      // Después de anularlos todos: lo que ocupa el lugar de esos resúmenes no puede citar ninguno.
       yield* marcarResumenes(
         sessionID,
         msgs,
@@ -260,10 +265,6 @@ export function crear(deps: {
         primero.i,
         hora,
       )
-      // Si lo detenido era el mensaje que retomó otro pedido, ese también vuelve a quedar detenido, por lejos que esté.
-      const deNuevo = (d: Detenido.Datos) => detenidos.has(d.retomado as MessageID) && (d.hora ?? 0) < hora
-      if ((yield* retomadores(sessionID)).some((id) => detenidos.has(id)))
-        lejanos.push(...(yield* cambiar(yield* leer(sessionID), deNuevo, undefined, hora)))
       // El encargo a un ayudante es parte del pedido: si después se le vuelve a hablar, tampoco debe leerlo como orden.
       for (const hija of yield* propios(sessionID, suyas)) {
         if (vistas.has(hija)) continue
@@ -283,6 +284,16 @@ export function crear(deps: {
     return [...marcados, ...nuevos.map((n) => n.m)].map((m) => m.info).concat(lejanos, deAyudantes)
   })
 
+  const pedidosAnulados = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const filas = yield* db
+      .select({ mensaje: PartTable.message_id, data: PartTable.data })
+      .from(PartTable)
+      .where(and(eq(PartTable.session_id, sessionID), sql`instr(${PartTable.data}, ${`"${Detenido.MARCA}"`}) > 0`))
+      .all()
+      .pipe(Effect.orDie)
+    return filas.flatMap((x) => (Detenido.es({ parts: [x.data as SessionV1.Part] }) ? [x.mensaje] : []))
+  })
+
   /** Un resumen hecho a mitad del pedido lo cuenta como trabajo en curso. Se sustituye por lo que consta guardado. */
   const marcarResumenes = Effect.fnUntraced(function* (
     sessionID: SessionID,
@@ -298,11 +309,13 @@ export function crear(deps: {
       )
       if (!resumen) return []
       // También si el pedido quedó entero detrás: quien resume lo ve igualmente en las citas y en la lista de tareas.
-      const contados = detenidos.filter((d) => msgs.indexOf(d) < i && !Detenido.resumidoSin(m, d.info.id))
+      const contados = detenidos.filter((d) => msgs.indexOf(d) < i)
       if (!contados.length) return []
       return [{ marcador: m, resumen, pedidos: contados.flatMap((d) => [d.info.id, Continuidad.identidad(d)]) }]
     })
     if (!resumidos.length) return
+    // Sus citas pueden traer también el pedido que se había retomado, que está más atrás.
+    const anulados = yield* pedidosAnulados(sessionID)
     const propios = new Set(resumidos.map((r) => r.resumen.info.id))
     const previo = (m: SessionV1.WithParts) => MessageV2.completedSummary(m) && !propios.has(m.info.id)
     const todo = yield* leer(
@@ -324,7 +337,7 @@ export function crear(deps: {
         previousSummary: anterior && MessageV2.summaryText(anterior),
       })
       yield* poner(r.marcador, { tipo: "resumen", hora })
-      yield* poner(r.resumen, { tipo: "resumen", hora, pedidos: r.pedidos, texto })
+      yield* poner(r.resumen, { tipo: "resumen", hora, pedidos: [...new Set([...anulados, ...r.pedidos])], texto })
     }
   })
 
@@ -501,11 +514,11 @@ export function crear(deps: {
     })
     const cambiados = yield* cambiar(msgs, (d) => d.hora === hora && d.retomado === undefined, id)
     // Un resumen hecho después de detener ya no lo cuenta: su texto va con el mensaje que lo retoma.
-    const aLaVista = new Set(
-      (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))).map(
-        (m) => m.info.id,
-      ),
+    const vista = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+      Effect.provideService(Database.Service, database),
     )
+    const aLaVista = new Set(vista.map((m) => m.info.id))
+    const citas = vista.flatMap(Detenido.citas)
     // Con otros mensajes en medio, también: «lo que detuve» ya no se distingue de lo demás.
     // Lo mismo con lo que se ejecutó por él: se lee guardado, porque la vista de lo detenido omite el comando que se cortó.
     const tapadas = yield* Effect.forEach(
@@ -518,15 +531,14 @@ export function crear(deps: {
     )
     const ejecutado = ResumenDegradado.ejecutado(tapadas)
     const ocultos = suyos.filter((x) => x.d.tipo === "pedido" && (hablado || lejos || !aLaVista.has(x.m.info.id)))
-    // Si el resumen se hizo a mitad de ese pedido, lo cuenta con sus palabras y con su cita.
-    if (suyos.some((x) => x.d.tipo === "resumen" && aLaVista.has(x.m.info.id))) return { cambiados, ejecutado }
-    if (!ocultos.length) return { cambiados, ejecutado }
     const textos: string[] = []
     for (const { m } of ocultos) {
       const parts = yield* MessageV2.parts(m.info.id).pipe(Effect.provideService(Database.Service, database))
-      textos.push(Detenido.original({ info: m.info, parts }))
+      const texto = Detenido.original({ info: m.info, parts })
+      // Un resumen hecho a mitad de ese pedido puede traerlo entre sus citas. Si está entero y es lo último que se habló, no se repite.
+      if (hablado || !citas.some((cita) => cita.includes(texto))) textos.push(texto)
     }
-    return { cambiados, texto: textos.join("\n\n"), ejecutado }
+    return { cambiados, texto: textos.join("\n\n") || undefined, ejecutado }
   })
 
   return { marcar, ajustarCopias, retomar, deshacerRetomados }

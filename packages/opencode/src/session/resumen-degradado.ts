@@ -245,7 +245,7 @@ function encargo(entrada: Record<string, unknown>) {
 
 /** Lo que imprimió una herramienta es un dato: no puede cerrar un bloque del motor ni pasar por una nota suya. */
 const inerte = (texto: string) =>
-  texto.replace(/<(?=\/?[a-z][\w-]*>)/gi, "<\u200b").replace(/\[(?=Nota del motor)/gi, "(")
+  texto.replace(/<(?=\/?[a-z][\w-]*(?:\s[^<>]*)?>)/gi, "<\u200b").replace(/\[(?=[^\]]{0,40}\bdel motor\b)/gi, "(")
 
 const extremos = (texto: string, max: number) => {
   const limpio = texto.replace(/\s+/g, " ").trim()
@@ -313,18 +313,29 @@ export function ejecutado(messages: ReadonlyArray<Mensaje>) {
  * el propio resumen, y prohibir repetirlo estorbaría a lo que la persona pida luego. `hasta`: desde ahí los mensajes se conservan enteros.
  */
 export function registros(messages: ReadonlyArray<Mensaje>, hasta: number) {
-  const contestado = messages.findLastIndex(
-    ({ info }) =>
-      info.role === "assistant" && !info.summary && !info.error && !!info.finish && !["tool-calls", "unknown"].includes(info.finish),
-  )
   return [
     ...new Set(
-      messages
-        .slice(contestado + 1, hasta)
-        .flatMap((m) => m.parts.flatMap((p) => (p.metadata?.[EJECUTADO] === true && p.text ? [p.text] : []))),
+      messages.slice(0, hasta).flatMap((m, i) => {
+        const suyos = m.parts.flatMap((p) => (p.metadata?.[EJECUTADO] === true && p.text ? [p.text] : []))
+        return suyos.length && !contestado(messages.slice(i + 1)) ? suyos : []
+      }),
     ),
   ]
 }
+
+/** Si antes de la primera respuesta completa hubo un fallo, esa respuesta pudo ser a otra cosa. */
+function contestado(despues: ReadonlyArray<Mensaje>) {
+  const respuestas = despues.filter((m) => m.info.role === "assistant" && !m.info.summary)
+  const primera = respuestas.find((m) => m.info.error || completa(m))
+  return !!primera && !primera.info.error
+}
+
+/** Con texto, sin llamadas y sin cortarse por longitud. Hay proveedores que cierran con «stop» una respuesta que llama a herramientas. */
+const completa = (m: Mensaje) =>
+  !!m.info.finish &&
+  !["tool-calls", "unknown", "length", "content-filter", "error"].includes(m.info.finish) &&
+  !m.parts.some((p) => p.type === "tool") &&
+  textoAsistente(m) !== ""
 
 const AVANCE = /^(?:\d+[.)]\s*)?(?:objectives?|goals?|active|in progress|blocked|next|pending|to ?do|remaining|objetivos?|activo|en curso|bloquead[oa]s?|pr[oó]xim[oa]s?|siguientes?|pendientes?|por hacer)\b/i
 

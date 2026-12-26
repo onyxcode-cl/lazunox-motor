@@ -187,15 +187,9 @@ function sinCitas(p: SessionV1.TextPart, pedidos: readonly string[], redactar: R
 const sinPendientes = (texto: string) =>
   texto.replace(/^## (?:Pedido en curso|Lista de tareas)\n[\s\S]*?(?=^## |^<\/contexto-vigente>)/gm, "")
 
-/** Marca del mensaje que pide un resumen: los pedidos que estaban detenidos al hacerlo, y que por eso no cuenta. */
-const SIN_PEDIDOS = "lazunox_sin_pedidos"
-
-export const sinPedidos = (ids: readonly string[]) =>
-  ({ type: "text", text: "", synthetic: true, ignored: true, metadata: { [SIN_PEDIDOS]: ids } }) as const
-
-/** ¿Se hizo ese resumen con este pedido ya detenido? Sin la marca, no consta y se toma por uno que lo cuenta. */
-export const resumidoSin = (marcador: { parts: readonly Parte[] }, id: string) =>
-  marcador.parts.some((p) => p.type === "text" && lista(p, SIN_PEDIDOS).includes(id))
+/** Lo que un resumen cita literal de la persona. */
+export const citas = (m: { parts: readonly Parte[] }) =>
+  m.parts.flatMap((p) => (p.type === "text" ? lista(p, CITAS).map(String) : []))
 
 function lista(p: SessionV1.TextPart, clave: string): unknown[] {
   const valor: unknown = p.metadata?.[clave]
@@ -204,11 +198,6 @@ function lista(p: SessionV1.TextPart, clave: string): unknown[] {
 
 /** La marca, en una copia de la conversación. Si el mensaje que lo retomó no se copió, allí sigue detenido. */
 export function trasladada(p: Parte, id: (id: string) => string | undefined): Parte {
-  if (p.type === "text" && p.metadata?.[SIN_PEDIDOS])
-    return {
-      ...p,
-      metadata: { ...p.metadata, [SIN_PEDIDOS]: lista(p, SIN_PEDIDOS).flatMap((x) => id(String(x)) ?? []) },
-    }
   const d = datos({ parts: [p] })
   if (p.type !== "text" || !d?.retomado) return p
   return { ...p, metadata: { ...p.metadata, [MARCA]: { ...d, retomado: id(d.retomado) } } }

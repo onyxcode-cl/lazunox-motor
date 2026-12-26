@@ -1121,15 +1121,6 @@ const layer = Layer.effect(
               metadata: { [ResumenDegradado.EJECUTADO]: true },
               text,
             })
-          // Lo que estaba detenido al resumir no se cuenta aquí, aunque después se retome y se vuelva a detener.
-          const sin = history.filter((m) => m.info.role === "user" && Detenido.vigente(m)).map((m) => m.info.id)
-          if (sin.length && !aceptados.size)
-            yield* session.updatePart({
-              ...Detenido.sinPedidos(sin),
-              id: PartID.ascending(),
-              messageID: input.parentID,
-              sessionID: input.sessionID,
-            })
         }
         yield* session.updateMessage(resumen)
         aceptados.add(resumen.id)
