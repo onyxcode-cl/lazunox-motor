@@ -11,6 +11,8 @@
 import {
   ASIGNA,
   AZAR,
+  CIERRA,
+  FIJO,
   NOMBRE,
   NUMERO,
   TEXTO,
@@ -22,8 +24,10 @@ import {
   lados,
   leer,
   llano,
+  locales,
   plano,
   soloMuestra,
+  todas,
   trozos,
 } from "./lectura-programa"
 import type { Instruccion, Nodo, Texto } from "./lectura-programa"
@@ -246,6 +250,134 @@ export function cambia(nuevo: Texto, viejo: Texto, funciones: readonly string[])
   })
   // Si también cambió la cuenta, la igualdad ya no es la de antes y no respalda otra condición.
   return pasa && cambios.size === 1
+}
+
+/** Sustituir cuentas que se usan entre sí crece deprisa. Pasado el tope no se sabe qué se exige. */
+const MAX_PIEZAS = 20_000
+type Entorno = Map<string, string[]>
+
+/**
+ * Lo que un programa exige a cada llamada, escrito igual aunque cambien los nombres, las constantes intermedias o la forma del bucle: las
+ * variables se numeran por cómo entran en la función. Sin definir si no se puede seguir. Por qué entradas pasa lo mira `incluye`.
+ */
+function exigencias(programa: Texto, funciones: readonly ProgramaAmpliado.Funcion[]) {
+  const { python } = programa
+  const leido = leer(programa)
+  if (!leido) return
+  const propio = new Map(funciones.map((f) => [f.local, f.propio]))
+  const nombres = new Set(propio.values())
+  const vistas = new Set<string>()
+  /** Todo lo que el programa define en algún sitio: usarlo donde aún no se conoce su valor deja la exigencia sin saber. */
+  const define = (i: Instruccion) => {
+    const p = llano(i)
+    const nombre = p.find((x) => NOMBRE.test(x) && !DECLARA.test(x))
+    return nombre && (esFuncion(i) || p[p.indexOf(nombre) + 1] === "=") ? [nombre] : []
+  }
+  const definidos = new Set(todas(leido.hechas).flatMap(define))
+  let piezas = 0
+  const vale = (x: string, entorno: Entorno) => {
+    const puesto = entorno.get(x)
+    if (!puesto && definidos.has(x) && !propio.has(x)) piezas = Infinity
+    return puesto ?? [propio.get(x) ?? x]
+  }
+  const expande = (n: readonly Nodo[], entorno: Entorno, objeto = false): string[] =>
+    n.flatMap((x, k) => {
+      if (++piezas > MAX_PIEZAS) return []
+      if (typeof x !== "string") {
+        const dentro = x.bloque
+          ? x.bloque.flatMap((i) => [...expande(i.nodos, entorno, true), ";"])
+          : expande(x.nodos, entorno)
+        return [x.abre, ...dentro, CIERRA[x.abre]]
+      }
+      const [antes, despues] = [n[k - 1], n[k + 1]]
+      const clave = objeto && (antes === undefined || antes === ",")
+      if (!NOMBRE.test(x) || antes === "." || (clave && despues === ":")) return [x]
+      const puesto = vale(x, entorno)
+      piezas += puesto.length
+      const solo = [antes, despues].every((y) => y === undefined || y === "," || y === ":")
+      return [
+        ...(clave && (despues === undefined || despues === ",") ? [x, ":"] : []),
+        ...(puesto.length === 1 || solo ? puesto : ["(", ...puesto, ")"]),
+      ]
+    })
+  /** Numera las variables, empezando por las que recibe la función. */
+  const numera = (p: readonly string[]) => {
+    const desde = Math.max(
+      p.findIndex((x) => nombres.has(x)),
+      0,
+    )
+    const libre = (x: string, k: number) =>
+      NOMBRE.test(x) && p[k - 1] !== "." && p[k + 1] !== "(" && p[k + 1] !== ":" && p[k + 1] !== "." && !FIJO.test(x)
+    const libres = new Set(p.filter(libre))
+    const orden = new Map<string, number>()
+    for (const x of [...p.slice(desde), ...p.slice(0, desde)])
+      if (libres.has(x) && !orden.has(x)) orden.set(x, orden.size)
+    return p.map((x, k) => (libre(x, k) ? `#${orden.get(x)}` : x)).join(" ")
+  }
+  const recorre = (is: readonly Instruccion[], fuera: Entorno) => {
+    const entorno = new Map(fuera)
+    for (const i of is) {
+      if (piezas > MAX_PIEZAS) return
+      const primero = String(i.nodos[0])
+      if (/^(?:test|it|describe)$/.test(primero)) {
+        i.nodos.flatMap(bloquesDe).forEach((b) => recorre(b, entorno))
+        continue
+      }
+      if (primero === "for") {
+        const dentro = new Map(entorno)
+        const h = i.nodos[1]
+        const cabecera = python ? i.nodos.slice(1, i.nodos.indexOf("in")) : esGrupo(h, "(") ? h.nodos : []
+        const corte = cabecera.findIndex((x) => /^(?:of|in|=)$/.test(String(x)))
+        nombrados(plano(cabecera.slice(0, corte === -1 ? undefined : corte))).forEach((x) => dentro.delete(x))
+        recorre(cuerpoDe(i, python), dentro)
+        continue
+      }
+      if (esFuncion(i)) {
+        const p = llano(i)
+        const nombre = p.find((x) => NOMBRE.test(x) && !DECLARA.test(x))
+        if (!nombre) continue
+        if (python && /^test/.test(nombre)) recorre(i.cuerpo, entorno)
+        const suyos = [...locales(i)]
+        entorno.set(
+          nombre,
+          p.flatMap((x, k) => {
+            if (p[k - 1] === "." || !NOMBRE.test(x)) return [x]
+            if (x === nombre) return ["@"]
+            return suyos.includes(x) ? [`'${suyos.indexOf(x)}`] : vale(x, entorno)
+          }),
+        )
+        continue
+      }
+      const de = /^(?:const|let|var)$/.test(primero) ? 1 : 0
+      const nombre = i.nodos[de]
+      if (typeof nombre === "string" && NOMBRE.test(nombre) && i.nodos[de + 1] === "=") {
+        entorno.set(nombre, expande(i.nodos.slice(de + 2), entorno))
+        continue
+      }
+      if (!/^(?:assert|expect)$/.test(primero)) continue
+      const par = lados(i.nodos, python)
+      const { delante, partes } = condicion(i.nodos, python)
+      const [a, b] = (par?.length === 2 ? par : [partes[0] ?? []]).map((x) => expande(x!, entorno))
+      const mira = (p: readonly string[]) => p.some((x) => nombres.has(x))
+      if (!mira([...a!, ...(b ?? [])])) continue
+      if (b) vistas.add(numera(mira(a!) ? [...a!, "==", ...b] : [...b, "==", ...a!]))
+      // `assert(…)` y `assert.ok(…)` exigen lo mismo.
+      else
+        vistas.add(
+          numera(primero === "assert" ? [...delante.slice(3).map(String), "?", ...a!] : expande(i.nodos, entorno)),
+        )
+    }
+  }
+  recorre(leido.hechas, new Map())
+  return piezas > MAX_PIEZAS || !vistas.size ? undefined : vistas
+}
+
+type Conocido = { programa: Texto; funciones: readonly ProgramaAmpliado.Funcion[] }
+/** Los `nuevos` exigen a la función todo lo que le exigía `viejo`: el mismo valor y las mismas condiciones. Ante la duda, no. */
+export function mantiene(nuevos: readonly Conocido[], viejo: Conocido) {
+  const antes = exigencias(viejo.programa, viejo.funciones)
+  const ahora = new Set(nuevos.flatMap((n) => [...(exigencias(n.programa, n.funciones) ?? [])]))
+  return antes !== undefined && antes.isSubsetOf(ahora)
 }
 
 export * as ValorEsperado from "./valor-esperado"

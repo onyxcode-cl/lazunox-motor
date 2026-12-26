@@ -45,8 +45,9 @@ export interface Resultado {
   /**
    * Después de ese fallo se comprobó la versión final sin resolverlo: no consta que repita aquella, no se ve si falló, no arrancó, o es la misma
    * con otro valor esperado y el mismo código. En ese último caso repetir cualquiera de las dos daría lo mismo: falta saber cuál tenía razón.
+   * `cambiado`: se editó el código y pasó otra que ya no exige lo mismo. No se pide nada más, pero la persona se entera.
    */
-  otra?: "distinta" | "tapada" | "arranque" | "esperado"
+  otra?: "distinta" | "tapada" | "arranque" | "esperado" | "cambiado"
   /** Con `esperado`: la orden que falló llevaba también las pruebas del proyecto, y no consta que pasaran. */
   suite?: boolean
   /** Lo único que corrió sobre la versión final, si no llega a ser una comprobación del cambio. */
@@ -518,6 +519,8 @@ export function resumir(
 
   /** Fallos sin resolver. Que pase otra comprobación no los borra. */
   const pendientes = new Map<string, Pendiente>()
+  /** Fallos que después pasaron por las mismas entradas sin exigir lo mismo: no se sabe si se arregló el código o se amoldó la cuenta. */
+  const dudosos = new Map<Pendiente, "esperado" | "cambiado">()
   /** Pruebas del proyecto que ya fallaban antes de tocar la lógica. */
   const deAntes = new Set<string>()
   /** Cálculos comprobados sobre su última versión. */
@@ -555,6 +558,8 @@ export function resumir(
       )
     )
   }
+  const mantiene = (ahora: Contrastes, antes: Contrastes) =>
+    repite(ahora, antes) || conFunciones(antes).every((v) => ValorEsperado.mantiene(conFunciones(ahora), v))
   let contraste: string | undefined
   let anterior = false
   let posterior: Resultado["posterior"]
@@ -635,6 +640,15 @@ export function resumir(
         motivos.delete(tema)
         if (vigente) vigentes.add(tema)
       }
+      for (const p of dudosos.keys())
+        if (
+          r.resultado === "visto" &&
+          r.limpia &&
+          p.paso !== c.paso &&
+          mantiene(r, p) &&
+          (repite(r, p) || incluye(r, p))
+        )
+          dudosos.delete(p)
       for (const [id, p] of pendientes) {
         // Dos llamadas de una misma respuesta pueden correr a la vez: un éxito simultáneo no corrige el fallo.
         if (p.paso === c.paso) continue
@@ -658,15 +672,13 @@ export function resumir(
               // Lo que escribió la orden que falló ya estaba puesto cuando falló.
               e.parte !== p.corrida,
           )
-        const revisada =
-          cubre &&
-          (corregido ||
-            // Avisar no resuelve una discrepancia: con el mismo código, volver a pasar la cuenta nueva no dice que la primera fuera la mala.
-            (contraejemplo(messages, p.inicio, c.inicio) && (!p.discrepa || (r.resultado === "visto" && repite(r, p)))))
-        if (misma || revisada) pendientes.delete(id)
-        else if (vigente && r.resultado === "visto" && r.programas.length) {
+        const revisada = cubre && (corregido || contraejemplo(messages, p.inicio, c.inicio))
+        if (misma || revisada) {
+          pendientes.delete(id)
+          if (!misma && !p.existente && r.resultado === "visto" && !mantiene(r, p))
+            dudosos.set(p, !corregido && discrepa(r, p) ? "esperado" : "cambiado")
+        } else if (vigente && r.resultado === "visto" && r.programas.length) {
           const esperado = r.limpia && !p.existente && !corregido && p.temas.every((t) => bien.has(t)) && discrepa(r, p)
-          p.discrepa ||= esperado
           p.otra = esperado ? "esperado" : r.limpia ? "distinta" : r.parada ? (p.otra ?? "arranque") : "tapada"
         }
       }
@@ -701,7 +713,15 @@ export function resumir(
   const corto = (bien ? faltan : rutas).find((t) => motivos.has(t))
   const motivo = corto === undefined ? undefined : motivos.get(corto)
   const formula = motivo === "copia" ? formulas.get(corto!) : undefined
-  if (bien && !faltan.length) return { ...base, estado: "suficiente", ...(cortos.size ? { corta: true } : {}) }
+  if (bien && !faltan.length) {
+    const [duda] = dudosos.values()
+    return {
+      ...base,
+      estado: duda ? "por_confirmar" : "suficiente",
+      ...(cortos.size ? { corta: true } : {}),
+      ...(duda ? { otra: duda } : {}),
+    }
+  }
   if (bien)
     return {
       ...base,
@@ -730,8 +750,6 @@ interface Pendiente {
   programas: ProgramaComprobacion.Programa[]
   proyecto: boolean
   otra?: Resultado["otra"]
-  /** Ya pasó la misma con otro valor esperado y el mismo código. */
-  discrepa?: boolean
 }
 type Prueba = { motivo: NonNullable<Resultado["motivo"]>; formula?: string } | { motivo?: undefined; casos: Caso[] }
 
@@ -847,7 +865,7 @@ export const falta = (r: Resultado) => r.estado !== "no_aplica" && r.estado !== 
 
 /** Qué aviso toca, si toca alguno. `undefined` con un estado sin acreditar significa que ya se usaron las oportunidades. */
 export function siguiente(r: Resultado, dados: ReadonlySet<string>): Aviso | undefined {
-  if (!falta(r)) return
+  if (!falta(r) || r.otra === "cambiado") return
   if (r.fallo && !dados.has("contraejemplo")) return "contraejemplo"
   return dados.size ? undefined : "pedir"
 }
@@ -913,7 +931,9 @@ interface Dadas {
 }
 
 /** Qué indicación toca tras este paso, si toca alguna. */
-export function nota(r: Resultado, dadas: Dadas): { tipo: Nota; texto: string; contraste?: string } | undefined {
+export function nota(visto: Resultado, dadas: Dadas): { tipo: Nota; texto: string; contraste?: string } | undefined {
+  // Lo que se podía comprobar ya se comprobó: esa duda es para la persona, no otro encargo.
+  const r: Resultado = visto.otra === "cambiado" ? { ...visto, estado: "suficiente" } : visto
   if (falta(r) && !dadas.has("antes"))
     return {
       tipo: "antes",
@@ -1006,6 +1026,7 @@ const porque = (r: Resultado) =>
     ? `La comprobación que hiciste repite la misma fórmula del código, \`${r.formula}\`, así que comparte sus errores. Calcula por otra vía los casos que pasan por esa línea.`
     : POR_QUE[r.motivo!]
 const DESPUES: Record<NonNullable<Resultado["otra"]>, string> = {
+  cambiado: "Después de editar el código pasó otra que ya no exige lo mismo.",
   esperado:
     "Después pasó por los mismos casos porque cambió lo que se esperaba, no el código. Eso no dice cuál de las dos cuentas es la correcta.",
   distinta: "Después pasó otra, pero no se puede confirmar que repita los casos que fallaron.",
@@ -1063,6 +1084,8 @@ export function texto(aviso: Aviso, r: Resultado) {
 
 const editados = (r: Resultado) => (r.editados?.length ? r.editados : r.archivos)
 const SIN_CONFIRMAR: Record<NonNullable<Resultado["otra"]>, string> = {
+  cambiado:
+    "pasó otra que no exige lo mismo. No se pudo confirmar si se corrigió el código o solo cambió lo que se esperaba.",
   esperado:
     "pasó por los mismos casos porque cambió el valor esperado, no el código. No se pudo confirmar cuál de los dos valores es el correcto.",
   distinta: "pasó otra comprobación, pero no se pudo confirmar que repita los casos que antes fallaron.",
@@ -1077,7 +1100,7 @@ const SOLO = {
 /** Lo que ve la persona cuando el pedido se cierra sin poder confirmar el cambio. */
 export function limite(r: Resultado) {
   const de = lista(r.archivos)
-  if (r.estado === "fallida" && r.otra)
+  if (r.otra && (r.estado === "fallida" || r.otra === "esperado" || r.otra === "cambiado"))
     return `Aviso de Lazunox: una comprobación de ${de} falló. Después ${SIN_CONFIRMAR[r.otra]}${
       r.suite ? " Tampoco consta que pasen las pruebas del proyecto." : ""
     }`

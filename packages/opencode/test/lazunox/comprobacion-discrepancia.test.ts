@@ -217,6 +217,64 @@ describe("lo demás que falta no se pierde", () => {
   })
 })
 
+describe("se editó el código entre el fallo y la que pasa", () => {
+  const TOCA = editar("Math.round((t * 1) / c)")
+  const conAyuda = (cuerpo: string) => `const q = (x, y) => ${cuerpo}\n${barre("q(x, y)")}`
+  test.each<[string, string, string]>([
+    ["la misma", barre(TECHO), barre(TECHO)],
+    ["ampliada", barre(TECHO), barre(TECHO, 90)],
+    ["con otros nombres", barre(TECHO), barre(TECHO).replace(/\bx\b/g, "t").replace(/\by\b/g, "c")],
+    [
+      "sin la variable intermedia",
+      barre(TECHO),
+      barre(TECHO)
+        .replace("cajas(x, y), debe", `cajas(x, y), ${TECHO}`)
+        .replace(/  const debe.*\n/, ""),
+    ],
+    [
+      "como prueba con nombre",
+      barre(TECHO),
+      `import { test } from 'node:test'\ntest('rejilla', () => {\n${barre(TECHO)}\n})`,
+    ],
+    ["con la misma función de apoyo", conAyuda(TECHO), conAyuda(TECHO).replace("<= 60", "< 61")],
+    [
+      "con assert a secas",
+      conCondicion("dado * y >= x"),
+      conCondicion("dado * y >= x").replace("assert.ok(", "assert("),
+    ],
+  ])("exige lo mismo y cierra sin aviso: %s", (_, falla, pasa) => {
+    expect(seguir([REDONDEA], [js(falla, 1)], [SUBE], [js(pasa)]).r).toMatchObject({
+      estado: "suficiente",
+      fallo: false,
+    })
+  })
+  test.each<[string, string, string]>([
+    ["otra cuenta", barre(TECHO), barre(REDONDEO)],
+    ["otra función de apoyo", conAyuda(TECHO), conAyuda(REDONDEO)],
+    ["una condición con margen", conCondicion("dado * y >= x", REDONDEO), conCondicion("dado * y >= x - y", REDONDEO)],
+    [
+      "una constante definida después",
+      `const q = (x, y) => Math.floor((x + K) / y)\nconst K = 1\n${barre("q(x, y)")}`,
+      `const q = (x, y) => Math.floor((x + K) / y)\nconst K = 2\n${barre("q(x, y)")}`,
+    ],
+    // Legítimos, pero nada en los hechos los distingue de amoldar la cuenta.
+    ["la misma cuenta escrita de otra forma", barre(TECHO), barre("Math.ceil(x / y)")],
+    ["de valores sueltos a una rejilla", "assert.equal(cajas(3, 2), 2)", barre(TECHO)],
+  ])("ya no exige lo mismo, así que avisa sin pedir nada: %s", (_, falla, pasa) => {
+    const { r, nota } = seguir([REDONDEA], [js(falla, 1)], [TOCA], [js(pasa)])
+    expect(r).toMatchObject({ estado: "por_confirmar", otra: "cambiado", fallo: false })
+    expect(nota).toBeUndefined()
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBeUndefined()
+    expect(ComprobacionCambio.limite(r)).toBe(
+      "Aviso de Lazunox: una comprobación de `empaque.mjs` falló. Después pasó otra que no exige lo mismo. No se pudo confirmar si se corrigió el código o solo cambió lo que se esperaba.",
+    )
+  })
+  test("volver después a la exigencia que falló quita la duda", () => {
+    const pasos = [[REDONDEA], [js(barre(TECHO), 1)], [TOCA], [js(barre(REDONDEO))], [SUBE], [js(barre(TECHO))]]
+    expect(seguir(...pasos).r.estado).toBe("suficiente")
+  })
+})
+
 test("comparar cuentas largas no crece de golpe", () => {
   const rombos = (signo: string) =>
     `  const v0 = x ${signo} y\n` +

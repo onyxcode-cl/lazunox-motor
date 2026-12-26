@@ -591,7 +591,7 @@ describe("un fallo con objetos solo se da por superado si se repite de verdad", 
 
   test.each<[string, string]>([
     ["el mismo barrido", barrido("[[-1, 1], [9, 4]]")],
-    ["más casos y otro valor esperado", barrido("[[-1, 1], [9, 4], [30, 2]]", "[n, m]", undefined, "n * 2 + m")],
+    ["más casos", barrido("[[-1, 1], [9, 4], [30, 2]]")],
     [
       "las mismas entradas con una constante",
       barrido("[[-1, 1], [9, 4]]")
@@ -599,6 +599,14 @@ describe("un fallo con objetos solo se da por superado si se repite de verdad", 
         .replace("dias: [m] }", "dias }"),
     ],
   ])("superado: %s", (_, codigo) => expect(tras(codigo)).toMatchObject({ fallo: false, estado: "suficiente" }))
+
+  // Editar el código no dice que la primera cuenta estuviera mal: no se pide nada más, pero la persona se entera.
+  test("más casos y otro valor esperado: queda la duda", () =>
+    expect(tras(barrido("[[-1, 1], [9, 4], [30, 2]]", "[n, m]", undefined, "n * 2 + m"))).toMatchObject({
+      fallo: false,
+      estado: "por_confirmar",
+      otra: "cambiado",
+    }))
 
   test.each<[string, string]>([
     ["sin el caso que falló", barrido("[[9, 4], [30, 2]]")],
