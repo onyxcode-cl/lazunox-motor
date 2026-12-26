@@ -9,6 +9,8 @@ import { createTwoFilesPatch, diffLines } from "diff"
 import { assertExternalDirectoryEffect } from "./external-directory"
 import { trimDiff } from "./edit"
 import { LSP } from "@/lsp/lsp"
+import { LecturasSesion } from "@/session/lecturas"
+import { VerificadorEditado } from "@/session/verificador-editado"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import DESCRIPTION from "./apply_patch.txt"
 import { FileSystem } from "@opencode-ai/core/filesystem"
@@ -235,7 +237,9 @@ export const ApplyPatchTool = Tool.define(
           fileChanges.flatMap((c) =>
             [c.filePath, ...(c.movePath ? [c.movePath] : [])].map((f) =>
               // En POSIX `\` es un carácter válido de un nombre: no se cambia (si no, el patrón apuntaba a otro archivo).
-              path.sep === "\\" ? path.relative(instance.worktree, f).replaceAll("\\", "/") : path.relative(instance.worktree, f),
+              path.sep === "\\"
+                ? path.relative(instance.worktree, f).replaceAll("\\", "/")
+                : path.relative(instance.worktree, f),
             ),
           ),
         ),
@@ -253,16 +257,36 @@ export const ApplyPatchTool = Tool.define(
 
       // Apply the changes
       const updates: Array<{ file: string; event: "add" | "change" | "unlink" }> = []
+      // La vista previa del permiso permanece intacta. Las huellas solo existen tras escribir.
+      const aplicados: Array<
+        (typeof files)[number] & {
+          creado?: string
+          versiones?: ReturnType<typeof VerificadorEditado.versiones>
+        }
+      > = [...files]
 
-      for (const change of fileChanges) {
+      for (const [i, change] of fileChanges.entries()) {
         const edited = change.type === "delete" ? undefined : (change.movePath ?? change.filePath)
+        let creado = false
         switch (change.type) {
-          case "add":
-            // Create parent directories (recursive: true is safe on existing/root dirs)
-
-            yield* afs.writeWithDirs(change.filePath, Bom.join(change.newContent, change.bom))
+          case "add": {
+            const contenido = Bom.join(change.newContent, change.bom)
+            if (VerificadorEditado.esGuion(change.newContent)) {
+              // Add File también sobrescribe. Solo una creación exclusiva acredita un archivo nuevo.
+              const alta = afs.writeFileString(change.filePath, contenido, { flag: "wx" }).pipe(
+                Effect.as(true),
+                Effect.catchReason("PlatformError", "AlreadyExists", () => Effect.succeed(false)),
+              )
+              creado = yield* alta.pipe(
+                Effect.catchReason("PlatformError", "NotFound", () =>
+                  afs.ensureDir(path.dirname(change.filePath)).pipe(Effect.andThen(alta)),
+                ),
+              )
+            }
+            if (!creado) yield* afs.writeWithDirs(change.filePath, contenido)
             updates.push({ file: change.filePath, event: "add" })
             break
+          }
 
           case "update":
             yield* afs.writeWithDirs(change.filePath, Bom.salida(change.newContent, change.bom, change.utf16))
@@ -293,8 +317,16 @@ export const ApplyPatchTool = Tool.define(
         }
 
         if (edited) {
-          if (!change.renameOnly && (yield* format.file(edited)) && !change.utf16) {
-            yield* Bom.syncFile(afs, edited, change.bom)
+          let final: string | undefined = change.newContent
+          if (!change.renameOnly && (yield* format.file(edited))) {
+            final = change.utf16 ? undefined : yield* Bom.syncFile(afs, edited, change.bom)
+          }
+          if (final !== undefined && change.type === "update") {
+            const versiones = VerificadorEditado.versiones(change.oldContent, final)
+            if (versiones) aplicados[i] = { ...files[i]!, versiones }
+          }
+          if (final !== undefined && creado && VerificadorEditado.esGuion(final)) {
+            aplicados[i] = { ...files[i]!, creado: LecturasSesion.hash(final.replaceAll("\r\n", "\n")) }
           }
           yield* events.publish(FileSystem.Event.Edited, { file: edited })
         }
@@ -342,7 +374,7 @@ export const ApplyPatchTool = Tool.define(
         title: output,
         metadata: {
           diff: totalDiff,
-          files,
+          files: aplicados,
           diagnostics,
         },
         output,

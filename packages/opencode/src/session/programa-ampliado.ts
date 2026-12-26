@@ -227,19 +227,36 @@ export function contiene(
   }
   const sube = (n: Nodo | undefined, v: Nodo | undefined) =>
     typeof n === "string" && typeof v === "string" && NUMERO.test(n) && NUMERO.test(v) && valor(n) >= valor(v)
+  const entero = (parte: readonly Nodo[]) => {
+    const texto = junto(parte)
+    if (!/^(?:[+-] )?\d(?:_?\d)*$/.test(texto)) return
+    const n = valor(texto.replace(" ", ""))
+    return Number.isSafeInteger(n) ? n : undefined
+  }
   const iterable = (n: readonly Nodo[], v: readonly Nodo[]) => {
     if (igual(n, v)) return true
     if (estricto) return false
     if (n.length === 1 && v.length === 1) return amplia(n[0], v[0])
     const [a, b] = [n[1], v[1]]
-    if (n[0] !== "range" || v[0] !== "range" || n.length !== 2 || v.length !== 2 || !esGrupo(a) || !esGrupo(b))
+    if (
+      n[0] !== "range" ||
+      v[0] !== "range" ||
+      n.length !== 2 ||
+      v.length !== 2 ||
+      !esGrupo(a, "(") ||
+      !esGrupo(b, "(")
+    )
       return false
     const [x, y] = [trozos(a.nodos), trozos(b.nodos)]
+    if (!x.length || x.length > 3 || x.length !== y.length) return false
     const tope = x.length === 1 ? 0 : 1
-    return (
-      x.length === y.length &&
-      x.every((t, k) => (k === tope && t.length === 1 ? sube(t[0], y[k]![0]) : igual(t, y[k]!)))
-    )
+    if (x.some((t, k) => k !== tope && !igual(t, y[k]!))) return false
+    // Con paso negativo subir el tope quita casos. Hay que conocer el paso y ambos topes completos.
+    const paso = x[2] ? entero(x[2]) : 1
+    const antes = entero(y[tope]!)
+    const ahora = entero(x[tope]!)
+    if (!paso || antes === undefined || ahora === undefined) return false
+    return paso > 0 ? ahora >= antes : ahora <= antes
   }
   const cabecera = (n: Grupo, v: Grupo) => {
     const de = v.nodos.indexOf("of")

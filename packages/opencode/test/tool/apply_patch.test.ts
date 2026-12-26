@@ -7,6 +7,8 @@ import { Cause, Effect, Exit, Layer, Schema } from "effect"
 import { systemError } from "effect/PlatformError"
 import { ApplyPatchTool } from "../../src/tool/apply_patch"
 import { LSP } from "@/lsp/lsp"
+import { LecturasSesion } from "@/session/lecturas"
+import { VerificadorEditado } from "@/session/verificador-editado"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Format } from "../../src/format"
 import { Agent } from "../../src/agent/agent"
@@ -422,6 +424,131 @@ describe("tool.apply_patch freeform", () => {
     }),
   )
 
+  it.instance("verificador: las huellas corresponden al resultado del formateador y solo aparecen al terminar", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const format = yield* Format.Service
+      const { ctx, calls } = makeCtx()
+      const antes = "assert.equal(f(1), 2)\n"
+      const nuevo = "expect(f(3)).toBe(6)\n"
+      const despues = "assert.equal(f(2), 4)\n"
+      yield* writeText(path.join(test.directory, "anterior.mjs"), "\ufeff" + antes.replaceAll("\n", "\r\n"))
+      const result = yield* execute(
+        {
+          patchText: [
+            "*** Begin Patch",
+            "*** Add File: sub/nuevo.mjs",
+            "+expect( f(3) ).toBe(6)",
+            "*** Update File: anterior.mjs",
+            "@@",
+            "-assert.equal(f(1), 2)",
+            "+assert.equal(f(2),4)",
+            "*** End Patch",
+          ].join("\n"),
+        },
+        ctx,
+      ).pipe(
+        Effect.provideService(Format.Service, {
+          ...format,
+          file: (file) =>
+            writeText(file, (file.endsWith("nuevo.mjs") ? nuevo : despues).replaceAll("\n", "\r\n")).pipe(
+              Effect.as(true),
+            ),
+        }),
+      )
+      const [alta, cambio] = calls[0].metadata.files
+      expect(alta).not.toHaveProperty("creado")
+      expect(cambio).not.toHaveProperty("versiones")
+      expect(result.metadata.files).toEqual([
+        { ...alta, creado: LecturasSesion.hash(nuevo) },
+        { ...cambio, versiones: { antes: LecturasSesion.hash(antes), despues: LecturasSesion.hash(despues) } },
+      ])
+    }),
+  )
+
+  it.instance("verificador: Add File puede sobrescribir y no acredita el alta de un archivo previo", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const format = yield* Format.Service
+      const afs = yield* FSUtil.Service
+      const archivo = path.join(test.directory, "previo.mjs")
+      const patchText = [
+        "*** Begin Patch",
+        "*** Add File: previo.mjs",
+        "+assert.ok(true)",
+        "*** Add File: nuevo.mjs",
+        "+assert.ok(true)",
+        "*** Add File: modulo.mjs",
+        "+export const valor = 3",
+        "*** Add File: grande.mjs",
+        "+assert.ok(true) // " + "á".repeat(16 * 1024),
+        "*** End Patch",
+      ].join("\n")
+      // Incluso si aparece vacío mientras se concede el permiso.
+      const result = yield* execute({ patchText }, { ...baseCtx, ask: () => writeText(archivo, "") }).pipe(
+        Effect.provideService(FSUtil.Service, {
+          ...afs,
+          readFile: () => Effect.die("un alta sin formato no necesita releer el archivo"),
+        }),
+        Effect.provideService(Format.Service, { ...format, file: () => Effect.succeed(false) }),
+      )
+      expect(yield* readText(archivo)).toBe("assert.ok(true)\n")
+      const [previo, nuevo, modulo, grande] = result.metadata.files
+      expect(previo).not.toHaveProperty("creado")
+      expect(nuevo).toHaveProperty("creado", LecturasSesion.hash("assert.ok(true)\n"))
+      expect(modulo).not.toHaveProperty("creado")
+      expect(grande).not.toHaveProperty("creado")
+    }),
+  )
+
+  it.instance("verificador: el alta y la edición sin formateador se reconstruyen solo con parches y huellas", () =>
+    Effect.gen(function* () {
+      const format = yield* Format.Service
+      const ejecutar = (patchText: string) =>
+        execute({ patchText }, makeCtx().ctx).pipe(
+          Effect.provideService(Format.Service, { ...format, file: () => Effect.succeed(false) }),
+        )
+      const alta = yield* ejecutar("*** Begin Patch\n*** Add File: ver.mjs\n+assert.ok(f(1))\n*** End Patch")
+      const edicion = yield* ejecutar(
+        "*** Begin Patch\n*** Update File: ver.mjs\n@@\n-assert.ok(f(1))\n+assert.ok(f(2))\n*** End Patch",
+      )
+      const creado = alta.metadata.files[0]!
+      const editado = edicion.metadata.files[0]!
+      const original = VerificadorEditado.aplicar("", creado.patch, creado.creado)
+      expect(original).toBe("assert.ok(f(1))\n")
+      expect(editado.versiones?.antes).toBe(creado.creado)
+      expect(VerificadorEditado.aplicar(original!, editado.patch, editado.versiones?.despues)).toBe("assert.ok(f(2))\n")
+    }),
+  )
+
+  it.instance("verificador: un error de permisos en el alta no permite sobrescribir", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const afs = yield* FSUtil.Service
+      const destino = path.join(test.directory, "protegido.mjs")
+      yield* writeText(destino, "intacto")
+      const patchText = "*** Begin Patch\n*** Add File: protegido.mjs\n+assert.ok(f(1))\n*** End Patch"
+      yield* expectFailure(
+        execute({ patchText }, makeCtx().ctx).pipe(
+          Effect.provideService(FSUtil.Service, {
+            ...afs,
+            writeFileString: () =>
+              Effect.fail(
+                systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "writeFileString",
+                  description: "EACCES",
+                }),
+              ),
+          }),
+        ),
+        "EACCES",
+      )
+      expect(yield* readText(destino)).toBe("intacto")
+    }),
+  )
+
   it.live("requires patchText", () =>
     Effect.gen(function* () {
       const { ctx } = makeCtx()
@@ -542,18 +669,18 @@ describe("tool.apply_patch freeform", () => {
   it.instance(
     "lazunox.15: «Move to» mete el DESTINO en los patrones de permiso (para que opencode.json / .git/config / .mcp.json pregunten)",
     () =>
-    Effect.gen(function* () {
-      const test = yield* TestInstance
-      const { ctx, calls } = makeCtx()
-      yield* writeText(path.join(test.directory, "notas.json"), "viejo\n")
-      const patchText =
-        "*** Begin Patch\n*** Update File: notas.json\n*** Move to: sub/opencode.json\n@@\n-viejo\n+nuevo\n*** End Patch"
-      yield* execute({ patchText }, ctx)
-      expect(calls[0]!.patterns).toEqual(["notas.json", "sub/opencode.json"])
-      // y la protección de rutas lo reconoce
-      const { esProtegida } = yield* Effect.promise(() => import("../../src/permission/rutas-protegidas"))
-      expect(calls[0]!.patterns.some((p) => esProtegida(p))).toBe(true)
-    }),
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const { ctx, calls } = makeCtx()
+        yield* writeText(path.join(test.directory, "notas.json"), "viejo\n")
+        const patchText =
+          "*** Begin Patch\n*** Update File: notas.json\n*** Move to: sub/opencode.json\n@@\n-viejo\n+nuevo\n*** End Patch"
+        yield* execute({ patchText }, ctx)
+        expect(calls[0]!.patterns).toEqual(["notas.json", "sub/opencode.json"])
+        // y la protección de rutas lo reconoce
+        const { esProtegida } = yield* Effect.promise(() => import("../../src/permission/rutas-protegidas"))
+        expect(calls[0]!.patterns.some((p) => esProtegida(p))).toBe(true)
+      }),
     { git: true },
   )
 
@@ -572,7 +699,9 @@ describe("tool.apply_patch freeform", () => {
         yield* execute({ patchText }, ctx)
         expect(calls[0]!.patterns).toEqual(["b\\c"])
         const { esProtegida } = yield* Effect.promise(() => import("../../src/permission/rutas-protegidas"))
-        expect(esProtegida(calls[0]!.patterns[0]!, process.env, { raiz: test.directory, base: test.directory })).toBe(true)
+        expect(esProtegida(calls[0]!.patterns[0]!, process.env, { raiz: test.directory, base: test.directory })).toBe(
+          true,
+        )
       }),
     { git: true },
   )

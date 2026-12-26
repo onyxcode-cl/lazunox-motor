@@ -16,6 +16,7 @@ describe("qué cambio es de cálculo", () => {
     ["core.ts", "return a + b * c", "return (a + b) * c"],
     ["promedio.py", "return x + y / 2", "return (x + y) / 2"],
     ["cobros.ts", "return duration * price", "return duration * price / 60"],
+    ["cli.py", "print(total)", "print(total // 2)"],
     ["area.py", "return width + height", "return width * height"],
     ["nota.js", "return a/b", "return a/b*2"],
     ["nota.js", "return a / b", "return a /b *2"],

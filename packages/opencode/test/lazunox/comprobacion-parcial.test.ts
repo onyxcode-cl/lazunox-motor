@@ -198,6 +198,8 @@ describe("una ejecución filtrada por nombre", () => {
     expect(estado(js, nuevaJs, falla)).toMatchObject({ estado: "fallida", fallo: true })
     expect(estado(js, nuevaJs, falla, corrige, [orden("bun test nueva.test.mjs -t ajena")]).fallo).toBe(true)
     expect(estado(js, nuevaJs, falla, corrige, [orden(filtrada)]).fallo).toBe(false)
+    const amoldada = [escribir("nueva.test.mjs", JS.replace("tarifa(0, 3), 0", "tarifa(0, 3), 1"))]
+    expect(estado(js, nuevaJs, falla, corrige, amoldada, [orden(filtrada)]).fallo).toBe(true)
     expect(estado(js, nuevaJs, falla, corrige, [orden("bun test nueva.test.mjs")]).estado).toBe("suficiente")
   })
 

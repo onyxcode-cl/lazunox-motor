@@ -219,6 +219,7 @@ describe("lo demás que falta no se pierde", () => {
 
 describe("se editó el código entre el fallo y la que pasa", () => {
   const TOCA = editar("Math.round((t * 1) / c)")
+
   const conAyuda = (cuerpo: string) => `const q = (x, y) => ${cuerpo}\n${barre("q(x, y)")}`
   test.each<[string, string, string]>([
     ["la misma", barre(TECHO), barre(TECHO)],
@@ -289,6 +290,34 @@ describe("la comprobación vive en un archivo y la orden no cambia", () => {
   const ver = (exit = 0) => orden("node ver.mjs", exit)
   const verPrueba = (exit = 0) => orden("node --test ver.test.mjs", exit)
   const TOCA = editar("Math.round((t * 1) / c)")
+
+  test("dos fallos con la misma orden conservan las dos exigencias", () => {
+    const { r } = seguir(
+      [editar("Math.floor(t / c)")],
+      [escribe(barre(TECHO))],
+      [ver(1)],
+      [escribe(barre(REDONDEO))],
+      [ver(1)],
+      [REDONDEA],
+      [ver()],
+    )
+    expect(r.estado).not.toBe("suficiente")
+    expect(ComprobacionCambio.limite(r)).toBeTruthy()
+  })
+
+  test("importar assert sin usarlo no acredita la cuenta", () => {
+    const soloMira = barre(TECHO).replace(/assert\.equal.*/, "console.log(cajas(x, y), debe)")
+    const { r } = seguir([SUBE], [escribe(soloMira)], [ver()])
+    expect(r.estado).not.toBe("suficiente")
+  })
+
+  test.each(["node -e 'void 0' ver.mjs", "node otro.mjs ver.mjs", "node -p '42' ver.mjs"])(
+    "el argumento de otro programa no ejecuta el archivo de prueba · %s",
+    (comando) => {
+      const { r } = seguir([REDONDEA], [escribe(barre(TECHO))], [ver(1)], [SUBE], [orden(comando)])
+      expect(r.fallo).toBe(true)
+    },
+  )
 
   test.each<[string, Hecho[][]]>([
     ["archivo amoldado", [[REDONDEA], [escribe(barre(TECHO))], [ver(1)], [escribe(barre(REDONDEO))], [ver()]]],
@@ -408,7 +437,7 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
     30000,
   )
   /** `node ver.mjs` falla, se reescribe el archivo, con el código corregido o no, y se repite la misma orden. */
-  const conArchivo = (primera: string, segunda: string, arregla: boolean, otro = false) =>
+  const conArchivo = (primera: string, segunda: string, arregla: boolean, otro = false, editar = false) =>
     Effect.gen(function* () {
       const { dir, llm } = yield* useServerConfig()
       const codigo = path.join(dir, "empaque.mjs")
@@ -424,7 +453,8 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
       yield* llm.tool("write", { filePath: ver, content: contenido(primera) })
       yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
       if (arregla) yield* llm.tool("edit", { filePath: codigo, oldString: "round", newString: "ceil" })
-      yield* llm.tool("write", { filePath: ver, content: contenido(segunda) })
+      if (editar) yield* llm.tool("edit", { filePath: ver, oldString: primera, newString: segunda })
+      else yield* llm.tool("write", { filePath: ver, content: contenido(segunda) })
       yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
       yield* llm.text("Listo, todo pasa.")
       yield* llm.text("Ya estaba comprobado.")
@@ -474,6 +504,41 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
         const visto = yield* conArchivo(TECHO, "Math.floor((y + x - 1) / y)", true)
         expect(visto).toMatchObject({ salidas: [1, 0], peticiones: 7, marcas: ["limite"] })
         expect(visto.aviso).toContain("no se pudo confirmar que exija lo mismo")
+      }),
+    { git: true },
+    30000,
+  )
+  it.instance(
+    "edit en un verificador recién creado conserva la discrepancia sin pedir probar el verificador",
+    () =>
+      Effect.gen(function* () {
+        const visto = yield* conArchivo(TECHO, REDONDEO, false, false, true)
+        expect(visto).toMatchObject({ salidas: [1, 0], peticiones: 7, marcas: ["contraejemplo", "limite"] })
+        expect(visto.pedido).toContain("No repitas ninguna de las dos")
+        expect(visto.aviso).toContain("cuál de los dos valores es el correcto")
+      }),
+    { git: true },
+    30000,
+  )
+  it.instance(
+    "edit tras corregir la lógica conserva la duda sin una petición de más",
+    () =>
+      Effect.gen(function* () {
+        const visto = yield* conArchivo(TECHO, "Math.floor((y + x - 1) / y)", true, false, true)
+        expect(visto).toMatchObject({ salidas: [1, 0], peticiones: 7, marcas: ["limite"] })
+        expect(visto.aviso).toContain("no se pudo confirmar que exija lo mismo")
+      }),
+    { git: true },
+    30000,
+  )
+  it.instance(
+    "edit en el verificador no oculta un segundo cálculo sin comprobar",
+    () =>
+      Effect.gen(function* () {
+        const visto = yield* conArchivo(TECHO, REDONDEO, false, true, true)
+        expect(visto.salidas).toEqual([1, 0])
+        expect(visto.pedido).toContain("`envio.mjs`")
+        expect(visto.aviso).toContain("`envio.mjs`")
       }),
     { git: true },
     30000,

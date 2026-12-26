@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import path from "node:path"
+import { ComprobacionCambio } from "../../src/session/comprobacion-cambio"
 import { ProgramaAmpliado } from "../../src/session/programa-ampliado"
+import { it, sesionConPeticion, todasLasPartes, useServerConfig } from "./bucle-util"
 
 const JS = `
 import assert from "node:assert/strict"
@@ -87,6 +91,67 @@ describe("repite la comprobación anterior, igual o con más", () => {
       ],
     ],
   ])("en Python: %s", (_, cambios) => expect(repite(PY, cambios, true)).toBe(true))
+})
+
+describe("el tope de range respeta el sentido del recorrido", () => {
+  test.each<[string, string, boolean]>([
+    ["10", "20", true],
+    ["1, 10, 2", "1, 20, 2", true],
+    ["1, 10, 2", "1, 8, 2", false],
+    ["60, 0, -1", "60, 1, -1", false],
+    ["60, 0, -2", "60, -10, -2", true],
+    ["60, -10, -2", "60, -6, -2", false],
+    ["60, 0, -1", "60, -10, -2", false],
+    ["1, 10, paso", "1, 20, paso", false],
+    ["60, 0, -paso", "60, 1, -paso", false],
+    ["1, 10, paso", "1, 10, paso", true],
+    ["20 + 50", "21", false],
+    ["1, 20 * 3", "1, 25", false],
+    ["1, 30", "1, 40 - 20", false],
+    ["9007199254740993", "9007199254740992", false],
+  ])("de range(%s) a range(%s)", (antes, ahora, vale) => {
+    const codigo = PY.replace("range(1, 5)", `range(${antes})`)
+    expect(repite(codigo, [[`range(${antes})`, `range(${ahora})`]], true)).toBe(vale)
+  })
+
+  it.instance(
+    "quitar la fila que falló en una rejilla descendente deja el aviso pendiente",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig()
+        const s = yield* sesionConPeticion("Corrige el cálculo de cajas.")
+        const archivo = path.join(dir, "empaque.py")
+        const probar = (tope: number) =>
+          llm.tool("bash", {
+            command: `python3 -B - <<'PY'
+from empaque import cajas
+for x in range(60, ${tope}, -1):
+    for y in range(1, 21):
+        assert cajas(x, y) == (x + y - 1) // y
+PY`,
+            description: "Comprueba la rejilla",
+          })
+        yield* llm.tool("write", {
+          filePath: archivo,
+          content: "def cajas(t, c):\n    return 0 if t == 1 else max(0, -(-t // c))\n",
+        })
+        yield* probar(0)
+        yield* llm.tool("edit", { filePath: archivo, oldString: "t == 1", newString: "t < 2" })
+        yield* probar(1)
+        yield* llm.text("Listo.")
+        yield* llm.text("Sin más cambios.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const { partes } = yield* todasLasPartes(s.session.id)
+        const salidas = partes.flatMap((p) =>
+          p.type === "tool" && p.tool === "bash" && p.state.status === "completed" ? [p.state.metadata?.exit] : [],
+        )
+        const marcas = partes.flatMap((p) => (p.type === "text" ? (p.metadata?.[ComprobacionCambio.MARCA] ?? []) : []))
+        expect(salidas).toEqual([1, 0])
+        expect(marcas).toEqual(["contraejemplo", "limite"])
+      }),
+    { git: true },
+    30000,
+  )
 })
 
 describe("no acredita que la repita", () => {

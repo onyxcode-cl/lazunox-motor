@@ -97,6 +97,8 @@ const calcula = (l: string, archivo: string) =>
 export function nivel(cambiadas: readonly string[], archivo: string): Nivel | undefined {
   if (!esCodigo(archivo)) return
   const pantalla = PANTALLA.test(archivo)
+  // En utilidades de consola, el valor que se imprime también puede ser el resultado del cálculo.
+  if (cambiadas.some((l) => /^\s*print\(/.test(l) && calcula(l, archivo))) return "calculo"
   const utiles = cambiadas.filter((l) => !DECLARA.test(l) && !VISUAL.test(l) && !(pantalla && PROPIEDAD_VISUAL.test(l)))
   if (utiles.some((l) => calcula(l, archivo))) return "calculo"
   return !pantalla && utiles.some((l) => DECISION.test(l)) ? "decision" : undefined

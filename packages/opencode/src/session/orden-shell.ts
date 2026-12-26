@@ -10,7 +10,7 @@ const PREFIJO =
   /^(?:(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"']*)|env|time|command|exec|timeout\s+(?:-\S+\s+)*\S+|npx|bunx|(?:pnpm|yarn|npm)\s+exec|(?:uv|poetry|pipenv)\s+run)\s+)+/
 
 /** Separa por `;`, `&&`, `||`, `|`, `&` y saltos de línea fuera de comillas, sustituciones y documentos en línea. */
-export function segmentos(orden: string): Segmento[] {
+export function segmentos(orden: string, conservarPrefijo = false): Segmento[] {
   const partes: { texto: string; sigue: string }[] = []
   let texto = ""
   let comilla = ""
@@ -128,7 +128,7 @@ export function segmentos(orden: string): Segmento[] {
     return true
   }
   return partes.map((p, i) => ({
-    texto: p.texto.replace(PREFIJO, ""),
+    texto: conservarPrefijo ? p.texto : p.texto.replace(PREFIJO, ""),
     acredita:
       acredita(i) &&
       corrio(i) &&

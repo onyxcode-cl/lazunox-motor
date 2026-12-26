@@ -6,6 +6,7 @@
 import * as path from "path"
 import { Effect, Schema, Semaphore } from "effect"
 import * as Tool from "./tool"
+import { VerificadorEditado } from "@/session/verificador-editado"
 import { LSP } from "@/lsp/lsp"
 import { diffLines, formatPatch, structuredPatch } from "diff"
 import DESCRIPTION from "./edit.txt"
@@ -223,8 +224,10 @@ export const EditTool = Tool.define(
           const block = LSP.Diagnostic.report(filePath, diagnostics[normalizedFilePath] ?? [])
           if (block) output += `\n\nLSP errors detected in this file, please fix:\n${block}`
 
+          const versiones = VerificadorEditado.versiones(contentOld, contentNew)
           return {
             metadata: {
+              ...(versiones ? { versiones } : {}),
               ...(sinCambios ? { sinCambios: true } : {}),
               diagnostics,
               diff,

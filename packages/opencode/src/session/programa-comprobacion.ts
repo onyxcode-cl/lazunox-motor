@@ -141,7 +141,7 @@ export function exigible(p: Programa, codigo = limpio(p)) {
   )
   const exige = sinCalladas(crudo === p.codigo ? codigo : limpio({ ...p, codigo: crudo }), p.python)
   // Lo que queda en la importación es el nombre de la herramienta, no una comparación.
-  return exige === codigo ? codigo : exige.replace(IMPORTA, "")
+  return exige.replace(IMPORTA, "")
 }
 
 /** Nombres de `a, { b, c as d }`, `{ a: b }`, `* as x` o `a as b`: el local y el que tiene en su archivo. */
