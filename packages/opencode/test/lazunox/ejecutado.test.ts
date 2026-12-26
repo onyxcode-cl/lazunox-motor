@@ -53,7 +53,7 @@ describe("registro de lo ejecutado", () => {
     const sesion = (parentSessionId?: string) =>
       llamada("task", {
         status: "error",
-        input: { prompt: "informe" },
+        input: { prompt: "informe", task_id: "ses_hija" },
         metadata: { interrupted: true, parentSessionId, sessionId: "ses_hija" },
       })
     expect(ResumenDegradado.ejecutado([sesion("ses_actual")])).toContain("task_id: ses_hija")

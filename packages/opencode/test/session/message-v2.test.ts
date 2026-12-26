@@ -1761,6 +1761,16 @@ describe("session.message-v2.toModelMessage", () => {
       const [avance] = await enviar([tarea({ output: "avance" }), si])
       expect(avance).toContain("avance")
       expect(avance).toContain("task_id: ses_propia")
+      const anterior = tarea({ parentSessionId: "ses_anterior" })
+      const input = { ...anterior.state.input, task_id: "ses_propia" }
+      const parte = { ...anterior, state: { ...anterior.state, input } }
+      const copia = await MessageV2.toModelMessages(
+        [{ info: assistantInfo("m-assistant", "m-user"), parts: [parte, si] as SessionV1.Part[] }],
+        model,
+      )
+      expect(JSON.stringify(copia)).not.toContain("ses_propia")
+      expect(JSON.stringify(copia)).toContain("informe")
+      expect(input.task_id).toBe("ses_propia")
       for (const partes of [
         [tarea()],
         [tarea(), marca()],

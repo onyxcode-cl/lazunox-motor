@@ -443,6 +443,15 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           })
         if (part.type === "tool") {
           toolNames.add(part.tool)
+          const tarea =
+            part.tool === "task"
+              ? ResumenDegradado.contextoAyudante(
+                  msg.info.sessionID,
+                  ("metadata" in part.state && part.state.metadata) || {},
+                  part.state.input,
+                )
+              : undefined
+          const args = tarea?.input ?? modelToolInput(part.tool, part.state.input)
           if (part.state.status === "completed") {
             // Un turno anterior pudo usar un modelo visual. Filtra antes de convertir los cuadros en
             // adjuntos sintéticos del usuario, cuando aún conocemos la herramienta que los generó.
@@ -484,7 +493,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               type: ("tool-" + part.tool) as `tool-${string}`,
               state: "output-available",
               toolCallId: part.callID,
-              input: modelToolInput(part.tool, part.state.input),
+              input: args,
               output,
               ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
               ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -494,8 +503,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             // Sin compactar, el modelo recibe este resultado en lugar del registro de acciones.
             // Al detener no se ofrece el ayudante hasta que la persona retome su pedido.
             const ayudante =
-              part.tool === "task" && part.state.metadata?.interrupted === true && Detenido.datos(msg)?.retomado
-                ? ResumenDegradado.referenciaAyudante(msg.info.sessionID, part.state.metadata)
+              tarea && part.state.metadata?.interrupted === true && Detenido.datos(msg)?.retomado
+                ? tarea.referencia
                 : ""
             const output =
               part.state.metadata?.interrupted === true
@@ -506,7 +515,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-available",
                 toolCallId: part.callID,
-                input: modelToolInput(part.tool, part.state.input),
+                input: args,
                 output: output + ayudante,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -516,7 +525,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-error",
                 toolCallId: part.callID,
-                input: modelToolInput(part.tool, part.state.input),
+                input: args,
                 errorText: part.state.error + ayudante,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
@@ -530,7 +539,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
               type: ("tool-" + part.tool) as `tool-${string}`,
               state: "output-error",
               toolCallId: part.callID,
-              input: modelToolInput(part.tool, part.state.input),
+              input: args,
               errorText: avisoInterrumpida(
                 part.state,
                 salidaParcial(part, antiguas.has(part), options?.toolOutputMaxChars),

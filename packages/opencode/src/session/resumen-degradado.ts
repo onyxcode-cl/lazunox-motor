@@ -253,11 +253,25 @@ const extremos = (texto: string, max: number) => {
 }
 
 /** Una copia conserva los efectos de la llamada, pero no es dueña de la sesión hija. */
-export function referenciaAyudante(sessionID: string | undefined, datos: Record<string, unknown>) {
+export function contextoAyudante(
+  sessionID: string | undefined,
+  datos: Record<string, unknown>,
+  input: Record<string, unknown>,
+) {
   const hija = datos["sessionId"]
-  if (!sessionID || datos["parentSessionId"] !== sessionID || datos["background"] === true || hija === sessionID) return ""
-  if (typeof hija !== "string" || !/^ses_[a-zA-Z0-9]{1,64}$/.test(hija)) return ""
-  return ` (task_id: ${hija})`
+  const propia =
+    !!sessionID &&
+    datos["parentSessionId"] === sessionID &&
+    datos["background"] !== true &&
+    hija !== sessionID &&
+    typeof hija === "string" &&
+    /^ses_[a-zA-Z0-9]{1,64}$/.test(hija)
+  // Si era la segunda llamada, el argumento histórico también puede apuntar a la conversación original.
+  const { task_id, ...resto } = input
+  return {
+    input: propia && task_id === hija ? input : resto,
+    referencia: propia ? ` (task_id: ${hija})` : "",
+  }
 }
 
 /**
@@ -278,8 +292,8 @@ function llamadas(messages: ReadonlyArray<Mensaje>) {
         if (cortada && !Object.keys(entrada).length) return []
         const salida = [p.state.output, datos["output"], p.state.error].find((x) => typeof x === "string" && x.trim())
         const codigo = typeof datos["exit"] === "number" && datos["exit"] !== 0 ? ` (código ${datos["exit"]})` : ""
-        const ayudante = p.tool === "task" ? referenciaAyudante(m.info.sessionID, datos) : ""
-        const linea = `- ${p.tool}${codigo}${ayudante}: ${encargo(entrada)}${typeof salida === "string" ? ` → ${inerte(extremos(salida, MAX_RESULTADO))}` : ""}`
+        const ayudante = p.tool === "task" ? contextoAyudante(m.info.sessionID, datos, entrada) : undefined
+        const linea = `- ${p.tool}${codigo}${ayudante?.referencia ?? ""}: ${encargo(ayudante?.input ?? entrada)}${typeof salida === "string" ? ` → ${inerte(extremos(salida, MAX_RESULTADO))}` : ""}`
         return [{ tipo: cortada ? "cortada" : estado === "error" || codigo ? "error" : "terminada", linea: plano(linea) } as const]
       }),
     )
