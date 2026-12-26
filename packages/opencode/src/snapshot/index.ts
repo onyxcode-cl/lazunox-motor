@@ -808,7 +808,19 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           if (!refOk(ref) || !validHash(tree)) return false
           return yield* locked(
             Effect.gen(function* () {
-              if (!(yield* has(tree))) return false
+              // El resumen vuelve a conservar los árboles de los pasos anteriores. Comprobar a la vez
+              // árbol y referencia en Git, sin caché. Las referencias móviles de deshacer siguen usando has.
+              let existe = false
+              if (ref.endsWith("/" + tree)) {
+                const check = yield* git([...core, ...args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])], {
+                  cwd: state.worktree,
+                  stdin: `${tree}^{tree}\n${ref}\n`,
+                })
+                const [objeto, actual] = check.text.split(/\r?\n/)
+                existe = check.code === 0 && objeto === `${tree} tree`
+                if (existe && !check.stderr && actual === objeto) return true
+              }
+              if (!existe && !(yield* has(tree))) return false
               const result = yield* git([...core, ...args(["update-ref", ref, tree])], { cwd: state.worktree })
               if (result.code !== 0) {
                 yield* Effect.logWarning("failed to keep snapshot ref", { ref, stderr: result.stderr })

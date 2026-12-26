@@ -359,3 +359,56 @@ exec "${real}" "$@"
   }),
   { git: true },
 )
+
+posix(
+  "conservar otra vez el mismo punto de control evita actualizarlo y repara una referencia cambiada o borrada",
+  Effect.gen(function* () {
+    const dir = (yield* TestInstance).directory
+    const snap = yield* Snapshot.Service
+    yield* escribir(dir, { "uno.txt": "primero\n" })
+    const antes = (yield* snap.track())!
+    yield* escribir(dir, { "uno.txt": "después\n" })
+    const despues = (yield* snap.track())!
+    expect(antes).not.toBe(despues)
+    const prefijo = "refs/lazunox/sesion/turno/"
+    const ref = prefijo + antes
+    const real = Bun.which("git")!
+    const previo = process.env.PATH
+    yield* Effect.acquireUseRelease(
+      Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "lzx-git-conservar-"))),
+      (falso) =>
+        Effect.gen(function* () {
+          const guion = `#!/bin/sh
+case "$*" in
+  *" update-ref "*) printf x >> "${falso}/escrituras";;
+  *" cat-file "*) if [ -f "${falso}/fallar" ]; then rm "${falso}/fallar"; exit 1; fi;;
+esac
+exec "${real}" "$@"
+`
+          yield* Effect.promise(() => fs.writeFile(path.join(falso, "git"), guion, { mode: 0o755 }))
+          process.env.PATH = `${falso}:${previo}`
+          expect(yield* snap.keep(ref, antes)).toBe(true)
+          expect(yield* snap.keep(ref, antes)).toBe(true)
+          expect(yield* leer(falso, "escrituras")).toBe("x")
+          expect(yield* snap.keep(ref, despues)).toBe(true)
+          expect(yield* snap.keep(ref, antes)).toBe(true)
+          expect(yield* snap.refs(prefijo)).toEqual([{ ref, tree: antes }])
+          expect(yield* leer(falso, "escrituras")).toBe("xxx")
+          expect(yield* snap.forget(prefijo)).toBe(1)
+          expect(yield* snap.keep(ref, antes)).toBe(true)
+          expect(yield* snap.refs(prefijo)).toEqual([{ ref, tree: antes }])
+          yield* escribir(falso, { fallar: "" })
+          expect(yield* snap.keep(prefijo + despues, despues)).toBe(true)
+          expect((yield* snap.refs(prefijo)).length).toBe(2)
+          expect(yield* snap.keep(prefijo + "0".repeat(40), "0".repeat(40))).toBe(false)
+          expect((yield* snap.refs(prefijo)).length).toBe(2)
+        }),
+      (falso) =>
+        Effect.promise(async () => {
+          process.env.PATH = previo
+          await fs.rm(falso, { recursive: true, force: true })
+        }),
+    )
+  }),
+  { git: true },
+)
