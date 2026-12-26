@@ -352,7 +352,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               .catch(() => undefined),
           )
 
+        // write-tree también deja en el índice persistente la referencia al árbol actual que
+        // necesita Git al podar objetos. Una copia temporal nunca puede sustituir ese primer guardado.
+        let confirmado: { id: string; hash: string } | undefined
         const adelanto = Effect.fnUntraced(function* () {
+          if (!confirmado) return
           const copia = path.join(state.gitdir, "index-" + crypto.randomUUID())
           return yield* Effect.acquireUseRelease(
             Effect.promise(() =>
@@ -365,12 +369,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               Effect.gen(function* () {
                 if (!ok) return
                 const id = yield* identidad(copia)
-                if (!id) return
+                if (!id || id !== confirmado?.id) return
                 const result = yield* git(args(["write-tree"]), {
                   cwd: state.directory,
                   env: { GIT_INDEX_FILE: copia },
                 })
-                if (result.code === 0) return { id, result }
+                if (result.code === 0 && result.text.trim() === confirmado?.hash) return { id, result }
               }),
             (ok) => (ok ? Effect.promise(() => fsp.unlink(copia).catch(() => undefined)) : Effect.void),
           )
@@ -516,6 +520,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               const medida = yield* add(exclude, existed && GitSeguro.activo())
               const result = medida.arbol ?? (yield* arbol())
               const hash = result.text.trim()
+              if (!medida.arbol) {
+                const id = medida.completa && result.code === 0 && hash ? yield* identidad(indice) : undefined
+                confirmado = id ? { id, hash } : undefined
+              }
               yield* Effect.logInfo("tracking", { hash, cwd: state.directory, git: state.gitdir })
               return { hash, completa: medida.completa && result.code === 0 }
             }),
