@@ -268,6 +268,16 @@ const layer = Layer.effect(
       return corte === undefined ? [] : yield* detenidos.marcar(marca, corte)
     })
 
+    /** Un pedido o resumen nuevo puede adelantarse al reintento de la parada. Se llama dentro de su transacción. */
+    const aplicarParadas = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const cambiados: SessionV1.Info[] = []
+      for (const marca of enCurso.sinAnotar(sessionID)) {
+        const corte = yield* Parada.corteDe(db, marca)
+        if (corte !== undefined) cambiados.push(...(yield* detenidos.marcar(marca, corte)))
+      }
+      return cambiados
+    })
+
     const ajustarCopias = (mensajes: readonly SessionV1.Info[]) =>
       detenidos.ajustarCopias(mensajes).pipe(
         Effect.catchCause((cause) => Effect.logWarning("no se pudieron ajustar las copias de un pedido", { cause })),
@@ -1373,10 +1383,7 @@ const layer = Layer.effect(
               if (input.messageID && (yield* mensajeGuardado(input.messageID))) return
               cambiados.push(...(yield* detenidos.deshacerRetomados(input.sessionID)))
               // Lo que se detuvo antes de escribir este deja de ser una orden antes de que el modelo lea los dos juntos.
-              for (const marca of enCurso.sinAnotar(input.sessionID)) {
-                const corte = yield* Parada.corteDe(db, marca)
-                if (corte !== undefined) cambiados.push(...(yield* detenidos.marcar(marca, corte)))
-              }
+              cambiados.push(...(yield* aplicarParadas(input.sessionID)))
               const ultimo = (yield* MessageV2.page({ sessionID: input.sessionID, limit: 1, partType: "compaction" }).pipe(
                 Effect.provideService(Database.Service, database),
                 Effect.orDie,
@@ -2364,6 +2371,14 @@ const layer = Layer.effect(
     ) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
       "SessionPrompt.run",
     )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false, leidos = ComprobacionCambio.leidos(), previos = 0) {
+        // Compactar a mano no pasa por la escritura de un pedido. Al obtener el turno, ocultar
+        // lo detenido antes de leer el historial aunque siga pendiente el reintento de guardado.
+        if (enCurso.porAnotar(sessionID) !== undefined) {
+          const cambios = yield* db
+            .transaction(() => aplicarParadas(sessionID), { behavior: "immediate" })
+            .pipe(Effect.orDie)
+          if (cambios.length) yield* ajustarCopias(cambios)
+        }
         const ctx = yield* InstanceState.context
         // La fecha y las referencias se fijan al primer paso del turno, por modelo. El listado de la carpeta se lee una vez por turno.
         // Releerlos después de una herramienta cambiaría el bloque de sistema y rompería su caché.

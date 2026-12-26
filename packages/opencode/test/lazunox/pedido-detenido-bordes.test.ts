@@ -46,21 +46,50 @@ const pararEn = Effect.fnUntraced(function* (
   yield* Fiber.await(fibra)
 })
 
+const retrasarParada = Effect.fnUntraced(function* (x: Montaje) {
+  const original = x.db.insert.bind(x.db)
+  let fallos = 0
+  const espia = spyOn(x.db, "insert").mockImplementation(((tabla: unknown) => {
+    if (tabla !== SessionParadaTable || fallos >= 2) return original(tabla as typeof SessionParadaTable)
+    fallos++
+    const run = () => Effect.fail(new Error("SQLITE_IOERR"))
+    return { values: () => ({ onConflictDoUpdate: () => ({ run }) }) }
+  }) as unknown as typeof x.db.insert)
+  yield* Effect.addFinalizer(() => Effect.sync(() => espia.mockRestore()))
+})
+
 describe("retomar lo detenido", () => {
+  it.instance("al compactar antes de guardarse la parada, la orden no llega al resumen ni a las citas", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "Mantén DATO-PREVIO.")
+      const a = yield* x.enMarcha(id, A)
+      yield* retrasarParada(x)
+      const parar = yield* x.prompt.cancel(id).pipe(Effect.forkChild)
+      yield* Fiber.await(a.fibra)
+      yield* x.llm.reset
+      yield* x.llm.text("## Objective\n- Mantén DATO-PREVIO.")
+      yield* SessionCompaction.use.create({ sessionID: id, agent: "build", model: modelo, auto: false })
+      yield* x.prompt.loop({ sessionID: id })
+      const enviado = yield* ultimo(x)
+      yield* Fiber.join(parar)
+      yield* x.hecho(id, B)
+      expect(enviado).toContain("DATO-PREVIO")
+      expect(enviado).not.toContain("ORDEN-ALFA")
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      expect(yield* ultimo(x)).toContain("ORDEN-BETA")
+      expect(yield* ultimo(x)).toContain("DATO-PREVIO")
+    }),
+  )
+
+
   it.instance("vale aunque la parada se anote más tarde", () =>
     Effect.gen(function* () {
       const x = yield* montar()
       const { id } = yield* x.nueva()
       const a = yield* x.enMarcha(id, A)
-      const original = x.db.insert.bind(x.db)
-      let fallos = 0
-      const espia = spyOn(x.db, "insert").mockImplementation(((tabla: unknown) => {
-        if (tabla !== SessionParadaTable || fallos >= 2) return original(tabla as typeof SessionParadaTable)
-        fallos++
-        const run = () => Effect.fail(new Error("SQLITE_IOERR"))
-        return { values: () => ({ onConflictDoUpdate: () => ({ run }) }) }
-      }) as unknown as typeof x.db.insert)
-      yield* Effect.addFinalizer(() => Effect.sync(() => espia.mockRestore()))
+      yield* retrasarParada(x)
       const parar = yield* x.prompt.cancel(id).pipe(Effect.forkChild)
       yield* Fiber.await(a.fibra)
       yield* x.hecho(id, "continúa")
