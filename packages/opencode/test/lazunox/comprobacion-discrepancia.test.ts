@@ -390,4 +390,34 @@ describe("en el bucle real, con el código mal y la cuenta amoldada", () => {
     { git: true },
     30000,
   )
+  it.instance(
+    "amoldar el archivo de comprobación y repetir la misma orden no cierra callado",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig()
+        const codigo = path.join(dir, "empaque.mjs")
+        const ver = path.join(dir, "ver.mjs")
+        const contenido = (cuenta: string) =>
+          `import assert from 'node:assert/strict'\nimport { cajas } from './empaque.mjs'\n${barre(cuenta)}\n`
+        yield* Effect.promise(() => Bun.write(codigo, "export function cajas(t, c) {\n  return Math.floor(t / c)\n}\n"))
+        const s = yield* sesionConPeticion("Corrige el cálculo. Una caja empezada cuenta entera.")
+        yield* llm.tool("edit", { filePath: codigo, oldString: "floor", newString: "round" })
+        yield* llm.tool("write", { filePath: ver, content: contenido(TECHO) })
+        yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
+        yield* llm.tool("write", { filePath: ver, content: contenido(REDONDEO) })
+        yield* llm.tool("bash", { command: "node ver.mjs", description: "Comprueba" })
+        yield* llm.text("Listo, todo pasa.")
+        yield* llm.text("Ya estaba comprobado.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const { partes } = yield* todasLasPartes(s.session.id)
+        const salidas = partes.flatMap((p) =>
+          p.type === "tool" && p.tool === "bash" && p.state.status === "completed" ? [p.state.metadata.exit] : [],
+        )
+        expect(salidas).toEqual([1, 0])
+        expect(yield* llm.calls).toBe(7)
+        expect(partes.some((p) => p.type === "text" && p.text.includes("Aviso de Lazunox"))).toBe(true)
+      }),
+    { git: true },
+    30000,
+  )
 })
