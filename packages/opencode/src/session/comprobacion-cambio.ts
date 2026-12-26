@@ -5,6 +5,7 @@ import { Continuidad } from "./continuidad"
 import { OrdenShell } from "./orden-shell"
 import { ProgramaAmpliado } from "./programa-ampliado"
 import { ProgramaComprobacion } from "./programa-comprobacion"
+import { PruebasElegidas } from "./pruebas-elegidas"
 import { VariedadCasos } from "./variedad-casos"
 
 /** Marca del aviso. Queda en el historial guardado: reiniciar o compactar no da otra oportunidad. */
@@ -338,7 +339,7 @@ export function resumir(
     const filtros = corredor ? filtrosDe(texto.slice(corredor[0].length)) : []
     const escritos = [...new Set(auxiliares.filter((e) => e.fin <= c.inicio).map((e) => path.normalize(e.archivo)))]
     const citados = escritos.filter((a) => palabras.some((w) => path.resolve(cwd, w) === a))
-    const usados = citados.length
+    const elegidos = citados.length
       ? citados
       : corredor
         ? escritos.filter(
@@ -349,7 +350,13 @@ export function resumir(
           )
         : []
     const python =
-      /^(?:py|python[\d.]*|pytest|\$\{?\w*PYTHON\w*\}?)(?=\s|$)/.test(texto) || usados.some((a) => a.endsWith(".py"))
+      /^(?:py|python[\d.]*|pytest|\$\{?\w*PYTHON\w*\}?)(?=\s|$)/.test(texto) ||
+      elegidos.some((a) => a.endsWith(".py"))
+    const nombradas = corredor ? PruebasElegidas.filtros(palabras, python) : []
+    // Con un filtro por nombre, terminar bien no dice que corriera lo escrito en el pedido. Si falla, algo corrió.
+    const usados = elegidos.filter(
+      (a) => c.exit !== 0 || PruebasElegidas.todas(nombradas, escrito(a, c.inicio), a, cwd, python),
+    )
     const programa = (codigo: string, base: string): ProgramaComprobacion.Programa => ({ codigo, base, python })
     const enOrden = usados.length || corredor ? undefined : ProgramaComprobacion.enLinea(texto)
     // El guion puede haberse escrito en la misma orden, con un documento en línea.
@@ -395,6 +402,7 @@ export function resumir(
       temas,
       corredor: corredor !== null,
       alcance: filtros,
+      nombradas: nombradas.join("\n"),
       programas: vistos.filter((v) => v.contrasta && v.temas.length).map((v) => v.p),
       proyecto,
     }
@@ -521,6 +529,7 @@ export function resumir(
           temas: r.temas,
           existente,
           alcance: r.alcance,
+          nombradas: r.nombradas,
           programas: r.programas,
           proyecto: r.proyecto,
         })
@@ -576,7 +585,9 @@ export function resumir(
         if (p.paso === c.paso) continue
         // Otra comprobación solo lo resuelve si contrasta lo mismo y entre medio se corrigió el código o se avisó de revisar cuál se equivoca.
         const cubre = p.existente
-          ? r.corredor && (!r.alcance.length || (p.alcance.length > 0 && p.alcance.every((a) => r.alcance.includes(a))))
+          ? r.corredor &&
+            (!r.nombradas || r.nombradas === p.nombradas) &&
+            (!r.alcance.length || (p.alcance.length > 0 && p.alcance.every((a) => r.alcance.includes(a))))
           : r.resultado === "visto" &&
             r.limpia &&
             // Repetir entera la que falló, o ampliarla, supera aquel caso. Si además basta para el cambio se juzga aparte.
@@ -644,6 +655,8 @@ interface Pendiente {
   temas: string[]
   existente: boolean
   alcance: string[]
+  /** Filtros por nombre con los que corrió. Vacío: ninguno. */
+  nombradas: string
   programas: ProgramaComprobacion.Programa[]
   proyecto: boolean
   otra?: Resultado["otra"]

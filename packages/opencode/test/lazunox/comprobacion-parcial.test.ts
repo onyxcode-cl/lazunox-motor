@@ -1,0 +1,163 @@
+import { describe, expect, test } from "bun:test"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { ComprobacionCambio } from "@/session/comprobacion-cambio"
+import { MessageID, PartID, SessionID } from "@/session/schema"
+
+const sessionID = SessionID.make("ses_parcial")
+const model = { providerID: ProviderV2.ID.make("local"), modelID: ModelV2.ID.make("prueba") }
+
+/** Hechos ya guardados. Cada elemento es una respuesta; el reloj avanza con cada herramienta. */
+type Hecho = { tool: string; input: Record<string, unknown>; metadata?: Record<string, unknown>; output?: string }
+function historia(...respuestas: Hecho[][]) {
+  let reloj = 10
+  const id = MessageID.ascending()
+  const mensajes: SessionV1.WithParts[] = [
+    {
+      info: { role: "user", sessionID, id, model, agent: "build", time: { created: 1 } },
+      parts: [{ type: "text", id: PartID.ascending(), sessionID, messageID: id, text: "Corrige el cálculo" }],
+    },
+  ]
+  for (const hechos of respuestas) {
+    const messageID = MessageID.ascending()
+    mensajes.push({
+      info: {
+        role: "assistant",
+        sessionID,
+        id: messageID,
+        parentID: id,
+        ...model,
+        mode: "build",
+        agent: "build",
+        path: { cwd: "/p", root: "/p" },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: reloj },
+      },
+      parts: hechos.map((h) => ({
+        id: PartID.ascending(),
+        sessionID,
+        messageID,
+        type: "tool" as const,
+        tool: h.tool,
+        callID: "c" + reloj,
+        state: {
+          status: "completed" as const,
+          input: h.input,
+          metadata: h.metadata ?? {},
+          title: "",
+          output: h.output ?? "",
+          time: { start: (reloj += 10), end: (reloj += 5) },
+        },
+      })),
+    })
+  }
+  return mensajes
+}
+const estado = (...respuestas: Hecho[][]) => ComprobacionCambio.resumir(historia(...respuestas))
+
+const editar = (archivo = "tarifa.mjs", nombre = "tarifa", cuenta = "a * b / 3"): Hecho => ({
+  tool: "edit",
+  input: { filePath: `/p/${archivo}` },
+  metadata: { diff: `@@ -1,3 +1,3 @@\n export function ${nombre}(a, b) {\n-  return a\n+  return ${cuenta}\n }\n` },
+})
+const escribir = (archivo: string, content: string): Hecho => ({
+  tool: "write",
+  input: { filePath: `/p/${archivo}`, content },
+})
+const orden = (command: string, metadata: Record<string, unknown> = {}, output = ""): Hecho => ({
+  tool: "bash",
+  input: { command },
+  metadata: { exit: 0, ...metadata },
+  output,
+})
+
+const JS = `import { test, describe } from "node:test"
+import assert from "node:assert"
+import { tarifa } from "./tarifa.mjs"
+describe("tarifa nueva", () => {
+  test("rejilla completa", () => {
+    for (let i = 0; i < 99; i++) for (let j = 1; j < 20; j++) assert.equal(tarifa(i, j), suma(i, j))
+  })
+  test("bordes", () => assert.equal(tarifa(0, 3), 0))
+})
+`
+const PY = `from tarifa import tarifa
+class TestTarifa:
+    def test_rejilla(self):
+        for i in range(99):
+            for j in range(1, 20):
+                assert tarifa(i, j) == suma(i, j)
+    def test_bordes(self):
+        assert tarifa(0, 3) == 0
+`
+const DIFERENCIA = "AssertionError [ERR_ASSERTION]: distinto"
+const js = [editar()],
+  py = [editar("tarifa.py")]
+const nuevaJs = [escribir("nueva.test.mjs", JS)],
+  nuevaPy = [escribir("test_nueva.py", PY)]
+
+describe("una ejecución filtrada por nombre", () => {
+  test.each([
+    "node --test --test-name-pattern=ajena nueva.test.mjs",
+    "node --test --test-name-pattern ajena nueva.test.mjs",
+    'node --test --test-name-pattern="otra cosa" nueva.test.mjs',
+    "node --test nueva.test.mjs --test-name-pattern ajena",
+    "bun test nueva.test.mjs -t ajena",
+    "vitest run nueva.test.mjs -t ajena",
+    "npm test -- --testNamePattern=ajena nueva.test.mjs",
+    // Solo una de las dos.
+    "bun test nueva.test.mjs -t bordes",
+    // No es un texto literal: no se sabe qué elige.
+    "bun test nueva.test.mjs -t 'rejilla (completa)'",
+  ])("no acredita si no se ve que corrió todo lo escrito: %s", (o) =>
+    expect(estado(js, nuevaJs, [orden(o)]).estado).toBe("ninguna"),
+  )
+
+  test.each([
+    "python3 -m pytest -q test_nueva.py -k ajena",
+    "python3 -m pytest -q -k ajena test_nueva.py",
+    "pytest -kajena test_nueva.py",
+    "pytest test_nueva.py -k 'not rejilla'",
+    "pytest test_nueva.py -k 'not (rejilla)'",
+    "pytest test_nueva.py::TestTarifa::test_bordes",
+    "pytest test_nueva.py::TestTarifa::test_rejilla[3]",
+  ])("tampoco en Python: %s", (o) => expect(estado(py, nuevaPy, [orden(o)]).estado).toBe("ninguna"))
+
+  test.each([
+    "node --test nueva.test.mjs",
+    "bun test nueva.test.mjs -t 'tarifa nueva'",
+    "bun test nueva.test.mjs -t 'rejilla|bordes'",
+    "mocha -t 5000 nueva.test.mjs",
+  ])("sí acredita si elige todas: %s", (o) => expect(estado(js, nuevaJs, [orden(o)]).estado).toBe("suficiente"))
+
+  test.each([
+    "pytest test_nueva.py",
+    "pytest test_nueva.py -k tarifa",
+    "pytest test_nueva.py -k 'rejilla or bordes'",
+    "pytest test_nueva.py -k 'not ajena'",
+    "pytest test_nueva.py::TestTarifa",
+    "pytest test_nueva.py::TestTarifa::test_rejilla test_nueva.py::TestTarifa::test_bordes",
+  ])("y en Python: %s", (o) => expect(estado(py, nuevaPy, [orden(o)]).estado).toBe("suficiente"))
+
+  test("si falla, el fallo cuenta; solo lo supera la misma u otra que la contenga", () => {
+    const filtrada = "bun test nueva.test.mjs -t bordes"
+    const falla = [orden(filtrada, { exit: 1 }, DIFERENCIA)]
+    const corrige = [editar("tarifa.mjs", "tarifa", "a * b / 4")]
+    expect(estado(js, nuevaJs, falla)).toMatchObject({ estado: "fallida", fallo: true })
+    expect(estado(js, nuevaJs, falla, corrige, [orden("bun test nueva.test.mjs -t ajena")]).fallo).toBe(true)
+    expect(estado(js, nuevaJs, falla, corrige, [orden(filtrada)]).fallo).toBe(false)
+    expect(estado(js, nuevaJs, falla, corrige, [orden("bun test nueva.test.mjs")]).estado).toBe("suficiente")
+  })
+
+  test("no supera un fallo de las pruebas del proyecto", () => {
+    const falla = [orden("npm test", { exit: 1 }, DIFERENCIA)]
+    const corrige = [editar("tarifa.mjs", "tarifa", "a * b / 4")]
+    expect(estado(js, falla, corrige, [orden("npm test -- -t ajena")]).fallo).toBe(true)
+    expect(estado(js, falla, corrige, [orden("npm test")]).fallo).toBe(false)
+    const nombrada = [orden("pytest test_viejo.py::test_uno", { exit: 1 }, DIFERENCIA)]
+    expect(estado(py, nombrada, corrige, [orden("pytest test_viejo.py::test_dos")]).fallo).toBe(true)
+    expect(estado(py, nombrada, corrige, [orden("pytest test_viejo.py")]).fallo).toBe(false)
+  })
+})
