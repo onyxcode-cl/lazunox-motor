@@ -4,6 +4,7 @@
 //   Nivel 2 (encendido por defecto desde Q28; LAZUNOX_SANITIZAR_MODELO=0 lo apaga): además lo que VE EL MODELO de la salida de las herramientas.
 import fs from "fs/promises"
 import path from "path"
+import { vistaModelo } from "@/tool/shell/vista"
 import { TRUNCATION_DIR } from "@/tool/truncation-dir"
 import { activo, activoParaElModelo, sanitizar, sanitizarProfundo } from "@opencode-ai/core/sanitizar"
 
@@ -44,15 +45,20 @@ export function textoParaElModelo(tool: string, texto: string) {
 export async function resultadoParaElModelo<T>(tool: string, resultado: T): Promise<T> {
   if (!activoParaElModelo() || !esSalidaDeComando(tool) || typeof resultado !== "object" || resultado === null) return resultado
   const r = resultado as { output?: unknown; metadata?: unknown }
-  if (typeof r.output === "string") r.output = sanitizar(r.output)
-  const meta = r.metadata
-  const archivo = typeof meta === "object" && meta !== null ? (meta as { outputPath?: unknown }).outputPath : undefined
+  const texto = r.output
+  const meta = r.metadata as { outputPath?: unknown; longitudVista?: unknown } | undefined
+  const archivo = meta?.outputPath
   if (typeof archivo === "string" && path.resolve(archivo).startsWith(TRUNCATION_DIR + path.sep)) {
     const original = await fs.readFile(archivo, "utf-8").catch(() => undefined)
     if (original !== undefined) {
       const limpio = sanitizar(original)
       if (limpio !== original) await fs.writeFile(archivo, limpio).catch(() => undefined)
+      if (tool === "bash" && typeof texto === "string" && typeof meta?.longitudVista === "number") {
+        const vista = vistaModelo(texto, archivo, original, limpio, meta.longitudVista)
+        if (vista !== undefined) r.output = vista
+      }
     }
   }
+  if (typeof r.output === "string") r.output = sanitizar(r.output)
   return resultado
 }

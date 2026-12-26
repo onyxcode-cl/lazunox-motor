@@ -16,6 +16,7 @@ import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellID } from "./shell/id"
+import { avisoLinea, avisoSalida } from "./shell/vista"
 
 import * as Truncate from "./truncate"
 import { Plugin } from "@/plugin"
@@ -365,7 +366,15 @@ const settle = Effect.fn("ShellTool.settle")(function* (
 })
 
 
-type BgMetadata = { output: string; exit: number | null; truncated: boolean; outputPath?: string; shellId?: string; running?: boolean }
+type BgMetadata = {
+  longitudVista?: number
+  output: string
+  exit: number | null
+  truncated: boolean
+  outputPath?: string
+  shellId?: string
+  running?: boolean
+}
 
 const WaitParameters = Schema.Struct({
   shell_id: Schema.String.annotate({ description: "The shell_id returned by shell with background: true." }),
@@ -852,8 +861,7 @@ export const ShellTool = Tool.define(
       if (!output) output = "(no output)"
 
       if (cut && file) {
-        const aviso = end.cortada ? "The first line below is cut: only its end is shown.\n\n" : ""
-        output = `...output truncated...\n\nFull output saved to: ${file}\n\n${aviso}` + output
+        output = avisoSalida(file) + (end.cortada ? avisoLinea : "") + output
       }
 
       if (meta.length > 0) {
@@ -1121,6 +1129,18 @@ export const ShellTool = Tool.define(
                 },
                 ctx,
               )
+              // Marcar el límite antes de que se añadan avisos. El modelo recibe una muestra solo si se conserva
+              // la salida completa y se usan los topes de fábrica. La terminal y su vista local no cambian.
+              if (
+                resultado.metadata.truncated &&
+                resultado.metadata.exit === 0 &&
+                resultado.metadata.outputPath &&
+                !cfg.tool_output &&
+                process.env.LAZUNOX_TOPES_HERRAMIENTA !== "0" &&
+                recorteActivo("bash")
+              ) {
+                resultado.metadata.longitudVista = resultado.output.length
+              }
               if (!previo) return resultado
               const cambios = yield* AvisosCambios.despuesDelShell(
                 previo,
