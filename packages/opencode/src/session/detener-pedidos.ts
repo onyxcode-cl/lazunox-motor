@@ -292,6 +292,7 @@ export function crear(deps: {
     desde: number,
     hora: number,
   ) {
+    const limpios = new Set<MessageID>()
     const resumidos = msgs.flatMap((m, i) => {
       if (i <= desde || !Continuidad.marcador(m) || Detenido.vigente(m)) return []
       const resumen = msgs.find(
@@ -300,6 +301,23 @@ export function crear(deps: {
       if (!resumen) return []
       // También si el pedido quedó entero detrás: quien resume lo ve igualmente en las citas y en la lista de tareas.
       const contados = detenidos.filter((d) => msgs.indexOf(d) < i)
+      // Entre Detener y Retomar el resumidor solo vio la nota. Una segunda parada no invalida ese resumen.
+      // Si otro pedido seguía activo o este resumen ya estaba marcado, se reconstruye como antes.
+      if (
+        !Detenido.datos(m) &&
+        !Detenido.datos(resumen) &&
+        contados.every((pedido) => {
+          const d = Detenido.datos(pedido)
+          return (
+            d?.hora !== undefined &&
+            d.hora < m.info.time.created &&
+            detenidos.some((otro) => otro.info.id === d.retomado && msgs.indexOf(otro) > msgs.indexOf(resumen))
+          )
+        })
+      ) {
+        limpios.add(resumen.info.id)
+        return []
+      }
       return [{ marcador: m, resumen, pedidos: contados.flatMap((d) => [d.info.id, Continuidad.identidad(d)]) }]
     })
     if (!resumidos.length) return
@@ -307,7 +325,7 @@ export function crear(deps: {
     const previo = (m: SessionV1.WithParts) => MessageV2.completedSummary(m) && !propios.has(m.info.id)
     const todo = yield* leer(
       sessionID,
-      (m) => previo(m) && msgs.every((x) => x.info.id !== m.info.id || msgs.indexOf(x) < desde),
+      (m) => previo(m) && (limpios.has(m.info.id) || msgs.every((x) => x.info.id !== m.info.id || msgs.indexOf(x) < desde)),
     )
     const anterior = todo[0] && previo(todo[0]) ? todo[0] : undefined
     const visibles = todo.filter((m) => !Continuidad.marcador(m) && !(m.info.role === "assistant" && m.info.summary))

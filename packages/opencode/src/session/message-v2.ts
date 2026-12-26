@@ -328,19 +328,39 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
   }
 
   const antiguas = anterioresALaPoda(input)
+  // Solo si el mensaje que retoma trae el texto íntegro en este contexto. Una vista recortada
+  // sin esa copia debe seguir enviando el original. Los adjuntos conservan su lugar.
+  let porID: Map<string, WithParts> | undefined
 
   for (const msg of input) {
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {
+      const marca = Detenido.datos(msg)
+      const copia =
+        marca?.tipo === "pedido" && marca.retomado
+          ? (porID ??= new Map(input.map((m) => [m.info.id, m]))).get(marca.retomado)
+          : undefined
+      const texto = copia ? Detenido.original(msg) : ""
+      const trasladado =
+        texto.length > 0 &&
+        copia?.info.role === "user" &&
+        copia.info.sessionID === msg.info.sessionID &&
+        copia.parts.some(
+          (p) =>
+            p.type === "text" &&
+            !p.ignored &&
+            p.metadata?.[Detenido.RETOMADO] === true &&
+            PedidoPendiente.enviado(p).includes(texto),
+        )
       const userMessage: UIMessage = {
         id: msg.info.id,
         role: "user",
-        parts: [],
+        parts: trasladado ? [{ type: "text", text: "[El pedido está en el mensaje que lo reanuda más adelante.]" }] : [],
       }
       for (const part of msg.parts) {
         // User message parts should never be empty
-        if (part.type === "text" && !part.ignored && PedidoPendiente.enviado(part) !== "")
+        if (!trasladado && part.type === "text" && !part.ignored && PedidoPendiente.enviado(part) !== "")
           userMessage.parts.push({
             type: "text",
             text: PedidoPendiente.enviado(part),

@@ -1448,13 +1448,13 @@ const layer = Layer.effect(
         overflow: input.overflow,
         ...(input.tail ? { tail_start_id: input.tail, manual_tail: true } : {}),
       })
-      // La marca viaja con el resumen: al compactar, el pedido que la llevaba puede salir del historial.
-      // Con un pago elegido también: lo que el motor escriba después del resumen sigue teniendo el límite del pedido.
-      if (gratis) {
+      // El modelo elegido vale solo para este resumen. El límite que hereda la continuación es independiente.
+      const elegido = input.freeOnly === false
+      if (gratis || elegido) {
         const base = SoloGratis.marcador()
         yield* session.updatePart({
           ...base,
-          metadata: { ...base.metadata, ...(input.freeOnly === false ? { [RESUMEN_ELEGIDO]: true } : {}) },
+          metadata: { ...(gratis ? base.metadata : {}), ...(elegido ? { [RESUMEN_ELEGIDO]: true } : {}) },
           id: PartID.ascending(),
           messageID: msg.id,
           sessionID: msg.sessionID,

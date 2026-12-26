@@ -6,6 +6,8 @@ import { Snapshot } from "../snapshot"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
+import { Detenido } from "./detenido"
+import { Todo } from "./todo"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
@@ -94,6 +96,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const summary = yield* SessionSummary.Service
     const state = yield* SessionRunState.Service
+    const todos = yield* Todo.Service
 
     const relativa = (file: string) =>
       InstanceState.context.pipe(Effect.map((ctx) => path.relative(ctx.worktree, file).replaceAll("\\", "/")))
@@ -366,18 +369,19 @@ const layer = Layer.effect(
       const index = msgs.findIndex((msg) => msg.info.id === messageID)
       const target = index < 0 ? undefined : msgs[index]
       const remove = index < 0 ? [] : msgs.slice(index + (session.revert.partID ? 1 : 0))
+      const cut = session.revert.partID && target ? target.parts.findIndex((p) => p.id === session.revert?.partID) : -1
+      const removeParts = target && cut >= 0 ? target.parts.slice(cut) : []
+      // La marca ocultaba estas tareas al resumir. Solo al confirmar la edición se retiran junto a ella,
+      // mientras aún se puede identificar a qué pedido pertenecían. Deshacer antes de enviar conserva la lista.
+      const canceladas = remove.flatMap((msg) => Detenido.vigente(msg)?.tareas ?? [])
+      canceladas.push(...(Detenido.vigente({ parts: removeParts })?.tareas ?? []))
+      if (canceladas.length) yield* todos.retirarCanceladas(sessionID, canceladas)
       for (const msg of remove) {
         yield* sessions.removeMessage({ sessionID, messageID: msg.info.id })
       }
-      if (session.revert.partID && target) {
-        const partID = session.revert.partID
-        const idx = target.parts.findIndex((part) => part.id === partID)
-        if (idx >= 0) {
-          const removeParts = target.parts.slice(idx)
-          target.parts = target.parts.slice(0, idx)
-          for (const part of removeParts) {
-            yield* sessions.removePart({ sessionID, messageID: target.info.id, partID: part.id })
-          }
+      if (target) {
+        for (const part of removeParts) {
+          yield* sessions.removePart({ sessionID, messageID: target.info.id, partID: part.id })
         }
       }
       yield* sessions.clearRevert(sessionID)
@@ -404,7 +408,7 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [Session.node, Snapshot.node, Storage.node, EventV2Bridge.node, SessionSummary.node, SessionRunState.node],
+  deps: [Session.node, Snapshot.node, Storage.node, EventV2Bridge.node, SessionSummary.node, SessionRunState.node, Todo.node],
 })
 
 export * as SessionRevert from "./revert"

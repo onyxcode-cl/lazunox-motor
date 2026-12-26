@@ -76,6 +76,20 @@ describe("compactar a mano con un modelo de pago tras un pedido con «solo grati
 })
 
 describe("después de un resumen pagado", () => {
+  it.instance("sin límite anterior respeta el modelo elegido solo para el resumen y no impone «solo gratis»", () =>
+    Effect.gen(function* () {
+      const x = yield* montado("otro-pago", false)
+      yield* x.llm.text("## Goal\n- resumen")
+      yield* x.compactar("pago", false)
+      expect(yield* x.modelos).toEqual(["pago"])
+      expect(yield* resumenes(x.id)).toBe(1)
+      expect(SoloGratis.activo((yield* todasLasPartes(x.id)).msgs)).toBe(false)
+      yield* x.llm.text("listo")
+      yield* x.envia("otro-pago", false)
+      expect(yield* x.modelos).toEqual(["pago", "otro-pago"])
+    }),
+  )
+
   it.instance("el límite sigue: ni otro resumen, ni un aviso, ni un envío con la marca pueden cobrar", () =>
     Effect.gen(function* () {
       const x = yield* montado()

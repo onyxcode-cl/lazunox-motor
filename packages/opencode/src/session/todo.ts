@@ -2,8 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionID } from "./schema"
 import { Effect, Layer, Context } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
-import { eq } from "drizzle-orm"
-import { asc } from "drizzle-orm"
+import { and, asc, eq, inArray } from "drizzle-orm"
 import { TodoTable } from "@opencode-ai/core/session/sql"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionTodo } from "@opencode-ai/schema/session-todo"
@@ -42,6 +41,7 @@ export function conservarVerificar(
 export interface Interface {
   readonly update: (input: { sessionID: SessionID; todos: ReadonlyArray<Info> }) => Effect.Effect<void>
   readonly get: (sessionID: SessionID) => Effect.Effect<Info[]>
+  readonly retirarCanceladas: (sessionID: SessionID, tareas: ReadonlyArray<Pick<Info, "id" | "content">>) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionTodo") {}
@@ -109,7 +109,29 @@ const layer = Layer.effect(
       }))
     })
 
-    return Service.of({ update, get })
+    // No reescribir la lista entera: otra petición pudo retomar una tarea o reutilizar su id con otro contenido.
+    const retirarCanceladas = Effect.fn("Todo.retirarCanceladas")(function* (
+      sessionID: SessionID,
+      tareas: ReadonlyArray<Pick<Info, "id" | "content">>,
+    ) {
+      const canceladas = and(eq(TodoTable.session_id, sessionID), eq(TodoTable.status, "cancelled"))
+      const cambio = yield* db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            const filas = yield* tx.select().from(TodoTable).where(canceladas).all()
+            const posiciones = filas
+              .filter((f) => tareas.some((t) => (t.id ?? null) === f.tarea_id && t.content === f.content))
+              .map((f) => f.position)
+            if (!posiciones.length) return false
+            yield* tx.delete(TodoTable).where(and(canceladas, inArray(TodoTable.position, posiciones))).run()
+            return true
+          }),
+        )
+        .pipe(Effect.orDie)
+      if (cambio) yield* events.publish(Event.Updated, { sessionID, todos: yield* get(sessionID) })
+    })
+
+    return Service.of({ update, get, retirarCanceladas })
   }),
 )
 

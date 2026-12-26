@@ -674,10 +674,18 @@ const layer = Layer.effect(
           const markReady = ready.open.pipe(Effect.asVoid)
           const { msg, part, cwd, creado } = yield* Effect.gen(function* () {
             const ctx = yield* InstanceState.context
-            const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-            if (session.revert) {
-              yield* revert.cleanup(session)
-            }
+            // Una orden manual también confirma el recorte del historial. Si retiró el mensaje que
+            // reanudaba un pedido, la próxima compactación ya debe verlo como detenido.
+            const session = yield* Effect.gen(function* () {
+              const actual = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+              if (!actual.revert) return actual
+              yield* revert.cleanup(actual)
+              const cambios = yield* db
+                .transaction(() => detenidos.deshacerRetomados(input.sessionID), { behavior: "immediate" })
+                .pipe(Effect.orDie)
+              yield* ajustarCopias(cambios)
+              return actual
+            }).pipe(escrituras.withLock(input.sessionID))
             const agent = yield* agents.get(input.agent)
             if (!agent) {
               const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)

@@ -207,18 +207,22 @@ export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.Wit
   // El límite «solo gratis» y las demás marcas invisibles del mensaje siguen valiendo.
   const invisibles = m.parts.filter((p) => (p.type === "text" && p.ignored) || deEstado(p))
   if (d.tipo === "respuesta") return { ...m, parts: m.parts.flatMap(hechos) }
-  if (d.tipo === "aviso" || d.tipo === "pedido")
+  if (d.tipo === "aviso" || d.tipo === "pedido") {
+    // El escritorio marca el primer texto visible. Al quitar la orden, conserva solo su límite de gasto.
+    const gratis = m.parts.some((p) => p.type === "text" && !p.ignored && p.metadata?.lazunox_free_only === true)
     return {
       ...m,
       parts: [
         {
           ...propia,
+          ...(gratis ? { metadata: { ...propia.metadata, lazunox_free_only: true } } : {}),
           ignored: false,
           text: d.tipo === "aviso" ? NOTA_AVISO : nota(m.parts.some((p) => p.type === "file")),
         },
         ...invisibles.filter((p) => p !== propia),
       ],
     }
+  }
   if (m.info.role === "user")
     return {
       ...m,

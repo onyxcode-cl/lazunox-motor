@@ -83,6 +83,33 @@ describe("retomar lo detenido", () => {
     }),
   )
 
+  it.instance("una orden manual tras deshacer una reanudación respeta la parada al compactar", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.detenido(id, A)
+      const messageID = yield* x.hecho(id, "Retoma la tarea que detuve.")
+      yield* x.revert.revert({ sessionID: id, messageID })
+      yield* x.prompt.shell({ sessionID: id, agent: "build", model: modelo, command: "echo hola" })
+      yield* x.llm.text("## Objective\n- nada")
+      yield* SessionCompaction.use.create({ sessionID: id, agent: "build", model: modelo, auto: false })
+      yield* x.prompt.loop({ sessionID: id })
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+    }),
+  )
+
+  it.instance("el modelo recibe el pedido retomado una sola vez y la sesión conserva el original", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.detenido(id, A)
+      yield* x.hecho(id, B)
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      expect((yield* ultimo(x)).match(/ORDEN-ALFA/g)).toHaveLength(1)
+      expect(yield* mensaje(x, id, A)).toBeDefined()
+    }),
+  )
+
   it.instance("deshacerlo también vale con una nota de fondo en medio, y cancela sus tareas aunque avanzaran", () =>
     Effect.gen(function* () {
       const x = yield* montar()
@@ -508,6 +535,25 @@ describe("lo que quedó a medias al detener", () => {
     }),
   )
 
+  it.instance("volver a detener conserva el resumen hecho mientras el pedido estaba detenido", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "Pregunta uno.")
+      yield* x.detenido(id, A)
+      yield* x.llm.text("## Objective\n- RESUMEN-LIMPIO")
+      yield* SessionCompaction.use.create({ sessionID: id, agent: "build", model: modelo, auto: false })
+      yield* x.prompt.loop({ sessionID: id })
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      yield* x.detenido(id, "Retoma la tarea que detuve.")
+      yield* x.hecho(id, B)
+      const texto = yield* ultimo(x)
+      expect(texto).not.toContain("ORDEN-ALFA")
+      expect(texto).toContain("RESUMEN-LIMPIO")
+      expect(texto).toContain("ORDEN-BETA")
+    }),
+  )
+
   it.instance("lo retomado sobrevive a un resumen hecho a mitad", () =>
     Effect.gen(function* () {
       const x = yield* montar()
@@ -772,6 +818,15 @@ describe("lo que se conserva en un pedido detenido", () => {
     const vista = (parts: unknown[]) => Detenido.vista(m(parts), () => "")
     expect(SoloGratis.activo([anterior, vista([texto(A), marca])])).toBe(false)
     expect(SoloGratis.activo([m([texto("Hola.")]), vista([texto(A), SoloGratis.marcador(), marca])])).toBe(true)
+  })
+
+  test("Detener conserva «solo gratis» en el texto visible del escritorio sin rescatar la orden ni sus metadatos", () => {
+    const pedido = texto(A, { metadata: { lazunox_free_only: true, privado: "DATOS-PRIVADOS" } })
+    const vista = Detenido.vista(m([pedido, marca]), () => "")
+    expect(SoloGratis.activo([vista])).toBe(true)
+    expect(Detenido.es(vista)).toBe(true)
+    expect(JSON.stringify(vista.parts)).not.toMatch(/ORDEN-ALFA|DATOS-PRIVADOS/)
+    expect(SoloGratis.activo([vista, m([texto("Otro pedido")])])).toBe(false)
   })
 
   test("un ayudante que hereda la conversación no recibe la orden", () => {
