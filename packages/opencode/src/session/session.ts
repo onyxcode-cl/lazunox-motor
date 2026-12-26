@@ -778,7 +778,7 @@ const layer: Layer.Layer<
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
-            ...suya(Detenido.trasladada(part, trasladar)),
+            ...suya(Detenido.trasladada(part, { retomado: trasladar, copia: (id) => idMap.get(id) ?? id })),
             id: PartID.ascending(),
             messageID: cloned.id,
             sessionID: session.id,

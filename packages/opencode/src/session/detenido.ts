@@ -187,15 +187,14 @@ function sinCitas(p: SessionV1.TextPart, pedidos: readonly string[], redactar: R
 const sinPendientes = (texto: string) =>
   texto.replace(/^## (?:Pedido en curso|Lista de tareas)\n[\s\S]*?(?=^## |^<\/contexto-vigente>)/gm, "")
 
-/** Marca del mensaje que pide un resumen: los pedidos que estaban detenidos al hacerlo, y que por eso no cuenta. */
+/** Metadato de un reenvío automático: el pedido del que es copia (`Continuidad.identidad`). */
+export const ORIGINAL = "lazunox_pedido_original"
+
+/** Marca de un resumen: los pedidos que estaban anulados al hacerlo y que por eso no cuenta. */
 const SIN_PEDIDOS = "lazunox_sin_pedidos"
 
 export const sinPedidos = (ids: readonly string[]) =>
   ({ type: "text", text: "", synthetic: true, ignored: true, metadata: { [SIN_PEDIDOS]: ids } }) as const
-
-/** ¿Se hizo ese resumen con este pedido ya detenido? Sin la marca, no consta y se toma por uno que lo cuenta. */
-export const resumidoSin = (marcador: { parts: readonly Parte[] }, id: string) =>
-  marcador.parts.some((p) => p.type === "text" && lista(p, SIN_PEDIDOS).includes(id))
 
 /** Una cita puede mencionar otro pedido o aparecer recortada. Solo cuenta si trae la orden de ese origen. */
 export const citas = (m: { parts: readonly Parte[] }) =>
@@ -205,21 +204,50 @@ export const citas = (m: { parts: readonly Parte[] }) =>
     return lista(p, CITAS).map((texto, i) => ({ texto: String(texto), origen: origen[i] }))
   })
 
+/** Los pedidos que ese resumen no cuenta: porque ya estaban anulados, o porque su texto se sustituyó después. Sin marca, no consta. */
+export function noCuenta(resumen: { parts: readonly Parte[] }, marcador: { parts: readonly Parte[] }) {
+  const d = vigente(resumen)
+  // Las sesiones anteriores guardaban la lista en la petición de compactación, no en la respuesta.
+  return [
+    ...[...resumen.parts, ...marcador.parts].flatMap((p) =>
+      p.type === "text" ? lista(p, SIN_PEDIDOS).map(String) : [],
+    ),
+    ...(d?.tipo === "resumen" ? (d.pedidos ?? []) : []),
+  ]
+}
+
+/** Una marca sin texto: ni siquiera vacía forma parte de lo que lee el modelo. */
+export const soloMarca = (p: SessionV1.TextPart) =>
+  p.text === "" && [MARCA, SIN_PEDIDOS].some((clave) => p.metadata?.[clave] !== undefined)
+
 function lista(p: SessionV1.TextPart, clave: string): unknown[] {
   const valor: unknown = p.metadata?.[clave]
   return Array.isArray(valor) ? valor : []
 }
 
-/** La marca, en una copia de la conversación. Si el mensaje que lo retomó no se copió, allí sigue detenido. */
-export function trasladada(p: Parte, id: (id: string) => string | undefined): Parte {
-  if (p.type === "text" && p.metadata?.[SIN_PEDIDOS])
-    return {
-      ...p,
-      metadata: { ...p.metadata, [SIN_PEDIDOS]: lista(p, SIN_PEDIDOS).flatMap((x) => id(String(x)) ?? []) },
-    }
+/**
+ * Una parte, en una copia de la conversación, con sus referencias a otros mensajes. Se traducen todas a la vez: las citas de un resumen se
+ * comparan con los pedidos anulados. La de un mensaje que no se copió queda como estaba, salvo la del que lo retomó: allí sigue detenido.
+ */
+export function trasladada(
+  p: Parte,
+  ids: { retomado: (id: string) => string | undefined; copia: (id: string) => string },
+): Parte {
+  if (p.type !== "text" || !p.metadata) return p
   const d = datos({ parts: [p] })
-  if (p.type !== "text" || !d?.retomado) return p
-  return { ...p, metadata: { ...p.metadata, [MARCA]: { ...d, retomado: id(d.retomado) } } }
+  const original = p.metadata[ORIGINAL]
+  const cambios = {
+    ...(typeof original === "string" ? { [ORIGINAL]: ids.copia(original) } : {}),
+    ...Object.fromEntries(
+      [ORIGEN_CITAS, SIN_PEDIDOS].flatMap((clave) =>
+        p.metadata?.[clave] ? [[clave, lista(p, clave).map((id) => ids.copia(String(id)))]] : [],
+      ),
+    ),
+    ...(d && (d.retomado || d.pedidos)
+      ? { [MARCA]: { ...d, retomado: d.retomado && ids.retomado(d.retomado), pedidos: d.pedidos?.map(ids.copia) } }
+      : {}),
+  }
+  return Object.keys(cambios).length ? { ...p, metadata: { ...p.metadata, ...cambios } } : p
 }
 
 /** El mensaje tal como lo lee el modelo. Lo que no está detenido vuelve intacto, el mismo objeto. */

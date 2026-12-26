@@ -429,7 +429,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       })
       for (const part of msg.parts) {
         // La marca de «detenido» es una nota interna: ni siquiera como texto vacío forma parte de la respuesta.
-        if (part.type === "text" && !(part.text === "" && part.metadata?.[Detenido.MARCA] !== undefined)) {
+        if (part.type === "text" && !Detenido.soloMarca(part)) {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
           assistantMessage.parts.push({
             type: "text",

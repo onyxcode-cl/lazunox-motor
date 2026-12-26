@@ -571,6 +571,46 @@ describe("lo que quedó a medias al detener", () => {
     }),
   )
 
+  it.instance("conserva una exclusión antigua al duplicar la conversación y volver a resumir", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "Hola.")
+      yield* x.detenido(id, A)
+      yield* compactar(x, id)
+      const mensajes = yield* x.sessions.messages({ sessionID: id })
+      const marcador = mensajes.find((m) => m.parts.some((p) => p.type === "compaction"))!
+      const lista = mensajes.flatMap((m) => m.parts).filter((p) => p.type === "text" && p.metadata?.lazunox_sin_pedidos)
+      expect(lista).toHaveLength(1)
+      const parte = lista[0]!
+      expect(parte.messageID).not.toBe(marcador.info.id)
+      // La versión anterior escribía la lista en el mensaje de usuario que pedía la compactación.
+      yield* x.sessions.removePart({ sessionID: id, messageID: parte.messageID, partID: parte.id })
+      yield* x.sessions.updatePart({ ...parte, messageID: marcador.info.id })
+      const copia = (yield* x.sessions.fork({ sessionID: id })).id
+      yield* x.hecho(copia, "Sigamos hablando del puerto.")
+      yield* x.llm.text("## Objective\n- PUERTO-6634")
+      yield* SessionCompaction.use.create({ sessionID: copia, agent: "build", model: modelo, auto: false })
+      yield* x.prompt.loop({ sessionID: copia })
+      const pedido = yield* mensaje(x, copia, A)
+      const resumidos = yield* x.sessions.messages({ sessionID: copia })
+      const nuevo = resumidos.findLast((m) => m.info.role === "assistant" && m.info.summary)!
+      expect(
+        nuevo.parts.some(
+          (p) =>
+            p.type === "text" &&
+            Array.isArray(p.metadata?.lazunox_sin_pedidos) &&
+            p.metadata.lazunox_sin_pedidos.includes(pedido.info.id),
+        ),
+      ).toBe(true)
+      yield* x.detenido(copia, "Retoma la tarea que detuve.")
+      yield* x.hecho(copia, B)
+      const texto = yield* ultimo(x)
+      expect(texto).toContain("PUERTO-6634")
+      expect(texto).not.toContain("ORDEN-ALFA")
+    }),
+  )
+
   it.instance("lo retomado sobrevive a un resumen hecho a mitad", () =>
     Effect.gen(function* () {
       const x = yield* montar()
@@ -852,6 +892,62 @@ describe("lo que quedó a medias al detener", () => {
       expect(parado).toContain("EFECTO-TRES")
       yield* x.hecho(id, RETOMA)
       expect(yield* ultimo(x)).toMatch(/retoma con este mensaje.*ORDEN-ALFA/)
+    }),
+  )
+
+  it.instance("al detener lo retomado en una copia de la conversación, tampoco quedan citas de la original", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, "Hola.")
+      const aMitad = Effect.fnUntraced(function* (sesion: SessionID, pedido: string) {
+        yield* x.llm.push(llena("echo EFECTO"))
+        yield* x.llm.text("## Objective\n- ORDEN-ALFA")
+        yield* x.llm.hang
+        const antes = yield* x.llm.calls
+        const fibra = yield* x.pide(sesion, pedido).pipe(Effect.forkChild)
+        yield* x.llm.wait(antes + 3)
+        yield* x.prompt.cancel(sesion)
+        yield* Fiber.await(fibra)
+        yield* x.llm.reset
+      })
+      yield* aMitad(id, A)
+      yield* x.hecho(id, B)
+      const copia = (yield* x.sessions.fork({ sessionID: id })).id
+      yield* aMitad(copia, RETOMA)
+      yield* x.hecho(copia, "Otra cosa.")
+      expect(yield* ultimo(x)).not.toContain("ORDEN-ALFA")
+      yield* x.hecho(copia, RETOMA)
+      expect(yield* ultimo(x)).toMatch(/retoma con este mensaje.*ORDEN-ALFA/)
+    }),
+  )
+
+  it.instance("vuelve el texto aunque un pedido igual ya se hubiera contestado y conste en las citas", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* x.hecho(id, A)
+      yield* x.hecho(id, B)
+      yield* x.detenido(id, A)
+      yield* compactar(x, id)
+      yield* x.hecho(id, RETOMA)
+      expect(yield* ultimo(x)).toMatch(/retoma con este mensaje.*ORDEN-ALFA/)
+    }),
+  )
+
+  it.instance("un resumen hecho con el pedido ya detenido no se sustituye al detenerlo otra vez", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* conEfecto(x, id)
+      yield* x.llm.text("## Objective\n- El puerto es DATO-4417")
+      yield* SessionCompaction.use.create({ sessionID: id, agent: "build", model: modelo, auto: false })
+      yield* x.prompt.loop({ sessionID: id })
+      yield* x.detenido(id, RETOMA)
+      yield* x.hecho(id, "¿Cuál era el puerto?")
+      const texto = yield* ultimo(x)
+      expect(texto).toContain("DATO-4417")
+      expect(texto).not.toMatch(/ORDEN-ALFA|RESTO-DOS/)
     }),
   )
 

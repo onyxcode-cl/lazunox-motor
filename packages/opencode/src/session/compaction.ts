@@ -897,6 +897,17 @@ const layer = Layer.effect(
       const { prior, visible } = sinCompactadas(history)
       const anterior = prior.at(-1)
       const previousSummary = anterior?.summary
+      // Los que ya no están en `history` los tapó el resumen anterior, que tampoco los contaba si siguen anulados.
+      const heredados = anterior
+        ? Detenido.noCuenta(history[anterior.assistantIndex]!, history[anterior.userIndex]!)
+        : []
+      const anulados = new Set<string>(
+        heredados.length ? yield* DetenerPedidos.anulados(database.db, input.sessionID) : [],
+      )
+      const sinContar = new Set([
+        ...history.filter((m) => m.info.role === "user" && Detenido.vigente(m)).map((m) => m.info.id),
+        ...heredados.filter((id) => anulados.has(id)),
+      ])
       // Lazunox: «compactar hasta aquí»: la cola la eligió la persona; no se llama a `select`.
       const manualIdx =
         compactionPart?.manual_tail && compactionPart.tail_start_id
@@ -1121,16 +1132,14 @@ const layer = Layer.effect(
               metadata: { [ResumenDegradado.EJECUTADO]: true },
               text,
             })
-          // Lo que estaba detenido al resumir no se cuenta aquí, aunque después se retome y se vuelva a detener.
-          const sin = history.filter((m) => m.info.role === "user" && Detenido.vigente(m)).map((m) => m.info.id)
-          if (sin.length && !aceptados.size)
-            yield* session.updatePart({
-              ...Detenido.sinPedidos(sin),
-              id: PartID.ascending(),
-              messageID: input.parentID,
-              sessionID: input.sessionID,
-            })
         }
+        if (sinContar.size)
+          yield* session.updatePart({
+            ...Detenido.sinPedidos([...sinContar]),
+            id: PartID.ascending(),
+            messageID: resumen.id,
+            sessionID: input.sessionID,
+          })
         yield* session.updateMessage(resumen)
         aceptados.add(resumen.id)
       })

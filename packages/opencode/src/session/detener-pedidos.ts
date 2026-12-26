@@ -74,6 +74,23 @@ const ayudantes = (msgs: readonly SessionV1.WithParts[]) => [
   ),
 ]
 
+/** Los mensajes de la conversación que están anulados ahora, sin contar los resúmenes. */
+export const anulados = Effect.fn("DetenerPedidos.anulados")(function* (
+  db: Database.Interface["db"],
+  sessionID: SessionID,
+) {
+  const filas = yield* db
+    .select({ mensaje: PartTable.message_id, data: PartTable.data })
+    .from(PartTable)
+    .where(and(eq(PartTable.session_id, sessionID), sql`instr(${PartTable.data}, ${`"${Detenido.MARCA}"`}) > 0`))
+    .all()
+    .pipe(Effect.orDie)
+  return filas.flatMap((x) => {
+    const tipo = Detenido.vigente({ parts: [x.data as SessionV1.Part] })?.tipo
+    return tipo === "pedido" || tipo === "aviso" ? [x.mensaje] : []
+  })
+})
+
 /** La lista de tareas sin las que canceló una parada: al modelo no le llegan ni siquiera como canceladas, porque su texto es la orden. */
 export const tareas = Effect.fn("DetenerPedidos.tareas")(function* (
   deps: { db: Database.Interface["db"]; todos: Todo.Interface },
@@ -284,16 +301,6 @@ export function crear(deps: {
     return [...marcados, ...nuevos.map((n) => n.m)].map((m) => m.info).concat(lejanos, deAyudantes)
   })
 
-  const pedidosAnulados = Effect.fnUntraced(function* (sessionID: SessionID) {
-    const filas = yield* db
-      .select({ mensaje: PartTable.message_id, data: PartTable.data })
-      .from(PartTable)
-      .where(and(eq(PartTable.session_id, sessionID), sql`instr(${PartTable.data}, ${`"${Detenido.MARCA}"`}) > 0`))
-      .all()
-      .pipe(Effect.orDie)
-    return filas.flatMap((x) => (Detenido.es({ parts: [x.data as SessionV1.Part] }) ? [x.mensaje] : []))
-  })
-
   /** Un resumen hecho a mitad del pedido lo cuenta como trabajo en curso. Se sustituye por lo que consta guardado. */
   const marcarResumenes = Effect.fnUntraced(function* (
     sessionID: SessionID,
@@ -302,21 +309,26 @@ export function crear(deps: {
     desde: number,
     hora: number,
   ) {
-    const resumidos = msgs.flatMap((m, i) => {
+    // También los que se habían retomado, que pueden estar más atrás: el resumen los cita igual.
+    if (!msgs.some((m, i) => i > desde && Continuidad.marcador(m) && !Detenido.vigente(m))) return
+    const todos = yield* anulados(db, sessionID)
+    const indices = new Map(msgs.map((m, i) => [m.info.id, i]))
+    type Resumido = { marcador: SessionV1.WithParts; resumen?: SessionV1.WithParts; pedidos: string[] }
+    const resumidos = msgs.flatMap((m, i): Resumido[] => {
       if (i <= desde || !Continuidad.marcador(m) || Detenido.vigente(m)) return []
       const resumen = msgs.find(
         (r) => r.info.role === "assistant" && r.info.parentID === m.info.id && MessageV2.completedSummary(r),
       )
       if (!resumen) return []
       // También si el pedido quedó entero detrás: quien resume lo ve igualmente en las citas y en la lista de tareas.
-      const contados = detenidos.filter((d) => msgs.indexOf(d) < i && !Detenido.resumidoSin(m, d.info.id))
-      if (!contados.length) return []
-      return [{ marcador: m, resumen, pedidos: contados.flatMap((d) => [d.info.id, Continuidad.identidad(d)]) }]
+      const no = new Set(Detenido.noCuenta(resumen, m))
+      if (todos.some((id) => !no.has(id) && (indices.get(id) ?? -1) < i))
+        return [{ marcador: m, resumen, pedidos: [...new Set([...todos, ...detenidos.map(Continuidad.identidad)])] }]
+      // No los cuenta, pero su bloque pudo escribirse después de retomarlos, con sus tareas.
+      return [{ marcador: m, pedidos: [] }]
     })
     if (!resumidos.length) return
-    // Sus citas pueden traer también el pedido que se había retomado, que está más atrás.
-    const anulados = yield* pedidosAnulados(sessionID)
-    const propios = new Set(resumidos.map((r) => r.resumen.info.id))
+    const propios = new Set(resumidos.flatMap((r) => (r.resumen ? [r.resumen.info.id] : [])))
     const previo = (m: SessionV1.WithParts) => MessageV2.completedSummary(m) && !propios.has(m.info.id)
     const todo = yield* leer(
       sessionID,
@@ -326,6 +338,8 @@ export function crear(deps: {
     const visibles = todo.filter((m) => !Continuidad.marcador(m) && !(m.info.role === "assistant" && m.info.summary))
     const inicioDetenido = visibles.findIndex((m) => m.info.id === msgs[desde]!.info.id)
     for (const r of resumidos) {
+      yield* poner(r.marcador, { tipo: "resumen", hora })
+      if (!r.resumen) continue
       const hasta = visibles.findIndex((m) => m.info.time.created >= r.marcador.info.time.created)
       const texto = ResumenDegradado.sinPedido({
         messages: (hasta < 0 ? visibles : visibles.slice(0, hasta)).map((m, i) =>
@@ -336,8 +350,7 @@ export function crear(deps: {
         detenidos: Math.max(0, inicioDetenido),
         previousSummary: anterior && MessageV2.summaryText(anterior),
       })
-      yield* poner(r.marcador, { tipo: "resumen", hora })
-      yield* poner(r.resumen, { tipo: "resumen", hora, pedidos: [...new Set([...anulados, ...r.pedidos])], texto })
+      yield* poner(r.resumen, { tipo: "resumen", hora, pedidos: r.pedidos, texto })
     }
   })
 

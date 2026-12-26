@@ -40,7 +40,7 @@ export function reanudacion(m: SessionV1.WithParts) {
 }
 
 /** Marca, en la copia que se reenvía tras un resumen, del mensaje que escribió la persona. */
-export const ORIGINAL = "lazunox_pedido_original"
+export const ORIGINAL = Detenido.ORIGINAL
 
 /** Un pedido y sus reenvíos automáticos son el mismo pedido aunque cada copia tenga su propio id. */
 export function identidad(m: SessionV1.WithParts): string {
