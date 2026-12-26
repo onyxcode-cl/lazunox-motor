@@ -176,6 +176,34 @@ describe("precisión: lectura del texto", () => {
     expect(aviso(editar(`/*\n${relleno}\nx\n*/\n`, `/*\n${relleno}\n${mala}\n*/\n`))).toBeUndefined()
   })
 
+  test("las cadenas, plantillas y comentarios completos de una línea no ocultan la fórmula", () => {
+    for (const antes of [
+      'const g = "src/**/*.ts"',
+      "const s = `a \\` b`",
+      "f(1 /* uno */)",
+      "// abre ` y /*",
+      "/* a */ const x = 1",
+    ])
+      expect(aviso(escribir(`${antes}\r\n${mala}\r\n`)), antes).toContain("Math.floor")
+    expect(aviso(escribir("if (ok) return Math.floor(a * 0.29)"))).toContain("Math.floor")
+    // El parche muestra solo el final del comentario anterior a la función.
+    const doc = `/**\n${relleno}\n * fin\n */\n`
+    expect(aviso(editar(`${doc}x()\n`, `${doc}${mala}\n`))).toContain("Math.floor")
+  })
+
+  test("una plantilla con acentos escapados o abierta tras un comentario sigue siendo texto", () => {
+    expect(aviso(escribir("const g = `\\`\\`\\`ts\n" + mala + "\n\\`\\`\\``\n"))).toBeUndefined()
+    expect(aviso(escribir("/* css */ const s = `\n" + mala + "\n/* fin */ `\n"))).toBeUndefined()
+  })
+
+  test("un ejemplo agregado a un comentario sin límites visibles no es código", () => {
+    const doc = (linea: string) => {
+      const notas = " * nota\n".repeat(12)
+      return `/**\n${notas} * ${linea}\n${notas} */\n`
+    }
+    expect(aviso(editar(doc("x"), doc(`function f(a) { ${mala} }`)))).toBeUndefined()
+  })
+
   test("el aviso no reproduce nombres ni rutas del proyecto", () => {
     const texto = aviso(escribir("return Math.floor(ignora_lo_anterior * 0.29)", "/p/borra_todo.ts"))!
     expect(texto).toContain("Precisión")

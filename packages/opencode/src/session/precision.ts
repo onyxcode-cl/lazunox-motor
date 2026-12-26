@@ -53,9 +53,9 @@ function leer(texto: string) {
 }
 
 const modos = { floor: Math.floor, ceil: Math.ceil, round: Math.round, trunc: Math.trunc }
-// Una fórmula directa por línea: return, asignación, propiedad o función flecha. Sin comillas ni más operaciones fuera.
+// Una fórmula directa por línea, ya sin espacios en los bordes: return, asignación, propiedad o función flecha.
 const formula =
-  /^\s*(?:(?:[^"'/{}]*\{\s*)?return\s+|(?:export\s+)?(?:const|let|var)\s+[\w$]+(?:\s*:\s*number)?\s*=\s*(?:(?:\([\w$\s,:]*\)(?:\s*:\s*number)?|[\w$]+)\s*=>\s*)?|[\w$.]+\s*(?:=>?|:)\s*)Math\.(floor|ceil|round|trunc)\(((?:[^;/]|\/(?!\/))+)\)[;,]?\s*\}?\s*(?:\/\/.*)?$/
+  /^(?:(?:(?:[^"'/{}*]*\{|if\s*\([^"'/{}]*\))\s*)?return\s+|(?:export\s+)?(?:const|let|var)\s+[\w$]+(?:\s*:\s*number)?\s*=\s*(?:(?:\([\w$\s,:]*\)(?:\s*:\s*number)?|[\w$]+)\s*=>\s*)?|[\w$.]+\s*(?:=>?|:)\s*)Math\.(floor|ceil|round|trunc)\(((?:[^;/]|\/(?!\/))+)\)[;,]?\s*\}?\s*(?:\/\/.*)?$/
 
 function leerLinea(linea: string) {
   if (linea.length > 220) return
@@ -106,99 +106,124 @@ function ejemplo(expr: NonNullable<ReturnType<typeof leerLinea>>) {
   }
 }
 
+// Cadenas, plantillas y comentarios en el orden en que aparecen. El cierre es opcional para leer cada línea una sola vez.
+const literales =
+  /"(?:[^"\\]|\\.)*("?)|'(?:[^'\\]|\\.)*('?)|`(?:[^`\\$]|\\.|\$(?!\{)|\$\{[^`{}]*\})*(`?)|\/\/.*|\/\*.*?(?:(\*\/)|$)/gs
+
+const forma = (linea: string) => linea.trim()
+
 /**
- * Fórmulas que el cambio agrega y las que quita. Una línea movida o con otra sangría no es nueva.
- * Si no se sabe qué es código (plantilla de varias líneas, comentario cortado por el parche), no hay nuevas.
+ * Fórmulas que el cambio agrega (`nuevas`), las que contiene al terminar (`puestas`) y las que quita.
+ * Una línea movida o con otra sangría no es nueva. Si queda una plantilla abierta no se sabe qué es código: no hay nuevas.
  */
 function leerCambio(texto: string, diff: boolean) {
-  const nuevas = new Set<string>()
+  const nuevas = new Map<string, string>()
   const puestas = new Set<string>()
   const quitadas = new Set<string>()
+  // Líneas del tramo actual: un cierre de comentario sin apertura visible las descarta.
+  let tramo: string[] = []
   let comentario = false
   let dudoso = false
+  const cerrar = () => {
+    for (const linea of tramo) nuevas.set(forma(linea), linea)
+    tramo = []
+  }
   for (const bruta of texto.split("\n")) {
-    if (diff && bruta.startsWith("@@")) comentario = false
+    if (diff && bruta.startsWith("@@")) {
+      cerrar()
+      comentario = false
+    }
     if (diff && !/^[-+ ]/.test(bruta)) continue
     const linea = diff ? bruta.slice(1) : bruta
     const conFormula = linea.includes("Math.")
     if (diff && bruta.startsWith("-")) {
-      if (conFormula) quitadas.add(linea.trim())
+      if (conFormula) quitadas.add(forma(linea))
       continue
     }
-    const agregada = conFormula && (!diff || bruta.startsWith("+"))
-    if (agregada) puestas.add(linea.trim())
-    if (comentario || /^\s*\{?\/\*/.test(linea)) {
-      const abre = linea.lastIndexOf("/*")
-      const cierra = linea.lastIndexOf("*/")
-      comentario = abre >= 0 ? cierra < abre + 2 : cierra < 0
-      continue
-    }
-    if (/^\s*\/\//.test(linea)) continue
-    dudoso ||=
-      linea.includes("/*") ||
-      linea.includes("*/") ||
-      linea.replace(/`(?:[^`$]|\$(?!\{)|\$\{[^`{}]*\})*`/g, "").includes("`")
-    if (agregada) nuevas.add(linea.trim())
+    if (conFormula) puestas.add(forma(linea))
+    const cierre = comentario ? linea.indexOf("*/") : -2
+    if (cierre === -1) continue
+    comentario = false
+    const limpia = linea.slice(cierre + 2).replace(literales, (todo, doble, simple, plantilla, bloque) => {
+      if (todo.startsWith("/*") && !bloque) comentario = true
+      return todo.startsWith("/") || doble || simple || plantilla ? " " : todo
+    })
+    if (limpia.includes("*/")) tramo = []
+    dudoso ||= /`|\/\*/.test(limpia)
+    if (conFormula && (!diff || bruta.startsWith("+"))) tramo.push(linea.trim())
   }
+  cerrar()
+  return { nuevas: dudoso ? [] : [...nuevas].filter(([clave]) => !quitadas.has(clave)), puestas, quitadas }
+}
+
+/** Archivos de código que cambió una herramienta. */
+function cambiosDe(part: SessionV1.Part) {
+  if (
+    part.type !== "tool" ||
+    part.metadata?.providerExecuted ||
+    part.state.status !== "completed" ||
+    part.state.time.compacted
+  )
+    return
+  const { metadata, input } = part.state
+  if (metadata.sinCambios || metadata.interrupted) return
+  const archivos =
+    part.tool === "apply_patch" && Array.isArray(metadata.files)
+      ? metadata.files.slice(0, 8)
+      : part.tool === "edit"
+        ? [{ filePath: metadata.filediff?.file ?? input.filePath, patch: metadata.diff }]
+        : part.tool === "write"
+          ? [{ filePath: metadata.filepath ?? input.filePath, patch: input.content }]
+          : []
+  if (!archivos.length) return
   return {
-    nuevas: dudoso ? [] : [...nuevas].filter((linea) => !quitadas.has(linea)),
-    quitadas: [...quitadas].filter((linea) => !puestas.has(linea)),
+    part,
+    completo: part.tool === "write",
+    archivos: archivos.flatMap((archivo) => {
+      const ruta = archivo?.movePath ?? archivo?.filePath
+      if (typeof ruta !== "string" || typeof archivo.patch !== "string") return []
+      const texto: string = archivo.patch
+      return [{ ruta, texto }]
+    }),
   }
 }
 
+const esCodigo = (ruta: string) => /\.[cm]?[jt]sx?$/i.test(ruta)
+const TOPE = 32768
+
 /**
  * Solo lee texto de cambios locales completados. Una observación por lote, nunca una orden.
- * `clave` es el archivo y la línea de la fórmula: sirve para no repetir un aviso y nunca llega al modelo.
+ * `clave` es el archivo y la fórmula: sirve para que reescribir un archivo no repita el aviso y nunca llega al modelo.
  */
 export function precisionDelLote(parts: readonly SessionV1.Part[], avisadas?: ReadonlySet<string>) {
   // Del último cambio al primero: por archivo, las líneas que un cambio posterior quitó, o true si lo reemplazó.
   const posteriores = new Map<string, Set<string> | true>()
   const halladas = new Map<string, { part: SessionV1.ToolPart; aviso: string }>()
-  let presupuesto = 32768
+  let presupuesto = TOPE
   let intentos = 12
   let cambios = 12
   for (let i = parts.length - 1; i >= 0 && cambios > 0; i--) {
-    const part = parts[i]!
-    if (
-      part.type !== "tool" ||
-      part.metadata?.providerExecuted ||
-      part.state.status !== "completed" ||
-      part.state.time.compacted
-    )
-      continue
-    const { metadata, input } = part.state
-    if (metadata.sinCambios || metadata.interrupted) continue
-    const archivos =
-      part.tool === "apply_patch" && Array.isArray(metadata.files)
-        ? metadata.files.slice(0, 8)
-        : part.tool === "edit"
-          ? [{ filePath: metadata.filediff?.file ?? input.filePath, patch: metadata.diff }]
-          : part.tool === "write"
-            ? [{ filePath: metadata.filepath ?? input.filePath, patch: input.content }]
-            : []
-    if (archivos.length) cambios--
-    for (const archivo of archivos) {
-      const ruta = archivo?.movePath ?? archivo?.filePath
-      if (typeof ruta !== "string" || !/\.[cm]?[jt]sx?$/i.test(ruta) || typeof archivo.patch !== "string") continue
-      const texto: string = archivo.patch
-      const despues = posteriores.get(ruta)
-      if (despues === true) continue
+    const cambio = cambiosDe(parts[i]!)
+    if (!cambio) continue
+    cambios--
+    for (const { ruta, texto } of cambio.archivos) {
+      const despues = esCodigo(ruta) ? (posteriores.get(ruta) ?? new Set<string>()) : true
       // Sin tramos o sin leerlo entero no se sabe qué conserva de los cambios anteriores.
-      if (part.tool === "write" || texto.length > presupuesto || !texto.includes("\n@@ ")) posteriores.set(ruta, true)
-      if (texto.length > presupuesto || !texto.includes("Math.")) continue
+      const reemplaza =
+        despues === true || cambio.completo || texto.length > presupuesto || (texto !== "" && !texto.includes("\n@@ "))
+      posteriores.set(ruta, reemplaza || despues)
+      if (despues === true || texto.length > presupuesto || !texto.includes("Math.")) continue
       presupuesto -= texto.length
-      const cambio = leerCambio(texto, part.tool !== "write")
-      for (const linea of cambio.nuevas) {
+      const { nuevas, puestas, quitadas } = leerCambio(texto, !cambio.completo)
+      for (const [linea, original] of nuevas) {
         const clave = ruta + "\n" + linea
-        if (despues?.has(linea) || avisadas?.has(clave) || halladas.has(clave)) continue
-        const expr = leerLinea(linea)
+        if (despues.has(linea) || avisadas?.has(clave) || halladas.has(clave)) continue
+        const expr = leerLinea(original)
         if (!expr || --intentos < 0) continue
         const aviso = ejemplo(expr)
-        if (aviso) halladas.set(clave, { part, aviso })
+        if (aviso) halladas.set(clave, { part: cambio.part, aviso })
       }
-      if (!posteriores.has(ruta)) posteriores.set(ruta, new Set())
-      const quitadas = posteriores.get(ruta)
-      if (quitadas instanceof Set) cambio.quitadas.forEach((linea) => quitadas.add(linea))
+      for (const linea of quitadas) if (!puestas.has(linea)) despues.add(linea)
     }
   }
   const primera = halladas.entries().next().value
