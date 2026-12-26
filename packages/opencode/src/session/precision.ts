@@ -53,8 +53,9 @@ function leer(texto: string) {
 }
 
 const modos = { floor: Math.floor, ceil: Math.ceil, round: Math.round, trunc: Math.trunc }
+// Una fórmula directa por línea: return, asignación, propiedad o función flecha. Sin comillas ni más operaciones fuera.
 const formula =
-  /^\s*(?:return\s+|(?:const|let|var)\s+[\w$]+\s*=\s*|[\w$]+\s*=>\s*)Math\.(floor|ceil|round|trunc)\(([^;]+)\);?\s*$/
+  /^\s*(?:(?:[^"'/{}]*\{\s*)?return\s+|(?:export\s+)?(?:const|let|var)\s+[\w$]+(?:\s*:\s*number)?\s*=\s*(?:(?:\([\w$\s,:]*\)(?:\s*:\s*number)?|[\w$]+)\s*=>\s*)?|[\w$.]+\s*(?:=>?|:)\s*)Math\.(floor|ceil|round|trunc)\(((?:[^;/]|\/(?!\/))+)\)[;,]?\s*\}?\s*(?:\/\/.*)?$/
 
 function leerLinea(linea: string) {
   if (linea.length > 220) return
@@ -107,14 +108,16 @@ function ejemplo(expr: NonNullable<ReturnType<typeof leerLinea>>) {
 
 /**
  * Fórmulas que el cambio agrega y las que quita. Una línea movida o con otra sangría no es nueva.
- * Si no se sabe qué es código (hay plantillas o comentarios de bloque), no hay nuevas.
+ * Si no se sabe qué es código (plantilla de varias líneas, comentario cortado por el parche), no hay nuevas.
  */
 function leerCambio(texto: string, diff: boolean) {
   const nuevas = new Set<string>()
   const puestas = new Set<string>()
   const quitadas = new Set<string>()
-  const dudoso = /\/\*|\*\/|`/.test(texto)
+  let comentario = false
+  let dudoso = false
   for (const bruta of texto.split("\n")) {
+    if (diff && bruta.startsWith("@@")) comentario = false
     if (diff && !/^[-+ ]/.test(bruta)) continue
     const linea = diff ? bruta.slice(1) : bruta
     const conFormula = linea.includes("Math.")
@@ -124,6 +127,17 @@ function leerCambio(texto: string, diff: boolean) {
     }
     const agregada = conFormula && (!diff || bruta.startsWith("+"))
     if (agregada) puestas.add(linea.trim())
+    if (comentario || /^\s*\{?\/\*/.test(linea)) {
+      const abre = linea.lastIndexOf("/*")
+      const cierra = linea.lastIndexOf("*/")
+      comentario = abre >= 0 ? cierra < abre + 2 : cierra < 0
+      continue
+    }
+    if (/^\s*\/\//.test(linea)) continue
+    dudoso ||=
+      linea.includes("/*") ||
+      linea.includes("*/") ||
+      linea.replace(/`(?:[^`$]|\$(?!\{)|\$\{[^`{}]*\})*`/g, "").includes("`")
     if (agregada) nuevas.add(linea.trim())
   }
   return {
