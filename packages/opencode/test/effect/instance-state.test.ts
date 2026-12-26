@@ -390,3 +390,55 @@ it.live("InstanceState survives deferred resume outside ALS when InstanceRef is 
     }).pipe(Effect.provide(Test.layer))
   }),
 )
+
+it.live("InstanceState runs the init again after an interrupted one", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const started = yield* Deferred.make<void>()
+    const released: number[] = []
+    let n = 0
+    const state = yield* InstanceState.make(() =>
+      Effect.gen(function* () {
+        const mine = ++n
+        yield* Effect.addFinalizer(() => Effect.sync(() => released.push(mine)))
+        if (mine > 1) return { n: mine }
+        yield* Deferred.succeed(started, undefined)
+        return yield* Effect.never
+      }),
+    )
+
+    const owner = yield* access(state, dir).pipe(Effect.forkChild)
+    yield* Deferred.await(started)
+    const waiting = yield* Effect.all(
+      [1, 2, 3].map(() => access(state, dir)),
+      { concurrency: "unbounded" },
+    ).pipe(Effect.forkChild)
+    const stopped = yield* access(state, dir).pipe(Effect.forkChild)
+    yield* Effect.sleep("20 millis")
+
+    // A caller that gives up neither stops the init nor starts another one.
+    yield* Fiber.interrupt(stopped)
+    expect(n).toBe(1)
+
+    yield* Fiber.interrupt(owner)
+    expect(yield* Fiber.join(waiting)).toEqual([{ n: 2 }, { n: 2 }, { n: 2 }])
+    expect(yield* access(state, dir)).toEqual({ n: 2 })
+    // What the interrupted init had already opened is closed.
+    expect(released).toEqual([1])
+  }),
+)
+
+it.live("InstanceState does not repeat an init that interrupts itself", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    let n = 0
+    const state = yield* InstanceState.make(() =>
+      Effect.suspend(() => {
+        n++
+        return Effect.interrupt
+      }),
+    )
+    expect(Exit.isFailure(yield* access(state, dir).pipe(Effect.exit))).toBe(true)
+    expect(n).toBe(1)
+  }),
+)

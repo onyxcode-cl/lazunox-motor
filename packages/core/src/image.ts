@@ -1,5 +1,6 @@
 export * as Image from "./image"
 
+import { Cached } from "./effect/cached"
 import { makeLocationNode } from "./effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Config } from "./config"
@@ -48,7 +49,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const config = yield* Config.Service
-    const loadAdapter = yield* Effect.cached(
+    const loadAdapter = yield* Cached.cached(
       Effect.tryPromise({
         try: () => import("./image/photon"),
         catch: () => new ResizerUnavailableError(),

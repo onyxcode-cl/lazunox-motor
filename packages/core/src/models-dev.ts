@@ -1,3 +1,4 @@
+import { Cached } from "./effect/cached"
 import path from "path"
 import { isDeepStrictEqual } from "util"
 import { Clock, Context, Duration, Effect, Fiber, Layer, Option, Schedule, Schema } from "effect"
@@ -280,7 +281,7 @@ const layer = Layer.effect(
       return keepSame(catalog)
     }).pipe(Effect.withSpan("ModelsDev.populate"), Effect.orDie)
 
-    const [cachedGet, invalidate] = yield* Effect.cachedInvalidateWithTTL(populate, Duration.infinity)
+    const [cachedGet, invalidate] = yield* Cached.cachedInvalidate(populate)
 
     const get = (): Effect.Effect<Record<string, Provider>> => cachedGet
 

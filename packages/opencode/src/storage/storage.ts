@@ -1,3 +1,4 @@
+import { Cached } from "@opencode-ai/core/effect/cached"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
@@ -219,7 +220,7 @@ const layer = Layer.effect(
       lookup: () => TxReentrantLock.make(),
       idleTimeToLive: 0,
     })
-    const state = yield* Effect.cached(
+    const state = yield* Cached.cached(
       Effect.gen(function* () {
         const dir = path.join(Global.Path.data, "storage")
         const marker = path.join(dir, "migration")

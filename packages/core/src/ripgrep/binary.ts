@@ -1,3 +1,4 @@
+import { Cached } from "../effect/cached"
 import path from "path"
 import { Context, Effect, Layer, Stream } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
@@ -89,7 +90,7 @@ export namespace RipgrepBinary {
       }, Effect.scoped)
 
       return Service.of({
-        filepath: yield* Effect.cached(
+        filepath: yield* Cached.cached(
           Effect.gen(function* () {
             const system = yield* Effect.sync(() => which(process.platform === "win32" ? "rg.exe" : "rg"))
             if (system && (yield* fs.isFile(system).pipe(Effect.orDie))) return system
