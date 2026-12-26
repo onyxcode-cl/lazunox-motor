@@ -41,7 +41,12 @@ describe("todowrite: avance visible", () => {
       expect(text).toContain("Mark each task `completed` as soon as its work and its own verification are done")
       expect(text).toContain("in the same response as the tool call that starts the next task")
       expect(text).toContain("Never leave a finished task unmarked while doing another")
-      expect(text).toContain("Final verification is its own task")
+      expect(text).toContain("3+ independent milestones")
+      expect(text).toContain("an explicit request for a todo list")
+      expect(text).toContain("Reading, changing and checking one result count as one step")
+      expect(text).toContain("After compaction or a correction, reuse the current plan")
+      expect(text).toContain("Verify the result even without a list")
+      expect(text).not.toMatch(/capture new instructions as todos|Final verification is its own task|When in doubt, use it/i)
     },
   )
 })

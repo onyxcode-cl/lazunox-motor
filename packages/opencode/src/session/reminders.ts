@@ -19,9 +19,11 @@ import { EvidenciaTurno } from "./evidencia-turno"
 import { Continuidad } from "./continuidad"
 import { ComandoVerificacion } from "./comando-verificacion"
 import { marcaModoPlan } from "./plan-modo"
+import { textoParaElModelo } from "./sanitizar-partes"
 
 export const TODO_TOOL_STEPS = 3
 export const TODO_CLOSE_TOKENS = 2048
+export const AVANCE_AUTOMATICO = "lazunox_avance_automatico"
 export const AVISO_FALLO = "Falló una comprobación del plan. Queda trabajo pendiente de verificar."
 
 /** Solo cuenta un fallo de la petición actual que siga pendiente con el mismo criterio. Nunca se interpreta la salida del comando. */
@@ -70,28 +72,43 @@ export function avanceEnResultado(todos: ReadonlyArray<Todo.Info>) {
   return `Plan: si «${nombre(actual.content)}» quedó lista, márcala completed${siguiente ? ` y pon «${nombre(siguiente.content)}» in_progress` : ""} junto con tu próxima herramienta.`
 }
 
+type Sugerencia = { id: PartID; texto: string }
+
 /** Solo anota el resultado de este paso en la copia para el modelo. Nunca abre un turno adicional. */
-export function recordarComprobacion(messages: SessionV1.WithParts[], userID: MessageID) {
+export function recordarComprobacion(messages: SessionV1.WithParts[], userID: MessageID, plan?: Sugerencia) {
   const last = messages.at(-1)
   if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
-  const part = last.parts.findLast((item) => item.type === "tool")
-  if (!part || part.metadata?.providerExecuted || part.state.status !== "completed" || part.state.time.compacted)
+  const part = plan
+    ? last.parts.find((item) => item.id === plan.id)
+    : last.parts.findLast((item) => item.type === "tool")
+  if (
+    part?.type !== "tool" ||
+    part.metadata?.providerExecuted ||
+    part.state.status !== "completed" ||
+    part.state.time.compacted
+  )
     return messages
   const fallo = part.state.metadata?.exit !== 0 && ComandoVerificacion.identificador(part)
   const edicion = process.env.LAZUNOX_COMPROBAR_EDICION === "1" && EvidenciaTurno.edita(part.tool)
-  if (!fallo && !edicion) return messages
   const aviso = fallo
     ? `La comprobación terminó con código ${part.state.metadata.exit}. Si debía pasar, corrige la causa y repítela antes de afirmar que pasó.`
-    : COMPROBAR_EDICION.trim()
+    : edicion
+      ? COMPROBAR_EDICION.trim()
+      : plan
+        ? textoParaElModelo(part.tool, plan.texto)
+        : undefined
+  if (!aviso) return messages
   const state = { ...part.state, output: part.state.output + "\n\n" + aviso }
   const parts = last.parts.map((item) => (item === part ? { ...part, state } : item))
   return [...messages.slice(0, -1), { ...last, parts }]
 }
 
+const terminales = new Set(["bash", "shell", "shell_wait"])
+
 /** Incluye PowerShell y shell: una comprobación exitosa también puede cerrar la etapa de verificar. */
 export function avisaResultado(tool: string, metadata: Record<string, unknown>) {
-  if (EvidenciaTurno.edita(tool)) return true
-  return ["bash", "shell", "shell_wait"].includes(tool) && metadata.exit === 0 && metadata.running !== true
+  if (metadata.running === true || metadata.interrupted === true) return false
+  return EvidenciaTurno.edita(tool) || (terminales.has(tool) && metadata.exit === 0)
 }
 
 export const TODO_CLOSE =
@@ -105,21 +122,43 @@ export function tracksTodos(session: Pick<Session.Info, "parentID" | "permission
 export function todoProgress() {
   let steps = 0
   let aviso: string | undefined
+  let resultado: Sugerencia | undefined
   return {
+    get resultado() {
+      return resultado
+    },
     observe(parts: ReadonlyArray<SessionV1.Part>, todos: ReadonlyArray<Todo.Info>) {
       aviso = undefined
+      resultado = undefined
       const tools = parts.filter(
         (part): part is SessionV1.ToolPart =>
           part.type === "tool" &&
           !part.metadata?.providerExecuted &&
           !(part.state.status === "error" && part.state.metadata?.interrupted === true),
       )
-      if (!Todo.pendientes(todos) || tools.some((part) => part.tool === "todowrite")) {
+      // La confirmación del plan o del avance por archivo ya informa de la siguiente etapa.
+      if (
+        !Todo.pendientes(todos) ||
+        tools.some(
+          (part) =>
+            part.tool === "todowrite" ||
+            (part.state.status === "completed" && part.state.metadata[AVANCE_AUTOMATICO] === true),
+        )
+      ) {
         steps = 0
         return
       }
       // Un lote paralelo cuenta como un paso; los pasos de sesiones hijas nunca llegan aquí.
       steps = tools.length ? steps + 1 : 0
+      // Incluso al tercer paso, el aviso de una prueba fallida tiene prioridad sobre el plan.
+      if (
+        tools.some(
+          (part) =>
+            part.state.status !== "completed" ||
+            (terminales.has(part.tool) && !avisaResultado(part.tool, part.state.metadata)),
+        )
+      )
+        return
       const actual = todos.find((todo) => todo.status === "in_progress")
       if (
         steps >= TODO_TOOL_STEPS ||
@@ -130,7 +169,14 @@ export function todoProgress() {
           ))
       ) {
         aviso = avisoAvance(actual?.content, todos.find((todo) => todo.status === "pending")?.content)
+        return
       }
+      const last = tools.findLast(
+        (part) => part.state.status === "completed" && avisaResultado(part.tool, part.state.metadata),
+      )
+      if (!last) return
+      const texto = avanceEnResultado(todos)
+      if (texto) resultado = { id: last.id, texto }
     },
     next() {
       if (!aviso) return

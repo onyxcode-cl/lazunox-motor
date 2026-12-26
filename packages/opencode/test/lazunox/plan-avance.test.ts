@@ -123,6 +123,7 @@ const siguiente = (status = "pending"): Todo.Info => ({
 })
 const pasos = (n: number) => Array.from({ length: n }, () => reply().tool("glob", { pattern: "*.txt" }))
 const mensajes = (input: Record<string, unknown>) => JSON.stringify(input.messages)
+const sugerencias = (input: Record<string, unknown>) => mensajes(input).split("Plan: si «").length - 1
 
 for (const flag of [undefined, "1"]) {
   it.instance(`aviso tras la última escritura sin plan, solo para el modelo (opción ${flag ?? "ausente"})`, () =>
@@ -168,6 +169,7 @@ describe("V28: avance del plan en el bucle real", () => {
         expect(mensajes(inputs[1]!)).toContain("Si «Crear el juego» ya está lista")
         expect(mensajes(inputs[1]!)).toContain("pon «Verificar el juego» in_progress junto con tu próxima herramienta")
         expect(mensajes(inputs[1]!)).toContain("si no, sigue sin llamar a todowrite")
+        expect(sugerencias(inputs[1]!)).toBe(0)
         expect(JSON.stringify((yield* todasLasPartes(session.id)).partes)).not.toContain(recordatorio)
         expect(inputs.some((input) => mensajes(input).includes(SessionReminders.TODO_CLOSE))).toBe(false)
         expect(yield* Effect.promise(() => Bun.file(path.join(dir, "juego.txt")).text())).toBe("juego")
@@ -218,11 +220,119 @@ describe("V28: avance del plan en el bucle real", () => {
         ),
       ).toBe(false)
       expect((yield* llm.inputs).some((input) => mensajes(input).includes(aviso))).toBe(false)
+      expect(sugerencias((yield* llm.inputs)[1]!)).toBe(0)
       expect(
         (yield* todasLasPartes(session.id)).partes.some(
           (part) => part.type === "tool" && part.tool === "write" && part.state.status === "completed",
         ),
       ).toBe(true)
+    }),
+  )
+
+  for (const orden of ["plan primero", "plan al final"]) {
+    it.instance(`avance por lote: ${orden}, la confirmación basta junto al terminal`, () =>
+      Effect.gen(function* () {
+        const { llm } = yield* useServerConfig()
+        const { prompt, session } = yield* sesionConPeticion("termina la primera etapa y revisa el juego")
+        const todos = yield* Todo.Service
+        yield* todos.update({ sessionID: session.id, todos: [tarea(), siguiente()] })
+        const actualiza = { todos: [tarea("completed"), siguiente("in_progress")] }
+        const comprobar = { command: "echo listo", description: "Revisar" }
+        yield* llm.push(
+          orden === "plan primero"
+            ? reply().toolAt(0, "todowrite", actualiza).toolAt(1, "bash", comprobar)
+            : reply().toolAt(0, "bash", comprobar).toolAt(1, "todowrite", actualiza),
+          reply().tool("todowrite", { todos: [tarea("completed"), siguiente("completed")] }),
+          reply().text("Listo").stop(),
+        )
+        yield* prompt.loop({ sessionID: session.id })
+        const inputs = yield* llm.inputs
+        expect(inputs).toHaveLength(3)
+        expect(mensajes(inputs[1]!)).toContain("En curso: «Verificar el juego»")
+        expect(inputs.map(sugerencias)).toEqual([0, 0, 0])
+      }),
+    )
+  }
+
+  it.instance("avance por lote: dos resultados correctos solo reciben una sugerencia, sin guardarla", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("comprueba en paralelo")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea()] })
+      yield* llm.push(
+        reply()
+          .toolAt(0, "bash", { command: "echo uno", description: "Primera" })
+          .toolAt(1, "bash", { command: "echo dos", description: "Segunda" }),
+        ...pasos(1),
+        reply().tool("todowrite", { todos: [tarea("completed")] }),
+        reply().text("Listo").stop(),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      expect((yield* llm.inputs).map(sugerencias)).toEqual([0, 1, 0, 0])
+      expect(JSON.stringify((yield* todasLasPartes(session.id)).partes)).not.toContain("Plan: si «")
+    }),
+  )
+
+  it.instance("avance y lectura: la sugerencia acompaña al resultado correcto, nunca a la búsqueda", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("comprueba y busca en paralelo")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea()] })
+      yield* llm.push(
+        reply()
+          .toolAt(0, "bash", { command: "echo primero", description: "Comprobar" })
+          .toolAt(1, "glob", { pattern: "*.txt" }),
+        reply().tool("todowrite", { todos: [tarea("completed")] }),
+        reply().text("Listo").stop(),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      const input = (yield* llm.inputs)[1]!
+      const results = (input.messages as { role: string; content: string }[]).filter((m) => m.role === "tool")
+      expect(results.map((m) => m.content.includes("Plan: si «"))).toEqual([true, false])
+    }),
+  )
+
+  it.instance("avance y fallo: al tercer paso tiene prioridad el aviso de la comprobación fallida", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("comprueba el juego")
+      const todos = yield* Todo.Service
+      yield* todos.update({ sessionID: session.id, todos: [tarea()] })
+      yield* llm.push(
+        ...pasos(2),
+        reply()
+          .toolAt(0, "bash", { command: "echo primero", description: "Comprobar" })
+          .toolAt(1, "bash", { command: "node --test ausente.test.mjs", description: "Prueba ausente" }),
+        reply().tool("todowrite", { todos: [tarea("cancelled")] }),
+        reply().text("Falta la prueba").stop(),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      const input = (yield* llm.inputs)[3]!
+      expect(mensajes(input)).toContain("La comprobación terminó con código")
+      expect(mensajes(input)).not.toContain(aviso)
+      expect(sugerencias(input)).toBe(0)
+    }),
+  )
+
+  it.instance("avance por lote: al completar por archivo no propone cerrar también el paso nuevo", () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig()
+      const { prompt, session } = yield* sesionConPeticion("crea el archivo y revisa el juego")
+      const todos = yield* Todo.Service
+      const crear = { content: "Crear juego.txt", status: "in_progress", priority: "medium" }
+      yield* todos.update({ sessionID: session.id, todos: [crear, siguiente()] })
+      yield* llm.push(
+        reply().tool("write", { filePath: path.join(dir, "juego.txt"), content: "juego" }),
+        reply().tool("todowrite", { todos: [{ ...crear, status: "completed" }, siguiente("completed")] }),
+        reply().text("Listo").stop(),
+      )
+      yield* prompt.loop({ sessionID: session.id })
+      const input = (yield* llm.inputs)[1]!
+      expect(mensajes(input)).toContain("Plan: marqué «Crear juego.txt» como lista; sigue con «Verificar el juego».")
+      expect(mensajes(input)).not.toContain(SessionReminders.avisoAvance(siguiente().content, undefined))
+      expect(sugerencias(input)).toBe(0)
     }),
   )
 

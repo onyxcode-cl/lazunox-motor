@@ -54,11 +54,22 @@ test("los modelos de la oferta gratuita reciben instrucciones coherentes sobre e
     expect(prompt).not.toMatch(/just stop|fewer than 4 lines|no summary of what you did/i)
     expect(prompt).toContain("Reproduce the bug")
     expect(prompt).toContain("rerun the failing check")
-    expect(prompt).toContain("For a fix or new behavior, exercise the requested case and the edge cases that the operations you changed make likely")
-    expect(prompt).toContain("compare with results not derived from the new code")
+    expect(prompt).toContain("check the requested case and likely edge cases of each changed operation")
+    expect(prompt).toContain("against an independent reference")
     expect(prompt).toContain("only if it ran after the last relevant change")
     expect(prompt).toContain("NEVER commit")
   }
+})
+
+test("Flash recibe la guía de cobertura una sola vez con el texto compacto", () => {
+  const model = { providerID: "opencode-go", api: { id: "deepseek-v4.1-flash" } } as Provider.Model
+  const prompt = () => SystemPrompt.provider(model).join("\n")
+  const coverage = "Test every value of each small discrete input when cheap."
+  expect(prompt().split(coverage)).toHaveLength(2)
+  expect(prompt()).toContain("Probe limits and values just below, at and above thresholds")
+  expect(prompt()).toContain("against an independent reference")
+  process.env.LAZUNOX_AHORRO_TOKENS = "0"
+  expect(prompt()).not.toContain(coverage)
 })
 
 const rules = [
@@ -93,7 +104,7 @@ test("cada modelo recibe una sola copia de las siete reglas de comprensión, con
   expect(Token.estimate("\n" + rules.slice(5).join("\n"))).toBeLessThanOrEqual(65)
 })
 
-// Huellas de 7bac581 salvo default-compacto, revisado en motor-estable para comprobar antes de cerrar.
+// Huellas de 7bac581 salvo default-compacto, revisado para cubrir límites y entradas discretas.
 // La prueba no necesita git ni reconstruye el resultado histórico con el código nuevo.
 test("los once textos base y la selección 1–4 coinciden con sus huellas revisadas", async () => {
   for (const [name, hash] of Object.entries(hashes)) {

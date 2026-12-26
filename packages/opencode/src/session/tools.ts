@@ -217,26 +217,25 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
               output,
             )
+            // Aquí solo se confirma un avance real. Para sugerirlo hay que esperar al resto del lote.
+            const files = writtenFiles(item.id, args, output.metadata)
             if (
               todos &&
+              files.length &&
               !options.abortSignal?.aborted &&
               SessionReminders.tracksTodos(input.session, input.agent.name) &&
               SessionReminders.avisaResultado(item.id, output.metadata)
             ) {
-              const previous = yield* todos.get(ctx.sessionID)
-              const completed = completeWrittenTask(
-                previous,
-                writtenFiles(item.id, args, output.metadata),
-                ctx.messages,
-              )
-              if (completed)
+              const completed = completeWrittenTask(yield* todos.get(ctx.sessionID), files, ctx.messages)
+              if (completed) {
                 yield* todos.update({
                   sessionID: ctx.sessionID,
                   turno: input.processor.message.parentID,
                   todos: completed.todos,
                 })
-              const aviso = completed?.notice ?? SessionReminders.avanceEnResultado(previous)
-              if (aviso) output.output += `\n\n${aviso}`
+                output.metadata = { ...output.metadata, [SessionReminders.AVANCE_AUTOMATICO]: true }
+                output.output += `\n\n${completed.notice}`
+              }
             }
             if (options.abortSignal?.aborted) {
               yield* input.processor.completeToolCall(options.toolCallId, output)
