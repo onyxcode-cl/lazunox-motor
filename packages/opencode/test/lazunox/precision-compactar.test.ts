@@ -407,15 +407,120 @@ describe("aviso de precisión que un resumen dejó sin entregar", () => {
 })
 
 describe("ayudante compactado tras editar", () => {
-  caso("un segundo resumen no olvida lo ya avisado", (c) =>
+  const crearAyudante = Effect.fnUntraced(function* (c: Contexto) {
+    const hija = yield* c.sessions.create({ parentID: c.session.id, title: "Hija", permission: TODO })
+    yield* c.prompt.prompt({
+      sessionID: hija.id,
+      agent: "general",
+      noReply: true,
+      parts: [{ type: "text", text: "guarda el cálculo" }],
+    })
+    return hija
+  })
+
+  for (const conFallo of [true, false])
+    caso(`el ayudante recuerda la fórmula ${conFallo ? "del lote con fallo" : "tras veinte pasos"}`, (c) =>
+      Effect.gen(function* () {
+        const hija = yield* crearAyudante(c)
+        const filePath = c.archivo("calc.js")
+        const primera = reply().toolAt(0, "write", { filePath, content: fn("precio", MALA) })
+        if (conFallo) primera.toolAt(1, "bash", { command: "node --test ausente.test.mjs", description: "Prueba" })
+        const intermedias = conFallo
+          ? []
+          : Array.from({ length: 20 }, (_, i) => reply().tool("glob", { pattern: `${i}*.js` }))
+        const cambiar = (expr: string, n: number) =>
+          reply().tool("write", { filePath, content: fn("precio", expr) + `export const n = ${n}\n` })
+        yield* c.llm.push(
+          primera,
+          ...intermedias,
+          cambiar(MALA, 1).usage(LLENO),
+          resumen(),
+          cambiar(MALA, 2),
+          cambiar(BUENA, 3),
+          cambiar(MALA, 4),
+          fin(),
+        )
+        yield* c.correr(hija.id)
+        const inputs = yield* c.llm.inputs
+        expect(notas(inputs)).toEqual([0, 1, ...intermedias.map(() => 0), 0, 0, 0, 0, 1])
+        expect(JSON.stringify(inputs)).not.toContain("terminó con código")
+      }),
+    )
+
+  caso("el ayudante recuerda el aviso del resumen al insistir tras una respuesta vacía", (c) =>
     Effect.gen(function* () {
-      const hija = yield* c.sessions.create({ parentID: c.session.id, title: "Hija", permission: TODO })
+      const hija = yield* crearAyudante(c)
+      const filePath = c.archivo("calc.js")
+      const content = fn("precio", MALA) + "export const n = 2\n"
+      yield* c.llm.push(
+        c.write(MALA).usage(LLENO),
+        resumen(),
+        reply().stop(),
+        reply().tool("write", { filePath, content }),
+        fin(),
+      )
+      yield* c.correr(hija.id)
+      expect(yield* Effect.promise(() => Bun.file(filePath).text())).toContain("export const n = 2")
+      expect(notas(yield* c.llm.inputs)).toEqual([0, 0, 1, 0, 0])
+    }),
+  )
+
+  caso("un pedido nuevo citado tras el resumen permite volver a avisar al ayudante", (c) =>
+    Effect.gen(function* () {
+      const hija = yield* crearAyudante(c)
+      const pedido = "añade otra constante"
+      const paso = Promise.withResolvers<void>()
+      yield* c.llm.push(
+        c.write(MALA),
+        reply().stop(),
+        fin().wait(paso.promise).usage(LLENO),
+        resumen(),
+        reply().tool("write", { filePath: c.archivo("calc.js"), content: fn("precio", MALA) + "export const n = 2\n" }),
+        fin(),
+      )
+      const fibra = yield* c.correr(hija.id).pipe(Effect.forkChild)
+      yield* c.llm.wait(3)
       yield* c.prompt.prompt({
         sessionID: hija.id,
         agent: "general",
         noReply: true,
-        parts: [{ type: "text", text: "guarda el cálculo" }],
+        parts: [{ type: "text", text: pedido }],
       })
+      paso.resolve()
+      yield* Fiber.join(fibra)
+      const inputs = yield* c.llm.inputs
+      expect(inputs.map(esResumen)).toEqual([false, false, false, true, false, false])
+      // El asistente conserva una cita histórica. Solo la continuación lo pide como instrucción nueva.
+      const mensajes = inputs[4]!.messages as { role: string; content: unknown }[]
+      const conPedido = mensajes.filter((m) => JSON.stringify(m).includes(pedido))
+      expect(conPedido.map((m) => m.role)).toEqual(["assistant", "user"])
+      expect(veces(inputs[4]!, pedido)).toBe(2)
+      expect(JSON.stringify(conPedido[0]!.content)).toContain("Citas de la persona")
+      expect(JSON.stringify(conPedido[1]!.content)).toContain("pedido nuevo de la persona")
+      expect(notas(inputs)).toEqual([0, 1, 0, 0, 0, 1])
+    }),
+  )
+
+  caso("el ayudante recibe tras el resumen el aviso rechazado por tamaño y no lo repite", (c) =>
+    Effect.gen(function* () {
+      const hija = yield* crearAyudante(c)
+      yield* c.llm.push(c.write(MALA))
+      yield* c.llm.error(413, { error: { message: "request entity too large" } })
+      yield* c.llm.push(
+        resumen(),
+        reply().tool("write", { filePath: c.archivo("calc.js"), content: fn("precio", MALA) + "export const n = 2\n" }),
+        fin(),
+      )
+      yield* c.correr(hija.id)
+      const inputs = yield* c.llm.inputs
+      expect(inputs.map(esResumen)).toEqual([false, false, true, false, false])
+      expect(notas(inputs)).toEqual([0, 1, 0, 1, 0])
+    }),
+  )
+
+  caso("un segundo resumen no olvida lo ya avisado", (c) =>
+    Effect.gen(function* () {
+      const hija = yield* crearAyudante(c)
       const reescribir = (expr: string, n: number) =>
         reply().tool("write", {
           filePath: c.archivo("calc.js"),

@@ -139,6 +139,21 @@ describe("precisión: turno", () => {
     expect(pasos([escribir(mala), fallo], [escribir(`// nota\n${mala}`)])).toEqual(["Precisión en Math.floor"])
   })
 
+  test("el ayudante conserva las últimas 128 fórmulas avisadas sin necesitar el historial", () => {
+    const pendiente = SessionReminders.avisoPendiente()
+    const user = MessageID.ascending()
+    const escribirEn = (n: number) => {
+      const lote = mensajes(user, [[escribir(mala, `/p/${n}.ts`)]])
+      const anotado = pendiente.anotarPrecision(lote, user)
+      pendiente.respondio(MessageID.ascending())
+      return JSON.stringify(anotado).includes("Precisión en Math.floor")
+    }
+    expect(Array.from({ length: 129 }, (_, i) => escribirEn(i)).every(Boolean)).toBe(true)
+    expect(escribirEn(1)).toBe(false)
+    expect(escribirEn(128)).toBe(false)
+    expect(escribirEn(0)).toBe(true)
+  })
+
   test("si el aviso no se repite, el avance del plan sale; si no llegó a salir, se da después", () => {
     const plan = ["in_progress", "pending"].map((status) => ({ content: status, status, priority: "medium" }))
     const lotes = [[escribir(mala)], [escribir(`// nota\n${mala}`)]]

@@ -99,21 +99,16 @@ function falloDelLote(parts: readonly SessionV1.Part[]) {
 const terminoMal = (codigo: unknown) =>
   `terminó con código ${codigo}. Si debía pasar, corrige la causa y repítela antes de afirmar que pasó.`
 
-/** Avisos de precisión dados en este turno antes del último mensaje, para no repetirlos al reescribir un archivo. */
-function avisadasAntes(
-  messages: readonly SessionV1.WithParts[],
-  userID: MessageID,
-  previas?: ReadonlySet<string>,
-): ReadonlySet<string> {
-  // Las claves previas exigen ver todo lo posterior: una fórmula quitada hace muchos pasos ya no cuenta como avisada.
+/** Estimación acotada para llamadas sin el estado del bucle principal. */
+function avisadasAntes(messages: readonly SessionV1.WithParts[], userID: MessageID): ReadonlySet<string> {
   return messages
-    .slice(previas?.size ? 0 : -20, -1)
+    .slice(-20, -1)
     .filter((message) => message.info.role === "assistant" && message.info.parentID === userID)
     .reduce((avisadas, message) => {
       const vigentes = avisadasVigentes(avisadas, message.parts)
       const previa = falloDelLote(message.parts) ? undefined : precisionDelLote(message.parts, vigentes)
       return previa ? vigentes.add(previa.clave) : vigentes
-    }, new Set(previas))
+    }, new Set<string>())
 }
 
 /** Copia para el modelo con una nota al final del resultado de una herramienta. Lo guardado no cambia. */
@@ -123,18 +118,6 @@ function conNota(messages: SessionV1.WithParts[], part: SessionV1.ToolPart, nota
   const state = { ...part.state, output: part.state.output + "\n\n" + nota }
   const parts = last.parts.map((item) => (item === part ? { ...part, state } : item))
   return [...messages.slice(0, -1), { ...last, parts }]
-}
-
-/** Para un ayudante: solo la precisión de lo que editó. Las comprobaciones y el plan son de la conversación principal. */
-export function anotarPrecision(messages: SessionV1.WithParts[], userID: MessageID, previas?: ReadonlySet<string>) {
-  const last = messages.at(-1)
-  if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
-  if (!precisionDelLote(last.parts)) return messages
-  const avisadas = avisadasVigentes(avisadasAntes(messages, userID, previas), last.parts)
-  const precision = precisionDelLote(last.parts, avisadas)
-  return precision
-    ? conNota(messages, precision.part, textoParaElModelo(precision.part.tool, precision.aviso))
-    : messages
 }
 
 /** Solo anota el resultado de este paso en la copia para el modelo. Nunca abre un turno adicional. */
@@ -300,22 +283,37 @@ export function avisoPendiente() {
   let respuesta: { id: MessageID; avisadas?: ReadonlySet<string> } | undefined
   let precision: { clave: string; aviso: string } | undefined
   let fallo: string | undefined
-  let dadas: ReadonlySet<string> = new Set()
+  // El ayudante recibe precisión incluso cuando falla una prueba del lote. Solo recordar lo que llegó al modelo.
+  let dadas = new Set<string>()
+  let ofrecida: string | undefined
   return {
-    /** Claves que un ayudante ya recibió y que el resumen pudo ocultar. */
-    get dadas() {
-      return dadas
+    /** Solo el último lote del ayudante. El trabajo por paso no depende de la longitud de la conversación. */
+    anotarPrecision(messages: SessionV1.WithParts[], userID: MessageID) {
+      const last = messages.at(-1)
+      if (last && Continuidad.pedidoReal(last)) dadas.clear()
+      if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
+      if (dadas.size) dadas = avisadasVigentes(dadas, last.parts)
+      const hallada = precisionDelLote(last.parts, dadas)
+      ofrecida = hallada?.clave
+      return hallada ? conNota(messages, hallada.part, textoParaElModelo(hallada.part.tool, hallada.aviso)) : messages
     },
-    /** El modelo contestó: leyó lo anterior. `avisadas` son las claves de la conversación principal; un ayudante no las lleva. */
+    /** Un rechazo por tamaño no confirma la entrega. La conversación principal lleva sus propias claves en todoProgress. */
     respondio(id: MessageID, avisadas?: ReadonlySet<string>) {
+      if (!avisadas && ofrecida) {
+        dadas.delete(ofrecida)
+        dadas.add(ofrecida)
+        // Ante demasiadas fórmulas distintas se puede repetir la más antigua, nunca silenciar una nueva.
+        if (dadas.size > 128) dadas.delete(dadas.values().next().value!)
+      }
+      ofrecida = undefined
       respuesta = { id, avisadas }
       precision = undefined
       fallo = undefined
     },
     /** Antes de resumir. Si la petición siguiente a otro resumen fue rechazada, lo que llevaba sigue pendiente. */
     compactar(messages: readonly SessionV1.WithParts[]) {
-      const index = messages.findIndex((message) => message.info.id === respuesta?.id)
-      const lote = messages[index]
+      ofrecida = undefined
+      const lote = messages.findLast((message) => message.info.id === respuesta?.id)
       const avisadas = respuesta?.avisadas
       respuesta = undefined
       if (lote?.info.role !== "assistant" || lote.info.error) return
@@ -324,8 +322,7 @@ export function avisoPendiente() {
         fallo = `Una comprobación del último paso antes del resumen ${terminoMal(fallida.state.metadata.exit)}`
         return
       }
-      const antes = avisadas ?? avisadasAntes(messages.slice(0, index + 1), lote.info.parentID, dadas)
-      const vigentes = avisadasVigentes(antes, lote.parts)
+      const vigentes = avisadasVigentes(avisadas ?? dadas, lote.parts)
       if (!avisadas) dadas = vigentes
       const hallada = precisionDelLote(lote.parts, vigentes)
       precision = hallada && { clave: hallada.clave, aviso: hallada.aviso }
@@ -337,7 +334,7 @@ export function avisoPendiente() {
     entregar(messages: SessionV1.WithParts[], userID: MessageID) {
       const last = messages.at(-1)
       if (last?.info.id !== userID) return
-      if (!fallo && precision) dadas = new Set([...dadas, precision.clave])
+      ofrecida = precision?.clave
       const aviso =
         fallo ??
         (precision &&

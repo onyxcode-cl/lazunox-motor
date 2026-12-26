@@ -2403,16 +2403,28 @@ const layer = Layer.effect(
       return { seguir: true, ganchos: ganchos + 1 }
     })
 
+    type Continuacion = {
+      pasos: number
+      pedido: string | undefined
+      avisoPendiente: ReturnType<typeof SessionReminders.avisoPendiente>
+    }
     const runLoop: (
       sessionID: SessionID,
       ganchos?: number,
       todoProgress?: ReturnType<typeof SessionReminders.todoProgress>,
       closeTodo?: boolean,
       leidos?: ComprobacionCambio.Leidos,
-      previos?: number,
+      previos?: Continuacion,
     ) => Effect.Effect<SessionV1.WithParts> = Effect.fn(
       "SessionPrompt.run",
-    )(function* (sessionID: SessionID, ganchos = 0, todoProgress = SessionReminders.todoProgress(), closeTodo = false, leidos = ComprobacionCambio.leidos(), previos = 0) {
+    )(function* (
+      sessionID: SessionID,
+      ganchos = 0,
+      todoProgress = SessionReminders.todoProgress(),
+      closeTodo = false,
+      leidos = ComprobacionCambio.leidos(),
+      previos?: Continuacion,
+    ) {
         // Una parada pudo llegar mientras se esperaba el turno. La vía habitual ya revisó
         // las reanudaciones al guardar el pedido y no vuelve a recorrer las partes.
         if (enCurso.porAnotar(sessionID) !== undefined) yield* prepararHistorial(sessionID)
@@ -2430,12 +2442,12 @@ const layer = Layer.effect(
         let step = 0
         let cierreDeResumen = false
         // Pasos del agente que lleva gastados el pedido, con los que ya dio antes de insistir, y la respuesta que gastó el último.
-        let pasos = previos
-        let pedido: string | undefined
+        let pasos = previos?.pasos ?? 0
+        let pedido = previos?.pedido
         let ultimo: MessageID | undefined
         // Acciones del asistente desde el último resumen cuando se pidió la compactación automática anterior de este bucle.
         let firmaCompactada: string | undefined
-        const avisoPendiente = SessionReminders.avisoPendiente()
+        let avisoPendiente = previos?.avisoPendiente ?? SessionReminders.avisoPendiente()
         const sinProgreso = Effect.fn("SessionPrompt.sinProgreso")(function* (assistant: SessionV1.Assistant) {
           const recientes = yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
             Effect.provideService(Database.Service, database),
@@ -2518,7 +2530,11 @@ const layer = Layer.effect(
           // propios pasos.
           const real = msgs.findLast(Continuidad.pedidoReal)
           const actual = real && Continuidad.identidad(real)
-          if (pedido && actual && actual !== pedido) pasos = 0
+          if (pedido && actual && actual !== pedido) {
+            pasos = 0
+            // Un pedido nuevo puede quedar citado en una continuación sintética después del resumen.
+            avisoPendiente = SessionReminders.avisoPendiente()
+          }
           pedido = actual ?? pedido
           pasos++
           step++
@@ -2823,7 +2839,7 @@ const layer = Layer.effect(
               recordar && trackTodo
                 ? todoProgress.anotar(msgs, lastUser.id)
                 : recordar && esAyudante
-                  ? SessionReminders.anotarPrecision(msgs, lastUser.id, avisoPendiente.dadas)
+                  ? avisoPendiente.anotarPrecision(msgs, lastUser.id)
                   : msgs
             // Solo en la continuación del mismo pedido. Con uno nuevo sin empezar, el aviso hablaría de otra cosa.
             const entrega =
@@ -2979,7 +2995,11 @@ const layer = Layer.effect(
           // Insistir tras una respuesta vacía o cortada no devuelve pasos. El objetivo, un gancho Stop y el aviso de comprobación piden otro
           // turno a propósito y cada uno trae su propio tope.
           if (despues.seguir)
-            return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos, "acumula" in despues && despues.acumula ? pasos : 0)
+            return yield* runLoop(sessionID, despues.ganchos, todoProgress, false, leidos, {
+              pasos: "acumula" in despues && despues.acumula ? pasos : 0,
+              pedido,
+              avisoPendiente,
+            })
 
           const asistente = CierreTurno.paraPlan(intentos, session, step)
           if (!despues.detener && asistente && !Presupuesto.estaAgotado(String(sessionID), session.metadata)) {
