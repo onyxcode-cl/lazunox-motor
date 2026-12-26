@@ -2032,7 +2032,8 @@ const layer = Layer.effect(
       const parches = porLeer.length
         ? yield* leerParches(porLeer, yield* lectorParches(input.leidos, real?.info.id))
         : undefined
-      const nota = parches?.size || !conocido ? ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs, parches), dadas) : rapido
+      const nota =
+        parches?.size || !conocido ? ComprobacionCambio.nota(ComprobacionCambio.resumir(msgs, parches), dadas) : rapido
       if (!nota) return
       const { part, state } = destino
       const anotada = yield* sessions.updatePart({

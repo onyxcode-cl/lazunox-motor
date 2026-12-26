@@ -930,7 +930,7 @@ const como = (r: Resultado) =>
     : "Ejercita el código real a ambos lados de la condición y contrasta los resultados con el pedido."
 /** Un cálculo exacto con enteros puede fallar con decimales. Qué admite cada entrada lo dice el pedido, no nosotros. */
 const DOMINIO =
-  "Incluye uno y varios decimales solo en entradas que los admitan."
+  "Para cada entrada, si puede llevar decimales incluye valores con una y varias cifras decimales en ese mismo recorrido. Omítelos si solo puede ser entera."
 const UNA_ORDEN =
   "Usa una orden breve y repetible. Prefiere un assert estándar directo por caso, sin armar un banco de pruebas ni listar todos los datos. El primer fallo debe mostrar el caso y salir con error sin ocultarlo."
 const REPETIR =
