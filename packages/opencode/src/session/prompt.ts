@@ -2376,6 +2376,7 @@ const layer = Layer.effect(
         let reanudado: { id: MessageID; pendiente: boolean } | undefined
         let structured: unknown
         let step = 0
+        let cierreDeResumen = false
         // Pasos del agente que lleva gastados el pedido, con los que ya dio antes de insistir, y la respuesta que gastó el último.
         let pasos = previos
         let pedido: string | undefined
@@ -2421,6 +2422,9 @@ const layer = Layer.effect(
           }
 
           if (paso.accion === "cerrar") {
+            // El resumen no es una entrega del agente. Solo aquí sabemos que ni una instrucción nueva
+            // ni la continuación automática esperan respuesta, incluso con mensajes anteriores conservados.
+            cierreDeResumen = paso.assistant.summary === true
             if (paso.orphan) {
               yield* Effect.logWarning("loop exit with orphaned interrupted tool", {
                 "session.id": sessionID,
@@ -2494,7 +2498,10 @@ const layer = Layer.effect(
             })
             // El editor enviará el pedido que quedó en pausa. No continuar ni evaluar el pedido anterior.
             if (result === "enviar") return yield* lastAssistant(sessionID)
-            if (result === "stop") break
+            if (result === "stop") {
+              cierreDeResumen = true
+              break
+            }
             continue
           }
 
@@ -2872,7 +2879,7 @@ const layer = Layer.effect(
         }
 
         // Lazunox (3A): objetivo y gancho Stop. Si dejaron un mensaje sintético, se da otro turno (acotado por los topes de arriba).
-        if (!closeTodo) {
+        if (!closeTodo && !cierreDeResumen) {
           // El resumen es para el modelo. Para cerrar, verificar y medir progreso cuentan los hechos del pedido real.
           const msgs = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
           const compacto = msgs.some(Continuidad.marcador)
