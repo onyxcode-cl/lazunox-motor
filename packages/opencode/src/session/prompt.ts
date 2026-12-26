@@ -2701,6 +2701,8 @@ const layer = Layer.effect(
               messages: msgs,
               promptOps,
               userTools: lastUser.tools,
+              historial: (hasta) =>
+                MessageV2.stream(sessionID, hasta).pipe(Effect.provideService(Database.Service, database)),
             }).pipe(
               Effect.provideService(Plugin.Service, plugin),
               Effect.provideService(Permission.Service, permission),

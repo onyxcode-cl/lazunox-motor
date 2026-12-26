@@ -1,4 +1,5 @@
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Continuidad } from "./continuidad"
 import { Todo } from "./todo"
 
 /** Solo resultados de herramientas que escriben archivos; nunca se deduce una escritura a partir de shell. */
@@ -30,13 +31,48 @@ const mentions = (text: string, file: string) => {
   )
 }
 
+const enCurso = (todos: ReadonlyArray<Todo.Info>) =>
+  todos.find((todo) => todo.status === "in_progress") ?? todos.find((todo) => todo.status === "pending")
+
+/** ¿Seguía abierta la misma tarea en la lista que guardó esa llamada? */
+const sigueAbierta = (todos: unknown, current: Todo.Info) =>
+  Array.isArray(todos) &&
+  todos.some(
+    (todo: Todo.Info) =>
+      Todo.mismaTarea(todo, current) &&
+      todo.content === current.content &&
+      ["pending", "in_progress"].includes(todo.status),
+  )
+
+/**
+ * Una tarea de varios archivos puede tener escrituras que el resumen ocultó. Devuelve hasta dónde leer el historial guardado, de lo más
+ * nuevo a lo más viejo: la última lista que no traía la tarea abierta. `undefined` si lo oculto no puede cambiar nada.
+ */
+export function escriturasOcultas(
+  todos: ReadonlyArray<Todo.Info>,
+  files: readonly string[],
+  visible: ReadonlyArray<SessionV1.WithParts>,
+) {
+  const current = enCurso(todos)
+  if (!current || current.verificar?.trim() || current.bloqueado || !visible.some(Continuidad.marcador)) return
+  if (names(current.content).length < 2 || !files.some((file) => mentions(current.content, basename(file)))) return
+  return (message: SessionV1.WithParts) =>
+    message.parts.some(
+      (part) =>
+        part.type === "tool" &&
+        part.tool === "todowrite" &&
+        part.state.status === "completed" &&
+        !sigueAbierta(part.state.metadata.todos, current),
+    )
+}
+
 /** Usa solo escrituras exitosas del turno y de la misma tarea; la existencia previa del archivo no basta. */
 export function completeWrittenTask(
   todos: ReadonlyArray<Todo.Info>,
   files: readonly string[],
   history: ReadonlyArray<SessionV1.WithParts>,
 ) {
-  const current = todos.find((todo) => todo.status === "in_progress") ?? todos.find((todo) => todo.status === "pending")
+  const current = enCurso(todos)
   if (!current || current.verificar?.trim() || current.bloqueado || !files.length) return undefined
   const unique = (file: string) =>
     todos.filter((todo) => todo.status !== "completed" && mentions(todo.content, file)).length === 1
@@ -46,22 +82,18 @@ export function completeWrittenTask(
 
   const written = new Set<string>()
   let previousTask = false
+  // Compactar no empieza otro turno.
   const turn = history.findLastIndex(
-    (message) => message.info.role === "user" && !message.parts.every((part) => "synthetic" in part && part.synthetic),
+    (message) =>
+      message.info.role === "user" &&
+      !Continuidad.marcador(message) &&
+      !message.parts.every((part) => "synthetic" in part && part.synthetic),
   )
   for (const [index, message] of history.entries()) {
     for (const part of message.parts) {
       if (part.type !== "tool" || part.state.status !== "completed") continue
       if (part.tool === "todowrite") {
-        const previous = part.state.metadata.todos
-        const same =
-          Array.isArray(previous) &&
-          previous.some(
-            (todo: Todo.Info) =>
-              Todo.mismaTarea(todo, current) &&
-              todo.content === current.content &&
-              ["pending", "in_progress"].includes(todo.status),
-          )
+        const same = sigueAbierta(part.state.metadata.todos, current)
         if (!same || !previousTask) written.clear()
         previousTask = same
         continue

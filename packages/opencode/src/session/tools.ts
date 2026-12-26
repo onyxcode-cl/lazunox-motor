@@ -1,6 +1,6 @@
 import { SessionReminders } from "./reminders"
 import { Todo } from "./todo"
-import { completeWrittenTask, writtenFiles } from "./todo-files"
+import { completeWrittenTask, escriturasOcultas, writtenFiles } from "./todo-files"
 import { Agent } from "@/agent/agent"
 import { conGanchoDeFallo } from "./ganchos-fallo"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -61,6 +61,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   promptOps: TaskPromptOps
   /** `tools` del último mensaje del usuario: `false` oculta una herramienta (también a tool_search/mcp_call). */
   userTools?: Record<string, boolean>
+  /** Historial guardado, de lo más nuevo a lo más viejo. Solo se lee si un resumen pudo ocultar parte de una tarea. */
+  historial?: (hasta: (m: SessionV1.WithParts) => boolean) => Effect.Effect<SessionV1.WithParts[]>
 }) {
   const tools: Record<string, AITool> = {}
   const run = yield* EffectBridge.make()
@@ -226,7 +228,17 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               SessionReminders.tracksTodos(input.session, input.agent.name) &&
               SessionReminders.avisaResultado(item.id, output.metadata)
             ) {
-              const completed = completeWrittenTask(yield* todos.get(ctx.sessionID), files, ctx.messages)
+              const plan = yield* todos.get(ctx.sessionID)
+              const directo = completeWrittenTask(plan, files, ctx.messages)
+              const hasta = directo ? undefined : escriturasOcultas(plan, files, ctx.messages)
+              const guardado = hasta && input.historial ? yield* input.historial(hasta) : []
+              const visibles = new Set(ctx.messages.map((m) => m.info.id))
+              const ocultos = guardado
+                .filter((m) => !visibles.has(m.info.id) && m.info.id !== ctx.messageID)
+                .toReversed()
+              const completed = ocultos.length
+                ? completeWrittenTask(plan, files, [...ocultos, ...ctx.messages])
+                : directo
               if (completed) {
                 yield* todos.update({
                   sessionID: ctx.sessionID,
