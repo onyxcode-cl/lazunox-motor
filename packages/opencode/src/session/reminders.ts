@@ -96,6 +96,9 @@ function falloDelLote(parts: readonly SessionV1.Part[]) {
   }
 }
 
+const terminoMal = (codigo: unknown) =>
+  `terminó con código ${codigo}. Si debía pasar, corrige la causa y repítela antes de afirmar que pasó.`
+
 /** Avisos de precisión dados en este turno antes del último mensaje, para no repetirlos al reescribir un archivo. */
 function avisadasAntes(
   messages: readonly SessionV1.WithParts[],
@@ -161,7 +164,7 @@ export function recordarComprobacion(
     return messages
   const edicion = process.env.LAZUNOX_COMPROBAR_EDICION === "1" && EvidenciaTurno.edita(part.tool)
   const aviso = fallo
-    ? `La comprobación terminó con código ${part.state.metadata.exit}. Si debía pasar, corrige la causa y repítela antes de afirmar que pasó.`
+    ? `La comprobación ${terminoMal(part.state.metadata.exit)}`
     : precision
       ? textoParaElModelo(part.tool, precision.aviso)
       : edicion
@@ -289,13 +292,14 @@ export function todoProgress() {
 }
 
 /**
- * Aviso de precisión de un lote que se compactó antes de que el modelo lo leyera. Vive en memoria dentro de una ejecución del
- * bucle: ni detener el turno ni reanudarlo deja nada.
+ * Aviso de precisión o de comprobación fallida de un lote que se compactó antes de que el modelo lo leyera. Vive en memoria
+ * dentro de una ejecución del bucle: ni detener el turno ni reanudarlo deja nada.
  */
 export function avisoPendiente() {
   // La última respuesta: ninguna petición posterior ha llegado al modelo con sus resultados.
   let respuesta: { id: MessageID; avisadas?: ReadonlySet<string> } | undefined
   let precision: { clave: string; aviso: string } | undefined
+  let fallo: string | undefined
   let dadas: ReadonlySet<string> = new Set()
   return {
     /** Claves que un ayudante ya recibió y que el resumen pudo ocultar. */
@@ -306,6 +310,7 @@ export function avisoPendiente() {
     respondio(id: MessageID, avisadas?: ReadonlySet<string>) {
       respuesta = { id, avisadas }
       precision = undefined
+      fallo = undefined
     },
     /** Antes de resumir. Si la petición siguiente a otro resumen fue rechazada, lo que llevaba sigue pendiente. */
     compactar(messages: readonly SessionV1.WithParts[]) {
@@ -314,7 +319,11 @@ export function avisoPendiente() {
       const avisadas = respuesta?.avisadas
       respuesta = undefined
       if (lote?.info.role !== "assistant" || lote.info.error) return
-      if (avisadas && falloDelLote(lote.parts)) return
+      const fallida = avisadas && falloDelLote(lote.parts)
+      if (fallida?.state.status === "completed") {
+        fallo = `Una comprobación del último paso antes del resumen ${terminoMal(fallida.state.metadata.exit)}`
+        return
+      }
       const antes = avisadas ?? avisadasAntes(messages.slice(0, index + 1), lote.info.parentID, dadas)
       const vigentes = avisadasVigentes(antes, lote.parts)
       if (!avisadas) dadas = vigentes
@@ -327,9 +336,13 @@ export function avisoPendiente() {
      */
     entregar(messages: SessionV1.WithParts[], userID: MessageID) {
       const last = messages.at(-1)
-      if (!precision || last?.info.id !== userID) return
-      dadas = new Set([...dadas, precision.clave])
-      const aviso = `Sobre la última edición antes del resumen, si la fórmula sigue en el archivo. ${textoParaElModelo("edit", precision.aviso)}`
+      if (last?.info.id !== userID) return
+      if (!fallo && precision) dadas = new Set([...dadas, precision.clave])
+      const aviso =
+        fallo ??
+        (precision &&
+          `Sobre la última edición antes del resumen, si la fórmula sigue en el archivo. ${textoParaElModelo("edit", precision.aviso)}`)
+      if (!aviso) return
       const part: SessionV1.TextPart = {
         id: PartID.ascending(),
         messageID: userID,
@@ -338,7 +351,10 @@ export function avisoPendiente() {
         text: `<system-reminder>\n${aviso}\n</system-reminder>`,
         synthetic: true,
       }
-      return { clave: precision.clave, messages: [...messages.slice(0, -1), { ...last, parts: [...last.parts, part] }] }
+      return {
+        clave: precision?.clave,
+        messages: [...messages.slice(0, -1), { ...last, parts: [...last.parts, part] }],
+      }
     },
   }
 }

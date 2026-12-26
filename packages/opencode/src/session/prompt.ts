@@ -2830,7 +2830,7 @@ const layer = Layer.effect(
               recordar && (trackTodo || esAyudante) && reanudado?.id === lastUser.id && !reanudado.pendiente
                 ? avisoPendiente.entregar(anotados, lastUser.id)
                 : undefined
-            if (entrega) todoProgress.avisada(entrega.clave)
+            if (entrega?.clave) todoProgress.avisada(entrega.clave)
             const history = entrega?.messages ?? anotados
             const modelMsgs = yield* MessageV2.toModelMessagesEffect(history, model)
             // Lazunox (Q1.1): mientras haya conectores MCP conectando, nota efímera al final (no se guarda ni toca el sistema fijo: la caché del inicio se conserva).

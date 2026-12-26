@@ -479,3 +479,103 @@ describe("ayudante compactado tras editar", () => {
       }),
     )
 })
+
+describe("aviso de comprobación fallida que un resumen dejó sin entregar", () => {
+  const DIRECTO = "La comprobación terminó con código"
+  const DIFERIDO = "Una comprobación del último paso antes del resumen terminó con código"
+  const prueba = () => reply().tool("bash", { command: "node --test ausente.test.mjs", description: "Prueba" })
+  const fallos = (inputs: Entrada[]) => inputs.map((input) => veces(input, DIRECTO) + veces(input, DIFERIDO))
+
+  caso("sale una vez en la primera petición, sin petición extra y sin guardarse", (c) =>
+    Effect.gen(function* () {
+      yield* c.llm.push(prueba().usage(LLENO), resumen(), c.buscar(), fin())
+      yield* c.correr()
+      const inputs = yield* c.llm.inputs
+      expect(inputs.map(esResumen)).toEqual([false, true, false, false])
+      expect(fallos(inputs)).toEqual([0, 0, 1, 0])
+      expect(JSON.stringify(yield* c.sessions.messages({ sessionID: c.session.id }))).not.toContain(DIFERIDO)
+    }),
+  )
+
+  caso("tiene prioridad sobre la precisión del mismo lote", (c) =>
+    Effect.gen(function* () {
+      yield* c.llm.push(
+        reply()
+          .toolAt(0, "write", { filePath: c.archivo("calc.js"), content: fn("precio", MALA) })
+          .toolAt(1, "bash", { command: "node --test ausente.test.mjs", description: "Prueba" })
+          .usage(LLENO),
+        resumen(),
+        fin(),
+      )
+      yield* c.correr()
+      const inputs = yield* c.llm.inputs
+      expect(fallos(inputs)).toEqual([0, 0, 1])
+      expect(notas(inputs)).toEqual([0, 0, 0])
+    }),
+  )
+
+  caso("ya entregado, o comando que no es una comprobación: nada", (c) =>
+    Effect.gen(function* () {
+      yield* c.llm.push(
+        prueba(),
+        c.buscar().usage(LLENO),
+        resumen(),
+        reply().tool("bash", { command: "ls no-existe", description: "Listar" }).usage(LLENO),
+        resumen(),
+        fin(),
+      )
+      yield* c.correr()
+      expect(fallos(yield* c.llm.inputs)).toEqual([0, 1, 0, 0, 0, 0])
+    }),
+  )
+
+  caso("otro pedido mientras se resumía: nada", (c) =>
+    Effect.gen(function* () {
+      yield* c.llm.push(prueba().usage(LLENO))
+      yield* c.duranteResumen(2, c.pedir("mejor cuéntame qué hora es"))
+      expect(fallos(yield* c.llm.inputs).every((n) => n === 0)).toBe(true)
+    }),
+  )
+
+  caso("la prueba pasa en una respuesta cortada por tamaño: no se avisa del fallo viejo", (c) =>
+    Effect.gen(function* () {
+      const uno = () => reply().tool("bash", { command: "node --test uno.test.mjs", description: "Prueba" })
+      yield* Effect.promise(() =>
+        Bun.write(
+          c.archivo("uno.test.mjs"),
+          'import { test } from "node:test"\nimport fs from "node:fs"\ntest("x", () => {\n  if (!fs.existsSync("ok")) throw new Error("falta")\n})\n',
+        ),
+      )
+      yield* c.llm.push(
+        uno(),
+        reply().tool("write", { filePath: c.archivo("ok"), content: "1" }),
+        cortada(uno()),
+        resumen(),
+        fin(),
+      )
+      yield* c.correr()
+      const partes = (yield* c.sessions.messages({ sessionID: c.session.id })).flatMap((m) => m.parts)
+      const codigos = partes.flatMap((p) =>
+        p.type === "tool" && p.tool === "bash" && p.state.status === "completed" ? [p.state.metadata.exit] : [],
+      )
+      expect(codigos).toEqual([1, 0])
+      expect(fallos(yield* c.llm.inputs)).toEqual([0, 1, 0, 0, 0])
+    }),
+  )
+
+  caso("la respuesta que leyó el fallo se corta al repetir la prueba con éxito: no se repite", (c) =>
+    Effect.gen(function* () {
+      const uno = () => reply().tool("bash", { command: "node --test uno.test.mjs", description: "Prueba" })
+      yield* Effect.promise(() =>
+        Bun.write(
+          c.archivo("uno.test.mjs"),
+          // Falla la primera vez y pasa la segunda.
+          'import { test } from "node:test"\nimport fs from "node:fs"\ntest("x", () => {\n  if (fs.existsSync("ok")) return\n  fs.writeFileSync("ok", "1")\n  throw new Error("falta")\n})\n',
+        ),
+      )
+      yield* c.llm.push(uno(), cortada(uno()), resumen(), fin())
+      yield* c.correr()
+      expect(fallos(yield* c.llm.inputs)).toEqual([0, 1, 0, 0])
+    }),
+  )
+})
