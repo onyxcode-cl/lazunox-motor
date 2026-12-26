@@ -112,3 +112,20 @@ describe("una palabra negada en -k", () => {
     expect(performance.now() - inicio).toBeLessThan(1_000)
   })
 })
+
+describe("un ancla en -t", () => {
+  const suelta = `test("rejilla fina", () => {\n  ${BUCLE}\n})\n`
+  const con = (escrita: Hecho, t: string) =>
+    estado([editar()], [escrita], [orden(`jest nueva.test.mjs -t '${t}'`)]).estado
+
+  test.each(["^rejilla", "^rejilla fina$"])("no acredita si puede haber un grupo que no se ve: %s", (t) => {
+    expect(con(anadir("nueva.test.mjs", suelta.replace(/^(?=.)/gm, "  ")), t)).toBe("ninguna")
+    expect(con(anadir("nueva.test.mjs", suelta), t)).toBe("suficiente")
+    expect(con(escribir("nueva.test.mjs", `import { tarifa } from "./tarifa.mjs"\n${suelta}`), t)).toBe("suficiente")
+  })
+  test("sin `^`, el grupo no estorba", () => {
+    const sangrada = anadir("nueva.test.mjs", suelta.replace(/^(?=.)/gm, "  "))
+    expect(con(sangrada, "rejilla")).toBe("suficiente")
+    expect(con(sangrada, "fina$")).toBe("suficiente")
+  })
+})

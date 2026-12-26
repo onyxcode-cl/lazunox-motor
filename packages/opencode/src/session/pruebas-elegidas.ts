@@ -104,7 +104,7 @@ const porPalabras = (expresion: string, nombres: readonly string[], falta: (pala
   )
 
 /** Una expresión regular que no sea un texto literal no se interpreta. Anclada, solo se sabe si la prueba no está dentro de un grupo. */
-const porPatron = (patron: string, camino: readonly string[]) =>
+const porPatron = (patron: string, camino: readonly string[], arriba: boolean) =>
   patron
     .replace(/^\/([\s\S]*)\/\w*$/, "$1")
     .split("|")
@@ -116,6 +116,7 @@ const porPatron = (patron: string, camino: readonly string[]) =>
       const [nombre] = camino
       return (
         camino.length === 1 &&
+        (arriba || !alternativa.startsWith("^")) &&
         (alternativa.startsWith("^") ? nombre!.startsWith(texto) : nombre!.includes(texto)) &&
         (alternativa.endsWith("$") ? nombre!.endsWith(texto) : true)
       )
@@ -146,8 +147,10 @@ export function todas(f: Filtrada): boolean {
     if (!vistas.has(palabra)) vistas.set(palabra, ausente(palabra, f))
     return vistas.get(palabra)!
   }
+  // Una prueba con sangría añadida a un archivo que ya existía puede estar dentro de un grupo que no se ve.
+  const arriba = f.entero || !/^[ \t]+(?:test|it|describe|suite|context)\b/m.test(codigo)
   const elige = (nombre: string, camino: readonly string[]) =>
-    python ? porPalabras(nombre, [path.basename(archivo), ...camino], falta) : porPatron(nombre, camino)
+    python ? porPalabras(nombre, [path.basename(archivo), ...camino], falta) : porPatron(nombre, camino, arriba)
   return pruebas.every(
     (camino) =>
       nombres.every((n) => elige(n, camino)) &&
