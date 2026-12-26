@@ -97,15 +97,20 @@ function falloDelLote(parts: readonly SessionV1.Part[]) {
 }
 
 /** Avisos de precisión dados en este turno antes del último mensaje, para no repetirlos al reescribir un archivo. */
-function avisadasAntes(messages: readonly SessionV1.WithParts[], userID: MessageID): ReadonlySet<string> {
+function avisadasAntes(
+  messages: readonly SessionV1.WithParts[],
+  userID: MessageID,
+  previas?: ReadonlySet<string>,
+): ReadonlySet<string> {
+  // Las claves previas exigen ver todo lo posterior: una fórmula quitada hace muchos pasos ya no cuenta como avisada.
   return messages
-    .slice(-20, -1)
+    .slice(previas?.size ? 0 : -20, -1)
     .filter((message) => message.info.role === "assistant" && message.info.parentID === userID)
     .reduce((avisadas, message) => {
       const vigentes = avisadasVigentes(avisadas, message.parts)
       const previa = falloDelLote(message.parts) ? undefined : precisionDelLote(message.parts, vigentes)
       return previa ? vigentes.add(previa.clave) : vigentes
-    }, new Set<string>())
+    }, new Set(previas))
 }
 
 /** Copia para el modelo con una nota al final del resultado de una herramienta. Lo guardado no cambia. */
@@ -118,11 +123,12 @@ function conNota(messages: SessionV1.WithParts[], part: SessionV1.ToolPart, nota
 }
 
 /** Para un ayudante: solo la precisión de lo que editó. Las comprobaciones y el plan son de la conversación principal. */
-export function anotarPrecision(messages: SessionV1.WithParts[], userID: MessageID) {
+export function anotarPrecision(messages: SessionV1.WithParts[], userID: MessageID, previas?: ReadonlySet<string>) {
   const last = messages.at(-1)
   if (last?.info.role !== "assistant" || last.info.parentID !== userID || last.info.error) return messages
   if (!precisionDelLote(last.parts)) return messages
-  const precision = precisionDelLote(last.parts, avisadasVigentes(avisadasAntes(messages, userID), last.parts))
+  const avisadas = avisadasVigentes(avisadasAntes(messages, userID, previas), last.parts)
+  const precision = precisionDelLote(last.parts, avisadas)
   return precision
     ? conNota(messages, precision.part, textoParaElModelo(precision.part.tool, precision.aviso))
     : messages
@@ -194,9 +200,18 @@ export function todoProgress() {
   // Las mismas claves deciden aquí si el avance del plan cede y en `anotar` si el aviso de precisión sale.
   let avisadas: ReadonlySet<string> = new Set()
   let precision: string | undefined
+  const dadas = () => (precision ? new Set([...avisadas, precision]) : avisadas)
   return {
     get resultado() {
       return resultado
+    },
+    /** Claves de precisión ya avisadas, con la de la última petición. */
+    get avisadas() {
+      return dadas()
+    },
+    /** El aviso de esta clave salió fuera de `anotar`. */
+    avisada(clave: string) {
+      precision = clave
     },
     /** Anota el lote observado. Si el aviso no llegó a salir (por ejemplo, tras compactar), no cuenta como dado. */
     anotar(messages: SessionV1.WithParts[], userID: MessageID) {
@@ -207,7 +222,7 @@ export function todoProgress() {
     observe(parts: ReadonlyArray<SessionV1.Part>, todos: ReadonlyArray<Todo.Info>) {
       aviso = undefined
       resultado = undefined
-      avisadas = avisadasVigentes(precision ? new Set([...avisadas, precision]) : avisadas, parts)
+      avisadas = avisadasVigentes(dadas(), parts)
       precision = falloDelLote(parts) ? undefined : precisionDelLote(parts, avisadas)?.clave
       const tools = parts.filter(
         (part): part is SessionV1.ToolPart =>
@@ -269,6 +284,61 @@ export function todoProgress() {
       aviso = undefined
       steps = 0
       return text
+    },
+  }
+}
+
+/**
+ * Aviso de precisión de un lote que se compactó antes de que el modelo lo leyera. Vive en memoria dentro de una ejecución del
+ * bucle: ni detener el turno ni reanudarlo deja nada.
+ */
+export function avisoPendiente() {
+  // La última respuesta: ninguna petición posterior ha llegado al modelo con sus resultados.
+  let respuesta: { id: MessageID; avisadas?: ReadonlySet<string> } | undefined
+  let precision: { clave: string; aviso: string } | undefined
+  let dadas: ReadonlySet<string> = new Set()
+  return {
+    /** Claves que un ayudante ya recibió y que el resumen pudo ocultar. */
+    get dadas() {
+      return dadas
+    },
+    /** El modelo contestó: leyó lo anterior. `avisadas` son las claves de la conversación principal; un ayudante no las lleva. */
+    respondio(id: MessageID, avisadas?: ReadonlySet<string>) {
+      respuesta = { id, avisadas }
+      precision = undefined
+    },
+    /** Antes de resumir. Si la petición siguiente a otro resumen fue rechazada, lo que llevaba sigue pendiente. */
+    compactar(messages: readonly SessionV1.WithParts[]) {
+      const index = messages.findIndex((message) => message.info.id === respuesta?.id)
+      const lote = messages[index]
+      const avisadas = respuesta?.avisadas
+      respuesta = undefined
+      if (lote?.info.role !== "assistant" || lote.info.error) return
+      if (avisadas && falloDelLote(lote.parts)) return
+      const antes = avisadas ?? avisadasAntes(messages.slice(0, index + 1), lote.info.parentID, dadas)
+      const vigentes = avisadasVigentes(antes, lote.parts)
+      if (!avisadas) dadas = vigentes
+      const hallada = precisionDelLote(lote.parts, vigentes)
+      precision = hallada && { clave: hallada.clave, aviso: hallada.aviso }
+    },
+    /**
+     * Lo añade a la copia de la continuación. Lo guardado no cambia. No abre los archivos: un cambio hecho fuera de la sesión
+     * durante el resumen no se conoce, y por eso el texto es condicional.
+     */
+    entregar(messages: SessionV1.WithParts[], userID: MessageID) {
+      const last = messages.at(-1)
+      if (!precision || last?.info.id !== userID) return
+      dadas = new Set([...dadas, precision.clave])
+      const aviso = `Sobre la última edición antes del resumen, si la fórmula sigue en el archivo. ${textoParaElModelo("edit", precision.aviso)}`
+      const part: SessionV1.TextPart = {
+        id: PartID.ascending(),
+        messageID: userID,
+        sessionID: last.info.sessionID,
+        type: "text",
+        text: `<system-reminder>\n${aviso}\n</system-reminder>`,
+        synthetic: true,
+      }
+      return { clave: precision.clave, messages: [...messages.slice(0, -1), { ...last, parts: [...last.parts, part] }] }
     },
   }
 }

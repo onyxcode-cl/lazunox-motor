@@ -2435,6 +2435,7 @@ const layer = Layer.effect(
         let ultimo: MessageID | undefined
         // Acciones del asistente desde el último resumen cuando se pidió la compactación automática anterior de este bucle.
         let firmaCompactada: string | undefined
+        const avisoPendiente = SessionReminders.avisoPendiente()
         const sinProgreso = Effect.fn("SessionPrompt.sinProgreso")(function* (assistant: SessionV1.Assistant) {
           const recientes = yield* MessageV2.stream(sessionID, Continuidad.pedidoReal).pipe(
             Effect.provideService(Database.Service, database),
@@ -2542,6 +2543,7 @@ const layer = Layer.effect(
           }
 
           if (task?.type === "compaction") {
+            avisoPendiente.compactar(msgs)
             const result = yield* compaction.process({
               messages: msgs,
               // Puede haber llegado otra instrucción mientras se esperaba el resumen.
@@ -2816,12 +2818,20 @@ const layer = Layer.effect(
             if (!closeTodo && lastUser.format?.type !== "json_schema")
               yield* anotarComprobacion({ session, agent, lastUser, msgs, restantes: maxSteps - pasos + 1, leidos })
             const recordar = !closeTodo && !isLastStep && lastUser.format?.type !== "json_schema"
-            const history =
+            const esAyudante = SessionReminders.esAyudante(session, agent.name)
+            const anotados =
               recordar && trackTodo
                 ? todoProgress.anotar(msgs, lastUser.id)
-                : recordar && SessionReminders.esAyudante(session, agent.name)
-                  ? SessionReminders.anotarPrecision(msgs, lastUser.id)
+                : recordar && esAyudante
+                  ? SessionReminders.anotarPrecision(msgs, lastUser.id, avisoPendiente.dadas)
                   : msgs
+            // Solo en la continuación del mismo pedido. Con uno nuevo sin empezar, el aviso hablaría de otra cosa.
+            const entrega =
+              recordar && (trackTodo || esAyudante) && reanudado?.id === lastUser.id && !reanudado.pendiente
+                ? avisoPendiente.entregar(anotados, lastUser.id)
+                : undefined
+            if (entrega) todoProgress.avisada(entrega.clave)
+            const history = entrega?.messages ?? anotados
             const modelMsgs = yield* MessageV2.toModelMessagesEffect(history, model)
             // Lazunox (Q1.1): mientras haya conectores MCP conectando, nota efímera al final (no se guarda ni toca el sistema fijo: la caché del inicio se conserva).
             // Solo se nombran los conectores cuyas herramientas el agente podría ver: misma comprobación que oculta las herramientas MCP
@@ -2872,6 +2882,17 @@ const layer = Layer.effect(
                   ? "required"
                   : isLastStep && ultimoPasoSinHerramientas() ? "none" : undefined,
             })
+
+            // Una petición rechazada por su tamaño no llegó al modelo: lo que llevaba sigue pendiente. Si el corte llega con la
+            // respuesta empezada, sí la leyó, y lo que ejecutó pasa a ser el último lote.
+            const contesto =
+              result !== "compact" ||
+              handle.message.finish !== undefined ||
+              (yield* MessageV2.parts(handle.message.id).pipe(Effect.provideService(Database.Service, database))).some(
+                (part) => part.type === "tool" || part.type === "text" || part.type === "reasoning",
+              )
+            if (contesto)
+              avisoPendiente.respondio(handle.message.id, trackTodo ? todoProgress.avisadas : undefined)
 
             // Un fallo en la última comprobación se comunica sin volver a pedir el cierre al modelo.
             if (closeTodo) {
