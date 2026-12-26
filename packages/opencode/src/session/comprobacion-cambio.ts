@@ -131,6 +131,10 @@ const soloLee = (orden: string) =>
   OrdenShell.segmentos(orden).every(
     (s) => LEE.test(s.texto) && !/>/.test(s.texto.replace(/\d?>&\d|\d?>>?\s*\/dev\/null/g, "")),
   )
+/** Se cargan solos y pueden cambiar qué módulo importa una prueba de Python. */
+const PREPARA = /^(?:conftest\.py|(?:site|user)customize\.py|pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml)$/
+/** La propia prueba puede poner otra cosa en lugar del módulo. */
+const SUPLE = /\bsys\s*\.\s*(?:modules|path)\b|\bimportlib\b|\bmonkeypatch\b|\bpatch\b|\bmock\b/
 const escapar = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 const nombra = (texto: string, nombre: string) =>
   new RegExp(`(?<![\\p{L}\\p{N}_])${escapar(nombre)}(?![\\p{L}\\p{N}_])`, "u").test(texto)
@@ -322,6 +326,32 @@ export function resumir(
       }, [])
       .join("\n")
 
+  const tocados = [
+    ...new Set(
+      [
+        ...ediciones.map((e) => e.archivo),
+        ...pasos.flatMap(({ parts }) => parts.flatMap((p) => (p.type === "patch" ? p.files : []))),
+      ].map((a) => path.normalize(a)),
+    ),
+  ]
+  /** El pedido escribió algo que Python podría cargar en lugar de un módulo cambiado que está bajo `cwd`. */
+  const suplantable = (cwd: string) =>
+    tocados.some((archivo) => {
+      const nombre = path.basename(archivo)
+      if (PREPARA.test(nombre)) return true
+      if (/^test_.*\.py$|_test\.py$/.test(nombre)) return false
+      const tramos = (ruta: string) =>
+        path
+          .relative(cwd, ruta)
+          .replace(/\.\w+$/, "")
+          .split(path.sep)
+      const suyos = tramos(archivo)
+      return cambiados.some(([ruta]) => {
+        const [paquete] = tramos(ruta)
+        return suyos[0] !== paquete && suyos.includes(paquete!)
+      })
+    })
+
   const evaluar = (segmento: OrdenShell.Segmento, previos: string[], c: Corrida) => {
     const texto = normal(segmento.texto)
     const cwd = ProgramaComprobacion.carpetaEfectiva(c.carpeta, previos)
@@ -357,8 +387,16 @@ export function resumir(
     const usados = elegidos.filter(
       (a) => c.exit !== 0 || PruebasElegidas.todas(nombradas, escrito(a, c.inicio), a, cwd, python),
     )
-    const desde = python && corredor && /^\S+\s+-m\s/.test(texto) ? cwd : undefined
-    const programa = (codigo: string, base: string): ProgramaComprobacion.Programa => ({ codigo, base, python, desde })
+    const desde =
+      python && corredor && /^\S+\s+-m\s/.test(texto) && !/\bPYTHONSAFEPATH\b/.test(c.orden) && !suplantable(cwd)
+        ? cwd
+        : undefined
+    const programa = (codigo: string, base: string): ProgramaComprobacion.Programa => ({
+      codigo,
+      base,
+      python,
+      desde: SUPLE.test(codigo) ? undefined : desde,
+    })
     const enOrden = usados.length || corredor ? undefined : ProgramaComprobacion.enLinea(texto)
     // El guion puede haberse escrito en la misma orden, con un documento en línea.
     const guion = palabras.slice(directo ? 0 : 1).find((w) => /\.\w+$/.test(w) && !w.startsWith("-"))

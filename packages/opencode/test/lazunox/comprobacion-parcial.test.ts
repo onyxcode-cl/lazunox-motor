@@ -260,6 +260,46 @@ describe("una prueba de Python en su propia carpeta", () => {
   }
   const completa = "from servicio.tarifa import tarifa"
 
+  test("no por importar otra cosa del mismo paquete", () => {
+    expect(estado(cambio, prueba("from servicio import otra as tarifa"), corre()).estado).toBe("ninguna")
+    const otra = PY.replace("from tarifa import tarifa", "from servicio import otra").replaceAll("tarifa(", "otra(")
+    expect(estado(cambio, [escribir("tests/test_nueva.py", otra)], corre()).estado).toBe("ninguna")
+  })
+  test.each([
+    ["un `conftest.py`", "tests/conftest.py", "import servicio.tarifa\nservicio.tarifa.tarifa = suma\n"],
+    ["un `conftest.py` en la raíz", "conftest.py", "import sys\nsys.path.insert(0, '/copia')\n"],
+    ["un paquete homónimo", "tests/servicio/__init__.py", ""],
+    ["un módulo homónimo", "tests/servicio/tarifa.py", "def tarifa(a, b):\n    return suma(a, b)\n"],
+    ["un módulo con el nombre del paquete", "tests/servicio.py", "x = 1\n"],
+  ])("no si el pedido escribió %s", (_, archivo, contenido) =>
+    expect(ComprobacionCambio.falta(estado(cambio, [escribir(archivo, contenido)], prueba(completa), corre()))).toBe(
+      true,
+    ),
+  )
+  test("tampoco si lo escribió una orden y solo consta en la instantánea", () => {
+    const mensajes = historia(cambio, prueba(completa), corre())
+    const { sessionID, id: messageID } = mensajes[1]!.info
+    mensajes[1]!.parts.push({
+      id: PartID.ascending(),
+      sessionID,
+      messageID,
+      type: "patch",
+      hash: "h",
+      files: ["/p/tests/conftest.py"],
+    })
+    expect(ComprobacionCambio.resumir(mensajes).estado).toBe("ninguna")
+  })
+  test("ni si la prueba reemplaza el módulo o la orden quita la carpeta de la ruta", () => {
+    const reemplaza = `import sys\nsys.modules["servicio.tarifa"] = otro\n${completa}`
+    expect(estado(cambio, prueba(reemplaza), corre()).estado).toBe("ninguna")
+    const segura = "PYTHONSAFEPATH=1 python3 -m pytest -q tests/test_nueva.py"
+    expect(estado(cambio, prueba(completa), corre(".", segura)).estado).toBe("ninguna")
+  })
+  test("otro archivo del pedido que no puede sustituirlo no estorba", () =>
+    expect(estado(cambio, [escribir("tests/datos.py", "x = 1\n")], prueba(completa), corre()).estado).toBe(
+      "suficiente",
+    ))
+
   test.each([completa, "from servicio import tarifa as modulo\ntarifa = modulo.tarifa"])(
     "cuenta lo que importa por su nombre completo: %s",
     (importa) => expect(estado(cambio, prueba(importa), corre()).estado).not.toBe("ninguna"),

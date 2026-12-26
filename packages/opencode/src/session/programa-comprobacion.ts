@@ -206,10 +206,8 @@ function destino(e: Enlace, p: Programa, cambiados: readonly Cambiado[]): Cambia
       mismo.find(
         (c) =>
           dentro(p.base, c.ruta) ||
-          // El nombre completo, desde esa carpeta, es justo el archivo cambiado y no otro que acabe igual.
-          (p.desde !== undefined &&
-            !e.origen.startsWith(".") &&
-            [sinExtension(c.ruta), path.dirname(c.ruta)].includes(path.join(p.desde, partes))) ||
+          // El nombre completo, desde esa carpeta, es justo el archivo cambiado: ni otro que acabe igual ni su paquete.
+          (p.desde !== undefined && !e.origen.startsWith(".") && sinExtension(c.ruta) === path.join(p.desde, partes)) ||
           (/\bsys\.path\b/.test(p.codigo) && p.codigo.includes(path.dirname(c.ruta))),
       ) ?? "copia"
     )
