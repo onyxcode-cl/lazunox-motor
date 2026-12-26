@@ -138,6 +138,8 @@ const layer = Layer.effect(
       // Pre-capture snapshot before the LLM stream starts. The AI SDK
       // may execute tools internally before emitting start-step events,
       // so capturing inside the event handler can be too late.
+      // Los trabajos en segundo plano usan hora física. La fecha lógica del mensaje puede quedar por delante.
+      const inicio = Date.now()
       const initialSnapshot = yield* snapshot.track()
       const ctx: ProcessorContext = {
         assistantMessage: input.assistantMessage,
@@ -835,7 +837,7 @@ const layer = Layer.effect(
 
       // Lazunox: lo que siga en segundo plano (o acabara durante el paso) sí puede haber cambiado archivos mientras se esperaba.
       const enSegundoPlano = Effect.fnUntraced(function* () {
-        const desde = ctx.assistantMessage.time.created
+        const desde = Math.min(ctx.assistantMessage.time.created, inicio)
         if (ShellBackground.all().some((job) => job.running || (job.finishedAt ?? 0) >= desde)) return true
         return (yield* background.list()).some((job) => job.status === "running" || (job.completed_at ?? 0) >= desde)
       })
@@ -889,7 +891,7 @@ const layer = Layer.effect(
           })
         }
         ctx.toolcalls = {}
-        ctx.assistantMessage.time.completed = Date.now()
+        ctx.assistantMessage.time.completed = Math.max(Date.now(), ctx.assistantMessage.time.created)
         yield* guardar()
 
         // Lazunox: lo último, con todo lo recibido ya guardado. Comparar la carpeta lanza varios procesos de git y Detener los espera; con el

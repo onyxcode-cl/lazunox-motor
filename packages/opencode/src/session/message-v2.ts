@@ -670,6 +670,23 @@ export const mensajesConRespaldo = Effect.fnUntraced(function* (
   ]
 })
 
+/** Solo la última fecha del índice de esta sesión, sin cargar mensajes, adjuntos ni salidas. */
+export const ultimaFecha = Effect.fnUntraced(function* (db: Database.Interface["db"], sessionID: SessionID) {
+  const fila = yield* db
+    .select({ creada: MessageTable.time_created })
+    .from(MessageTable)
+    .where(eq(MessageTable.session_id, sessionID))
+    .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  return fila?.creada ?? 0
+})
+
+/** El orden persistido manda aunque el reloj retroceda. Una respuesta anterior que quedara como la última
+ * impediría cerrar el turno y provocaría otra petición al proveedor por la misma respuesta. */
+export const despuesDe = (fecha: number) => Math.max(Date.now(), fecha + 1)
+
 export const page = Effect.fn("MessageV2.page")(function* (input: {
   sessionID: SessionID
   limit: number

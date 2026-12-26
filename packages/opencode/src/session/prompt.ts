@@ -515,6 +515,7 @@ const layer = Layer.effect(
       sessionID: SessionID
       session: Session.Info
       msgs: SessionV1.WithParts[]
+      ultimaFecha: number
     }) {
       const { task, model, lastUser, sessionID, session, msgs } = input
       const ctx = yield* InstanceState.context
@@ -535,7 +536,7 @@ const layer = Layer.effect(
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         modelID: taskModel.id,
         providerID: taskModel.providerID,
-        time: { created: Date.now() },
+        time: { created: MessageV2.despuesDe(input.ultimaFecha) },
       })
       let part: SessionV1.ToolPart = yield* sessions.updatePart({
         id: PartID.ascending(),
@@ -621,7 +622,7 @@ const layer = Layer.effect(
             Effect.gen(function* () {
               taskAbort.abort()
               assistantMessage.finish = "tool-calls"
-              assistantMessage.time.completed = Date.now()
+              assistantMessage.time.completed = Math.max(Date.now(), assistantMessage.time.created)
               yield* sessions.updateMessage(assistantMessage)
               if (part.state.status === "running") {
                 yield* sessions.updatePart({
@@ -653,7 +654,7 @@ const layer = Layer.effect(
       )
 
       assistantMessage.finish = "tool-calls"
-      assistantMessage.time.completed = Date.now()
+      assistantMessage.time.completed = Math.max(Date.now(), assistantMessage.time.created)
       yield* sessions.updateMessage(assistantMessage)
 
       if (result && part.state.status === "running") {
@@ -693,7 +694,7 @@ const layer = Layer.effect(
         id: MessageID.ascending(),
         sessionID,
         role: "user",
-        time: { created: Date.now() },
+        time: { created: MessageV2.despuesDe(assistantMessage.time.created) },
         agent: lastUser.agent,
         model: lastUser.model,
       }
@@ -756,7 +757,7 @@ const layer = Layer.effect(
               sessionID: input.sessionID,
               time: {
                 created: Math.max(
-                  Date.now(),
+                  MessageV2.despuesDe(yield* MessageV2.ultimaFecha(db, input.sessionID)),
                   yield* Parada.siguiente(db, input.sessionID, enCurso.porAnotar(input.sessionID)),
                 ),
               },
@@ -784,7 +785,7 @@ const layer = Layer.effect(
               agent: input.agent,
               cost: 0,
               path: { cwd: ctx.directory, root: ctx.worktree },
-              time: { created: Date.now() },
+              time: { created: MessageV2.despuesDe(userMsg.time.created) },
               role: "assistant",
               tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
               modelID: model.modelID,
@@ -827,7 +828,7 @@ const layer = Layer.effect(
                 : ""
               const completed = Date.now()
               if (!msg.time.completed) {
-                msg.time.completed = completed
+                msg.time.completed = Math.max(completed, msg.time.created)
                 yield* sessions.updateMessage(msg)
               }
               if (part.state.status === "running") {
@@ -1419,17 +1420,13 @@ const layer = Layer.effect(
               cambiados.push(...(yield* detenidos.deshacerRetomados(input.sessionID)))
               // Lo que se detuvo antes de escribir este deja de ser una orden antes de que el modelo lea los dos juntos.
               cambiados.push(...(yield* aplicarParadas(input.sessionID)))
-              const ultimo = (yield* MessageV2.page({ sessionID: input.sessionID, limit: 1, partType: "compaction" }).pipe(
-                Effect.provideService(Database.Service, database),
-                Effect.orDie,
-              )).items[0]
+              const ultima = yield* MessageV2.ultimaFecha(db, input.sessionID)
               const guardado: SessionV1.User = {
                 ...info,
                 time: {
                   ...info.time,
                   created: Math.max(
-                    Date.now(),
-                    (ultimo?.info.time.created ?? 0) + 1,
+                    MessageV2.despuesDe(ultima),
                     yield* Parada.siguiente(db, input.sessionID, enCurso.porAnotar(input.sessionID)),
                   ),
                 },
@@ -1690,11 +1687,7 @@ const layer = Layer.effect(
         const anterior = previo?.info.role === "user" ? previo.info : undefined
         const agente = input.agent ?? anterior?.agent ?? (yield* agents.defaultInfo()).name
         const modelo: SessionV1.User["model"] = input.model ?? anterior?.model ?? (yield* currentModel(sessionID))
-        const ultimo = (yield* MessageV2.page({ sessionID, limit: 1 }).pipe(
-          Effect.provideService(Database.Service, database),
-          Effect.orDie,
-        )).items[0]?.info.time.created
-        const ahora = Date.now()
+        const ultimo = yield* MessageV2.ultimaFecha(db, sessionID)
         const info: SessionV1.User = {
           ...Continuidad.contrato(anterior),
           format: undefined,
@@ -1706,8 +1699,8 @@ const layer = Layer.effect(
           // La nota va pegada a lo último que hay: un pedido que se esté preparando tiene que quedar detrás de ella.
           time: {
             created: nota
-              ? Math.max(ultimo ?? 0, ahora - 1)
-              : Math.max(ahora, (ultimo ?? 0) + 1, yield* Parada.siguiente(db, sessionID, enCurso.porAnotar(sessionID))),
+              ? Math.max(ultimo, Date.now() - 1)
+              : Math.max(MessageV2.despuesDe(ultimo), yield* Parada.siguiente(db, sessionID, enCurso.porAnotar(sessionID))),
           },
           agent: agente,
           model: {
@@ -1798,6 +1791,7 @@ const layer = Layer.effect(
     const mensajeSintetico = Effect.fn("SessionPrompt.mensajeSintetico")(function* (
       sessionID: SessionID,
       lastUser: SessionV1.User,
+      asistente: SessionV1.Assistant,
       text: string,
       metadata: Record<string, unknown>,
     ) {
@@ -1806,7 +1800,7 @@ const layer = Layer.effect(
         id: MessageID.ascending(),
         role: "user",
         sessionID,
-        time: { created: Date.now() },
+        time: { created: MessageV2.despuesDe(asistente.time.created) },
         agent: lastUser.agent,
         model: lastUser.model,
         ...Continuidad.contrato(lastUser),
@@ -2220,7 +2214,7 @@ const layer = Layer.effect(
       // Insistir es seguir con el mismo pedido: los pasos ya dados cuentan. Con otro pedido delante se atiende ese, desde cero.
       const insistir = Effect.fnUntraced(function* (texto: string, marca: string) {
         const acumula = yield* esUltimoPedido(lastUser)
-        if (acumula) yield* mensajeSintetico(sessionID, lastUser, texto, { [marca]: "aviso" })
+        if (acumula) yield* mensajeSintetico(sessionID, lastUser, asistente, texto, { [marca]: "aviso" })
         return { seguir: true, detener: false, ganchos, acumula }
       })
       const inicio = intentos.findLast((m) => m.info.role === "user")
@@ -2358,6 +2352,7 @@ const layer = Layer.effect(
             yield* mensajeSintetico(
               sessionID,
               lastUser,
+              asistente,
               Objetivo.plantillaContinuacion({ info: obj, verificacion, veredicto }) +
                 (pendiente ? "\n" + pendiente : ""),
               { lazunox_objetivo: "continuar" },
@@ -2381,7 +2376,7 @@ const layer = Layer.effect(
       const aviso = propio && cierre.assistant.finish === "stop" ? yield* comprobar : undefined
       if (aviso) {
         // Mirar las instantáneas tarda.
-        if (yield* esUltimoPedido(lastUser)) yield* mensajeSintetico(sessionID, lastUser, aviso.texto, aviso.metadata)
+        if (yield* esUltimoPedido(lastUser)) yield* mensajeSintetico(sessionID, lastUser, asistente, aviso.texto, aviso.metadata)
         return { seguir: true, ganchos }
       }
       if (ganchos >= MAX_CONTINUACIONES_GANCHO) return { seguir: false }
@@ -2392,7 +2387,7 @@ const layer = Layer.effect(
       )
       const razon = typeof salida.continuar === "string" ? salida.continuar.trim().slice(0, MAX_RAZON_GANCHO) : ""
       if (!razon) return { seguir: false }
-      yield* mensajeSintetico(sessionID, lastUser, razon, { lazunox_stop: "continuar" })
+      yield* mensajeSintetico(sessionID, lastUser, asistente, razon, { lazunox_stop: "continuar" })
       return { seguir: true, ganchos: ganchos + 1 }
     })
 
@@ -2483,6 +2478,8 @@ const layer = Layer.effect(
           }
 
           const { user: lastUser, assistant: anterior, finished: lastFinished, tasks } = paso
+          // No releer la base en cada paso. El historial compacto puede empezar por el resumen más reciente.
+          const ultimaFecha = Math.max(lastUser.time.created, anterior?.time.created ?? 0)
           const acciones = CierreTurno.sinHuecos(msgs)
           const atasco = Bucles.atascado(acciones)
             ? Bucles.ERROR_ATASCADO
@@ -2528,7 +2525,7 @@ const layer = Layer.effect(
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
-            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
+            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs, ultimaFecha })
             continue
           }
 
@@ -2664,7 +2661,7 @@ const layer = Layer.effect(
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
             modelID: model.id,
             providerID: model.providerID,
-            time: { created: Date.now() },
+            time: { created: MessageV2.despuesDe(ultimaFecha) },
             sessionID,
           }
           yield* sessions.updateMessage(msg)
@@ -2676,7 +2673,7 @@ const layer = Layer.effect(
               providerID: msg.providerID,
               aborted: true,
             })
-            msg.time.completed = Date.now()
+            msg.time.completed = Math.max(Date.now(), msg.time.created)
             yield* sessions.updateMessage(msg)
           })
 

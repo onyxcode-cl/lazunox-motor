@@ -851,6 +851,8 @@ const layer = Layer.effect(
         throw new Error(`Compaction parent must be a user message: ${input.parentID}`)
       }
       const userMessage = parent.info
+      // Los resúmenes y sus reintentos se ordenan dentro de esta sesión. El historial puede estar reordenado.
+      let ultimaFecha = input.messages.reduce((hora, m) => Math.max(hora, m.info.time.created), userMessage.time.created)
       const limite = SoloGratis.activo(input.messages, userMessage.id)
       // Un resumen que falló o se cortó queda pendiente y se hace antes del pedido siguiente. Entonces mandan el modelo y el límite de ese
       // pedido: con los del marcador cobraría a quien ya volvió a «solo gratis», o detendría cada envío aunque se elija otro modelo.
@@ -1035,7 +1037,7 @@ const layer = Layer.effect(
       // va antes que él: la corrección posterior sigue siendo lo último que lee el modelo.
       const reenviar = Effect.fnUntraced(function* (pedido: NonNullable<typeof replay>) {
         // Se fijan antes de mirar: lo que la persona escriba desde aquí queda detrás aunque la lectura no llegue a verlo.
-        const propio = { id: MessageID.ascending(), created: Date.now() }
+        const propio = { id: MessageID.ascending(), created: MessageV2.despuesDe(ultimaFecha) }
         const ids = yield* posteriores()
         if (!ids) return
         let hayNuevos = false
@@ -1186,6 +1188,7 @@ const layer = Layer.effect(
       yield* pausa.esperar
       // Lazunox (resumen vacío): el reintento puede pedir otra variante de razonamiento (la mínima que admita el modelo).
       const user = { ...userMessage, model: variante === undefined ? eleccion : { ...eleccion, variant: variante } }
+      ultimaFecha = MessageV2.despuesDe(ultimaFecha)
       const msg: SessionV1.Assistant = {
         id: MessageID.ascending(),
         role: "assistant",
@@ -1208,9 +1211,7 @@ const layer = Layer.effect(
         },
         modelID: model.id,
         providerID: model.providerID,
-        time: {
-          created: Date.now(),
-        },
+        time: { created: ultimaFecha },
       }
       yield* session.updateMessage(msg)
       const processor = yield* processors.create({
@@ -1399,7 +1400,7 @@ const layer = Layer.effect(
         if (!replay && !enviar) {
           const info = yield* provider.getProvider(userMessage.model.providerID)
           // Como en `reenviar`: la continuación nunca queda detrás de un pedido que llegó después de mirar.
-          const propio = { id: MessageID.ascending(), created: Date.now() }
+          const propio = { id: MessageID.ascending(), created: MessageV2.despuesDe(ultimaFecha) }
           if (
             (yield* plugin.trigger(
               "experimental.compaction.autocontinue",
@@ -1525,7 +1526,7 @@ const layer = Layer.effect(
         model: input.model,
         sessionID: input.sessionID,
         agent: input.agent,
-        time: { created: Date.now() },
+        time: { created: MessageV2.despuesDe(yield* MessageV2.ultimaFecha(database.db, input.sessionID)) },
       })
       yield* session.updatePart({
         id: PartID.ascending(),
