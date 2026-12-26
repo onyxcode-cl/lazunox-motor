@@ -30,6 +30,7 @@ import {
   esFuncion,
   esGrupo,
   junto,
+  lados,
   leer,
   literal,
   llano,
@@ -134,14 +135,18 @@ const inerte = (i: Instruccion) => {
   )
 }
 
-/** `nuevo` hace todo lo que hacía `viejo`, y quizá más. */
-export function contiene(nuevo: Texto, viejo: Texto): boolean {
+/** `nuevo` hace todo lo que hacía `viejo`, y quizá más. `admite` deja pasar una diferencia concreta: quien la da responde de lo que significa. */
+export function contiene(
+  nuevo: Texto,
+  viejo: Texto,
+  admite?: (nuevo: readonly Nodo[], viejo: readonly Nodo[]) => boolean,
+): boolean {
   if (nuevo.python !== viejo.python || Math.max(nuevo.codigo.length, viejo.codigo.length) > MAX_CODIGO) return false
   const [ahora, previo] = [leer(nuevo), leer(viejo)]
   if (!ahora || !previo?.hechas.length || !previo.carga.isSubsetOf(ahora.carga)) return false
   const l = lector(previo.hechas, viejo.python)
   // Lo que falló al azar puede no volver a salir.
-  if (l.azar) return false
+  if (l.azar || (admite && l.conEstado)) return false
   /** Sin añadir nada que pueda llegar antes a un objeto por el que pasan varias llamadas. */
   let estricto = l.conEstado
   const conocidos = new Set(l.texto.split(" ").filter((p) => NOMBRE.test(p)))
@@ -252,6 +257,7 @@ export function contiene(nuevo: Texto, viejo: Texto): boolean {
   }
 
   const nodos = (n: readonly Nodo[], v: readonly Nodo[]): boolean => {
+    if (admite?.(n, v)) return true
     if (v[0] === "for" && n[0] === "for") {
       if (nuevo.python) {
         const [a, b] = [n, v].map((x) => ({ en: x.indexOf("in"), fin: x.indexOf(":") }))
@@ -388,7 +394,6 @@ export interface Funcion {
   local: string
   propio: string
 }
-const IGUALA = /^(?:equal|strictEqual|deepEqual|deepStrictEqual)$/
 
 interface Pruebas {
   halladas: Prueba[]
@@ -505,35 +510,6 @@ function pruebas(programa: Texto, funciones: readonly Funcion[], exige: boolean)
         ? giros(desde, tope, signo === "<=", cuanto)
         : undefined
     return { nombre, valores, dentro, sinFin: desde !== undefined && tope !== undefined && cuanto !== undefined }
-  }
-  /** Los dos lados de una comparación exacta. */
-  const lados = (n: readonly Nodo[]): (readonly Nodo[])[] | undefined => {
-    const ultimo = n.at(-1)
-    if (n[0] === "assert" && programa.python) {
-      const c = trozos(n.slice(1))[0] ?? []
-      const signo = c.indexOf("==")
-      return signo > 0 && !c.some((x) => /^(?:or|and|not|if)$/.test(String(x)))
-        ? [c.slice(0, signo), c.slice(signo + 1)]
-        : undefined
-    }
-    if (n[0] === "assert" && n.length === 4 && IGUALA.test(String(n[2])) && esGrupo(ultimo, "("))
-      return trozos(ultimo.nodos).slice(0, 2)
-    if (n[0] === "assert" && n.length === 2 && esGrupo(ultimo, "(")) {
-      const c = trozos(ultimo.nodos)[0] ?? []
-      const signo = c.indexOf("===")
-      return signo > 0 && !c.some((x) => /^(?:\|\||&&|\?)$/.test(String(x)))
-        ? [c.slice(0, signo), c.slice(signo + 1)]
-        : undefined
-    }
-    const [e, dado] = [n[0], n[1]]
-    if (
-      e === "expect" &&
-      n.length === 5 &&
-      /^(?:toBe|toEqual|toStrictEqual)$/.test(String(n[3])) &&
-      esGrupo(dado, "(") &&
-      esGrupo(ultimo, "(")
-    )
-      return [dado.nodos, ultimo.nodos]
   }
   const llamada = (
     n: readonly Nodo[],
@@ -832,7 +808,7 @@ function pruebas(programa: Texto, funciones: readonly Funcion[], exige: boolean)
         duda = true
         return
       }
-      const par = lados(i.nodos)
+      const par = lados(i.nodos, programa.python)
       if (par?.length === 2) {
         const [a, b] = par
         const vistas = [a!, b!].map((x) => {

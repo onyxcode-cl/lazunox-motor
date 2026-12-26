@@ -290,3 +290,34 @@ export const cuerpoDe = (i: Instruccion, python: boolean) => {
   cuerpos.set(i, suyas)
   return suyas
 }
+
+const IGUALA = /^(?:equal|strictEqual|deepEqual|deepStrictEqual)$/
+/** Los dos lados de una comparación exacta. */
+export function lados(n: readonly Nodo[], python: boolean): (readonly Nodo[])[] | undefined {
+  const ultimo = n.at(-1)
+  if (n[0] === "assert" && python) {
+    const c = trozos(n.slice(1))[0] ?? []
+    const signo = c.indexOf("==")
+    return signo > 0 && !c.some((x) => /^(?:or|and|not|if)$/.test(String(x)))
+      ? [c.slice(0, signo), c.slice(signo + 1)]
+      : undefined
+  }
+  if (n[0] === "assert" && n.length === 4 && IGUALA.test(String(n[2])) && esGrupo(ultimo, "("))
+    return trozos(ultimo.nodos).slice(0, 2)
+  if (n[0] === "assert" && n.length === 2 && esGrupo(ultimo, "(")) {
+    const c = trozos(ultimo.nodos)[0] ?? []
+    const signo = c.indexOf("===")
+    return signo > 0 && !c.some((x) => /^(?:\|\||&&|\?)$/.test(String(x)))
+      ? [c.slice(0, signo), c.slice(signo + 1)]
+      : undefined
+  }
+  const [e, dado] = [n[0], n[1]]
+  if (
+    e === "expect" &&
+    n.length === 5 &&
+    /^(?:toBe|toEqual|toStrictEqual)$/.test(String(n[3])) &&
+    esGrupo(dado, "(") &&
+    esGrupo(ultimo, "(")
+  )
+    return [dado.nodos, ultimo.nodos]
+}
