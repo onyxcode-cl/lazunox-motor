@@ -2803,9 +2803,10 @@ const layer = Layer.effect(
             const system = SystemPrompt.assemble({ env, instructions, mcp: mcpInstructions, skills })
             const format = lastUser.format ?? { type: "text" as const }
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
-            else if (!session.parentID && !closeTodo && ["chat", "build", "tasks"].includes(agent.name))
+            // La regla de formato es común a los modos principales. Cambiar entre plan y edición conserva el prefijo.
+            else if (!session.parentID && !closeTodo && ["chat", "build", "plan", "tasks"].includes(agent.name))
               system.push(
-                "Respect the user's requested output format. If asked for just a value, return only that value, without labels, Markdown or explanation. Never guess an unverified result.",
+                "Respect the user's requested output format for final answers. Required tool calls and approvals take precedence. If asked for just a value, return only that value, without labels, Markdown or explanation. Never guess an unverified result.",
               )
             const result = yield* handle.process({
               user: lastUser,

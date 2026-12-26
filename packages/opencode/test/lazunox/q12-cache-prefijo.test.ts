@@ -627,7 +627,13 @@ it.instance("Q12 (c) cambio de agente a mitad de conversación", () =>
     yield* turno(chat.id, "segundo", "plan")
     yield* llm.text("tres")
     yield* turno(chat.id, "tercero", "build")
-    const filas = reportar("c-cambio-agente", yield* llm.hits)
+    const hits = yield* llm.hits
+    const filas = reportar("c-cambio-agente", hits)
+    expect(filas).toHaveLength(2)
+    for (const hit of hits) {
+      const body = hit.body as Cuerpo
+      if (body.tools?.length) expect(JSON.stringify(unica(body))).toContain("Respect the user's requested output format")
+    }
     // El sistema no cambia con el agente; sí cambia la herramienta `task` (lista de agentes) y el aviso del modo (inevitable hoy).
     for (const f of filas) expect(f.sistema).toBe("igual")
   }),
