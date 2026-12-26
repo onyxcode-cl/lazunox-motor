@@ -53,16 +53,19 @@ function leer(texto: string) {
 }
 
 const modos = { floor: Math.floor, ceil: Math.ceil, round: Math.round, trunc: Math.trunc }
-function ejemplo(linea: string) {
-  if (linea.length > 220 || !linea.includes("Math.")) return
-  const m =
-    /^\s*(?:return\s+|(?:const|let|var)\s+[\w$]+\s*=\s*|[\w$]+\s*=>\s*)Math\.(floor|ceil|round|trunc)\(([^;]+)\);?\s*$/.exec(
-      linea,
-    )
+const formula =
+  /^\s*(?:return\s+|(?:const|let|var)\s+[\w$]+\s*=\s*|[\w$]+\s*=>\s*)Math\.(floor|ceil|round|trunc)\(([^;]+)\);?\s*$/
+
+function leerLinea(linea: string) {
+  if (linea.length > 220) return
+  const m = formula.exec(linea)
   if (!m || !/[./]/.test(m[2]!)) return
-  const modo = m[1] as keyof typeof modos
   const expr = leer(m[2]!)
-  if (!expr) return
+  return expr && { ...expr, modo: m[1] as keyof typeof modos }
+}
+
+function ejemplo(expr: NonNullable<ReturnType<typeof leerLinea>>) {
+  const modo = expr.modo
   for (const x of expr.variables ? expr.muestras : [0]) {
     for (const y of expr.variables === 2 ? expr.muestras : [0]) {
       const { real, n, d } = expr.evaluar(x, y)
@@ -102,12 +105,45 @@ function ejemplo(linea: string) {
   }
 }
 
-/** Solo lee texto de cambios locales completados. Una observación por lote, nunca una orden. */
-export function precisionDelLote(parts: readonly SessionV1.Part[]) {
-  const vistos = new Set<string>()
+/**
+ * Fórmulas que el cambio agrega y las que quita. Una línea movida o con otra sangría no es nueva.
+ * Si no se sabe qué es código (hay plantillas o comentarios de bloque), no hay nuevas.
+ */
+function leerCambio(texto: string, diff: boolean) {
+  const nuevas = new Set<string>()
+  const puestas = new Set<string>()
+  const quitadas = new Set<string>()
+  const dudoso = /\/\*|\*\/|`/.test(texto)
+  for (const bruta of texto.split("\n")) {
+    if (diff && !/^[-+ ]/.test(bruta)) continue
+    const linea = diff ? bruta.slice(1) : bruta
+    const conFormula = linea.includes("Math.")
+    if (diff && bruta.startsWith("-")) {
+      if (conFormula) quitadas.add(linea.trim())
+      continue
+    }
+    const agregada = conFormula && (!diff || bruta.startsWith("+"))
+    if (agregada) puestas.add(linea.trim())
+    if (agregada) nuevas.add(linea.trim())
+  }
+  return {
+    nuevas: dudoso ? [] : [...nuevas].filter((linea) => !quitadas.has(linea)),
+    quitadas: [...quitadas].filter((linea) => !puestas.has(linea)),
+  }
+}
+
+/**
+ * Solo lee texto de cambios locales completados. Una observación por lote, nunca una orden.
+ * `clave` es el archivo y la línea de la fórmula: sirve para no repetir un aviso y nunca llega al modelo.
+ */
+export function precisionDelLote(parts: readonly SessionV1.Part[], avisadas?: ReadonlySet<string>) {
+  // Del último cambio al primero: por archivo, las líneas que un cambio posterior quitó, o true si lo reemplazó.
+  const posteriores = new Map<string, Set<string> | true>()
+  const halladas = new Map<string, { part: SessionV1.ToolPart; aviso: string }>()
   let presupuesto = 32768
-  let intentos = 4
-  for (let i = parts.length - 1; i >= Math.max(0, parts.length - 12); i--) {
+  let intentos = 12
+  let cambios = 12
+  for (let i = parts.length - 1; i >= 0 && cambios > 0; i--) {
     const part = parts[i]!
     if (
       part.type !== "tool" ||
@@ -121,30 +157,39 @@ export function precisionDelLote(parts: readonly SessionV1.Part[]) {
     const archivos =
       part.tool === "apply_patch" && Array.isArray(metadata.files)
         ? metadata.files.slice(0, 8)
-        : part.tool === "edit" || part.tool === "write"
-          ? [{ filePath: input.filePath, patch: part.tool === "edit" ? metadata.diff : input.content }]
-          : []
+        : part.tool === "edit"
+          ? [{ filePath: metadata.filediff?.file ?? input.filePath, patch: metadata.diff }]
+          : part.tool === "write"
+            ? [{ filePath: metadata.filepath ?? input.filePath, patch: input.content }]
+            : []
+    if (archivos.length) cambios--
     for (const archivo of archivos) {
-      if (
-        typeof archivo?.filePath !== "string" ||
-        !/\.[cm]?[jt]sx?$/i.test(archivo.filePath) ||
-        typeof archivo.patch !== "string"
-      )
-        continue
-      if (vistos.has(archivo.filePath)) continue
-      vistos.add(archivo.filePath)
-      if (archivo.patch.length > presupuesto) return
-      const texto = archivo.patch
+      const ruta = archivo?.movePath ?? archivo?.filePath
+      if (typeof ruta !== "string" || !/\.[cm]?[jt]sx?$/i.test(ruta) || typeof archivo.patch !== "string") continue
+      const texto: string = archivo.patch
+      const despues = posteriores.get(ruta)
+      if (despues === true) continue
+      // Sin tramos o sin leerlo entero no se sabe qué conserva de los cambios anteriores.
+      if (part.tool === "write" || texto.length > presupuesto || !texto.includes("\n@@ ")) posteriores.set(ruta, true)
+      if (texto.length > presupuesto || !texto.includes("Math.")) continue
       presupuesto -= texto.length
-      if (!texto.includes("Math.") || texto.includes("/*") || texto.includes("*/") || texto.includes("`")) continue
-      for (const linea of texto.split("\n")) {
-        if (part.tool !== "write" && !linea.startsWith("+")) continue
-        if (!linea.includes("Math.")) continue
-        if (--intentos < 0) return
-        const aviso = ejemplo(part.tool === "write" ? linea : linea.slice(1))
-        if (aviso) return { part, aviso }
+      const cambio = leerCambio(texto, part.tool !== "write")
+      for (const linea of cambio.nuevas) {
+        const clave = ruta + "\n" + linea
+        if (despues?.has(linea) || avisadas?.has(clave) || halladas.has(clave)) continue
+        const expr = leerLinea(linea)
+        if (!expr || --intentos < 0) continue
+        const aviso = ejemplo(expr)
+        if (aviso) halladas.set(clave, { part, aviso })
       }
-      if (!presupuesto) return
+      if (!posteriores.has(ruta)) posteriores.set(ruta, new Set())
+      const quitadas = posteriores.get(ruta)
+      if (quitadas instanceof Set) cambio.quitadas.forEach((linea) => quitadas.add(linea))
     }
   }
+  const primera = halladas.entries().next().value
+  if (!primera) return
+  const [clave, { part, aviso }] = primera
+  const resto = halladas.size - 1
+  return { part, clave, aviso: resto ? `${aviso} En este lote, otras fórmulas con diferencias: ${resto}.` : aviso }
 }
