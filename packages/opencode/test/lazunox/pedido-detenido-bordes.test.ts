@@ -642,6 +642,24 @@ describe("lo que quedó a medias al detener", () => {
       "5 seconds",
     )
 
+  it.instance("de un comando que se cortó queda lo que imprimió, no el comando", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      const pasos = [
+        { command: "echo HECHO-UNO", description: "primero" },
+        { command: "echo SALIDA-DOS; sleep 30; echo ORDEN-ALFA-RESTO", description: "sigue ORDEN-ALFA" },
+      ]
+      for (const paso of pasos) yield* x.llm.tool("bash", paso)
+      const respuestas = yield* cortar(x, id, A, "SALIDA-DOS\\n")
+      yield* x.hecho(id, B)
+      const texto = yield* ultimo(x)
+      expect(texto).not.toContain("ORDEN-ALFA")
+      for (const queda of ["echo HECHO-UNO", "SALIDA-DOS", "Pudo quedar a medias"]) expect(texto).toContain(queda)
+      expect(yield* respuestas).toContain("ORDEN-ALFA-RESTO")
+    }),
+  )
+
   it.instance("la copia que dejó un resumen se retira al detener y vuelve al retomar", () =>
     Effect.gen(function* () {
       const x = yield* montar()
@@ -750,8 +768,8 @@ describe("lo que quedó a medias al detener", () => {
         () => "",
       ).parts,
     )
-    expect(visto).not.toMatch(/ORDEN-ALFA|_pedido_msg_\d/)
-    for (const queda of ["RUTA.md", "rm COSA", "HALLADO", "crear_pedido_test.py", "ESCRITO"])
+    expect(visto).not.toMatch(/ORDEN-ALFA|rm COSA|_pedido_msg_\d/)
+    for (const queda of ["RUTA.md", "Pudo quedar a medias", "HALLADO", "crear_pedido_test.py", "ESCRITO"])
       expect(visto).toContain(queda)
   })
 })

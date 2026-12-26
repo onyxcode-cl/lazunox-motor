@@ -866,6 +866,7 @@ export const ShellTool = Tool.define(
           exit: code,
           truncated: cut,
           ...(cut && file ? { outputPath: file } : {}),
+          ...(aborted ? { cortada: true } : {}),
         } as BgMetadata,
         output,
       }
