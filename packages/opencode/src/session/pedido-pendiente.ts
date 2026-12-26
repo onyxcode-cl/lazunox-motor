@@ -132,7 +132,8 @@ export function ajustar(msg: SessionV1.WithParts, hueco: number): Marca[] {
   const partes = textos(msg).map((part) => ({ part, tokens: tokens(part.text) }))
   const total = partes.reduce((n, p) => n + p.tokens, 0)
   if (total <= hueco) return []
-  const ruta = nuevaRuta()
+  // Solo para calcular lo que ocupa el aviso.
+  const ruta = nuevaRuta(msg.info.id)
   const aviso = tokens(avisar({ caracteres: 1e6, faltan: 1e6, desde: 1e5, hasta: 1e5, lineas: 1e5 }, ruta))
   const pesar = (marcas: Marca[]) => {
     const marcadas = new Map(marcas.map((m) => [m.part.id, marcar(m.part, m.max, ruta, m.hueco)]))
@@ -198,12 +199,46 @@ export const marcar = (part: SessionV1.TextPart, max: number, ruta?: string, hue
   metadata: { ...part.metadata, [MARCA]: { max, ...(ruta ? { ruta } : {}), ...(hueco ? { hueco } : {}) } },
 })
 
-/** Va con las salidas largas de herramientas: misma carpeta, mismos permisos y misma caducidad. */
-export const nuevaRuta = () => path.join(TRUNCATION_DIR, ToolID.ascending())
+/** Va con las salidas largas de herramientas: misma carpeta, mismos permisos y misma caducidad. El nombre dice de qué mensaje es. */
+export const nuevaRuta = (mensaje: string) => path.join(TRUNCATION_DIR, `${ToolID.ascending()}${DE}${mensaje}`)
+const DE = "_pedido_"
+/** ¿Nombra este texto la copia de un pedido? */
+export const nombraCopia = (texto: string) => /tool_\w+?_pedido_msg_\w/.test(texto)
 
 export async function guardar(ruta: string, texto: string) {
   await fs.mkdir(path.dirname(ruta), { recursive: true })
   await fs.writeFile(ruta, partir(texto).join(separador), { mode: 0o600 })
+}
+
+/** Las copias en disco de estos mensajes. */
+export async function copias(mensajes: ReadonlySet<string>) {
+  const nombres = await fs.readdir(TRUNCATION_DIR).catch(() => [] as string[])
+  const suyas = nombres.flatMap((nombre) => {
+    const [, de] = nombre.split(DE)
+    return de && mensajes.has(de) ? [{ de, ruta: path.join(TRUNCATION_DIR, nombre) }] : []
+  })
+  // Una que no se pueda leer tampoco la lee el agente: no debe impedir retirar las demás.
+  const leidas = await Promise.allSettled(suyas.map(async (c) => ({ ...c, texto: await fs.readFile(c.ruta, "utf8") })))
+  return leidas.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []))
+}
+
+/** Una conversación duplicada tiene sus propias copias: retirarlas o reponerlas en una no toca la otra. */
+export const trasladada = <P extends SessionV1.Part>(parte: P, ids: ReadonlyMap<string, string>): P => {
+  const json = JSON.stringify(parte)
+  if (!json.includes(DE)) return parte
+  return JSON.parse(json.replace(/(_pedido_)(msg_\w+)/g, (todo, de, id) => (ids.has(id) ? de + ids.get(id) : todo)))
+}
+
+export const duplicar = async (ids: ReadonlyMap<string, string>) =>
+  Promise.all(
+    (await copias(new Set(ids.keys()))).map((c) => reponer(c.ruta.replace(DE + c.de, DE + ids.get(c.de)), c.texto)),
+  )
+
+export const quitar = (ruta: string) => fs.rm(ruta, { force: true })
+
+export async function reponer(ruta: string, texto: string) {
+  await fs.mkdir(path.dirname(ruta), { recursive: true })
+  await fs.writeFile(ruta, texto, { mode: 0o600 })
 }
 
 export * as PedidoPendiente from "./pedido-pendiente"

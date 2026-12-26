@@ -3,7 +3,6 @@
 import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect, Fiber } from "effect"
-import { readFileSync } from "fs"
 import { Detenido } from "../../src/session/detenido"
 import { SessionCompaction } from "../../src/session/compaction"
 import type { SessionID } from "../../src/session/schema"
@@ -43,10 +42,8 @@ describe("un pedido detenido", () => {
       expect(texto).toContain("REGLA-PREVIA")
       expect(texto.match(/Nota del motor/g)).toHaveLength(1)
       expect(yield* guardado(x, id, A)).toHaveLength(1)
-      // El texto queda a mano para quien lo necesite, y la nota dice dónde.
-      const ruta = Detenido.datos((yield* guardado(x, id, A))[0]!)!.ruta!
-      expect(texto).toContain(ruta)
-      expect(readFileSync(ruta, "utf8")).toContain("ORDEN-ALFA")
+      // Un modelo que puede leer archivos no debe encontrar dónde.
+      expect(texto).not.toMatch(/tool-output|_pedido_/)
     }),
   )
 
