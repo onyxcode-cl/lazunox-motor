@@ -292,7 +292,16 @@ export function crear(deps: {
     desde: number,
     hora: number,
   ) {
-    const limpios = new Set<MessageID>()
+    // Un resumen hecho mientras ese pedido ya estaba detenido, antes de que se retomara, no lo cuenta.
+    const yaDetenido = (d: SessionV1.WithParts, marcador: SessionV1.WithParts) => {
+      const antes = Detenido.datos(d)
+      const retomo = antes?.retomado && msgs.findIndex((m) => m.info.id === antes.retomado)
+      return (
+        typeof retomo === "number" &&
+        msgs.indexOf(marcador) < retomo &&
+        (antes!.hora ?? 0) <= marcador.info.time.created
+      )
+    }
     const resumidos = msgs.flatMap((m, i) => {
       if (i <= desde || !Continuidad.marcador(m) || Detenido.vigente(m)) return []
       const resumen = msgs.find(
@@ -300,24 +309,8 @@ export function crear(deps: {
       )
       if (!resumen) return []
       // También si el pedido quedó entero detrás: quien resume lo ve igualmente en las citas y en la lista de tareas.
-      const contados = detenidos.filter((d) => msgs.indexOf(d) < i)
-      // Entre Detener y Retomar el resumidor solo vio la nota. Una segunda parada no invalida ese resumen.
-      // Si otro pedido seguía activo o este resumen ya estaba marcado, se reconstruye como antes.
-      if (
-        !Detenido.datos(m) &&
-        !Detenido.datos(resumen) &&
-        contados.every((pedido) => {
-          const d = Detenido.datos(pedido)
-          return (
-            d?.hora !== undefined &&
-            d.hora < m.info.time.created &&
-            detenidos.some((otro) => otro.info.id === d.retomado && msgs.indexOf(otro) > msgs.indexOf(resumen))
-          )
-        })
-      ) {
-        limpios.add(resumen.info.id)
-        return []
-      }
+      const contados = detenidos.filter((d) => msgs.indexOf(d) < i && !yaDetenido(d, m))
+      if (!contados.length) return []
       return [{ marcador: m, resumen, pedidos: contados.flatMap((d) => [d.info.id, Continuidad.identidad(d)]) }]
     })
     if (!resumidos.length) return
@@ -325,7 +318,7 @@ export function crear(deps: {
     const previo = (m: SessionV1.WithParts) => MessageV2.completedSummary(m) && !propios.has(m.info.id)
     const todo = yield* leer(
       sessionID,
-      (m) => previo(m) && (limpios.has(m.info.id) || msgs.every((x) => x.info.id !== m.info.id || msgs.indexOf(x) < desde)),
+      (m) => previo(m) && msgs.every((x) => x.info.id !== m.info.id || msgs.indexOf(x) < desde),
     )
     const anterior = todo[0] && previo(todo[0]) ? todo[0] : undefined
     const visibles = todo.filter((m) => !Continuidad.marcador(m) && !(m.info.role === "assistant" && m.info.summary))
@@ -525,15 +518,26 @@ export function crear(deps: {
       ),
     )
     // Con otros mensajes en medio, también: «lo que detuve» ya no se distingue de lo demás.
+    // Lo mismo con lo que se ejecutó por él: se lee guardado, porque la vista de lo detenido omite el comando que se cortó.
+    const tapadas = yield* Effect.forEach(
+      suyos.filter((x) => x.d.tipo === "respuesta" && !aLaVista.has(x.m.info.id)),
+      ({ m }) =>
+        MessageV2.parts(m.info.id).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.map((parts) => ({ info: m.info, parts })),
+        ),
+    )
+    const ejecutado = ResumenDegradado.ejecutado(tapadas)
     const ocultos = suyos.filter((x) => x.d.tipo === "pedido" && (hablado || lejos || !aLaVista.has(x.m.info.id)))
     // Si el resumen se hizo a mitad de ese pedido, lo cuenta con sus palabras y con su cita.
-    if (!ocultos.length || suyos.some((x) => x.d.tipo === "resumen" && aLaVista.has(x.m.info.id))) return { cambiados }
+    if (suyos.some((x) => x.d.tipo === "resumen" && aLaVista.has(x.m.info.id))) return { cambiados, ejecutado }
+    if (!ocultos.length) return { cambiados, ejecutado }
     const textos: string[] = []
     for (const { m } of ocultos) {
       const parts = yield* MessageV2.parts(m.info.id).pipe(Effect.provideService(Database.Service, database))
       textos.push(Detenido.original({ info: m.info, parts }))
     }
-    return { cambiados, texto: textos.join("\n\n") }
+    return { cambiados, texto: textos.join("\n\n"), ejecutado }
   })
 
   return { marcar, ajustarCopias, retomar, deshacerRetomados }

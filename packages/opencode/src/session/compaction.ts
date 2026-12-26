@@ -1041,7 +1041,7 @@ const layer = Layer.effect(
           }
         })
         for (const part of pedido.parts) {
-          if (part.type !== "file" && (part.type !== "text" || part.ignored || (part.synthetic && !adjuntos.has(part.id)))) continue
+          if (part.type !== "file" && (part.type !== "text" || part.ignored || (part.synthetic && !adjuntos.has(part.id) && !part.metadata?.[ResumenDegradado.EJECUTADO]))) continue
           const parte =
             part.type === "file" && MessageV2.isMedia(part.mime)
               ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
@@ -1368,6 +1368,18 @@ const layer = Layer.effect(
                 end: Date.now(),
               },
             })
+            // El pedido se cita entero aunque se resuma. Si se retomó, lo que ya se había ejecutado por él tiene que ir a su lado.
+            const quedo = before.findIndex((m) => m.info.id === conservado.tail)
+            if (quedo < 0 || quedo > start)
+              for (const part of turn?.parts ?? []) {
+                if (part.type !== "text" || !part.metadata?.[ResumenDegradado.EJECUTADO]) continue
+                yield* session.updatePart({
+                  ...part,
+                  id: PartID.ascending(),
+                  messageID: continueMsg.id,
+                  sessionID: input.sessionID,
+                })
+              }
           }
         }
       }

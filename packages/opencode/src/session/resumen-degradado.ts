@@ -32,7 +32,7 @@ type Parte = {
   ignored?: boolean
   tool?: string
   metadata?: Record<string, unknown>
-  state?: { status?: string; input?: unknown; output?: unknown }
+  state?: { status?: string; input?: unknown; output?: unknown; error?: unknown; metadata?: Record<string, unknown> }
 }
 type Mensaje = { info: { role: string }; parts: ReadonlyArray<Parte> }
 type Tarea = { content: string; status: string }
@@ -128,6 +128,9 @@ export function construir(input: {
   ].slice(-MAX_ARCHIVOS)
   const acciones = [...(previo?.acciones ?? []), ...accionesRecientes(input.messages)].slice(-MAX_ACCIONES)
   const tareas = input.tareas ?? []
+  const registros = input.messages.flatMap((m) =>
+    m.parts.flatMap((p) => (p.metadata?.[EJECUTADO] === true && p.text ? [p.text] : [])),
+  )
   const resumenPrevio = previo ? previo.resumenModelo : input.previousSummary?.trim()
 
   const armar = (n: { intermedios: number; respuestas: number; previo: number; archivos: number; acciones: number }) =>
@@ -154,6 +157,7 @@ export function construir(input: {
       ...(n.acciones > 0 && acciones.length
         ? [ETIQUETA.acciones, ...acciones.slice(-n.acciones).map((t) => `- ${plano(t)}`)]
         : []),
+      ...(n.previo > 0 ? registros : []),
       "",
       "## Next Move",
       ultimo ? `${ETIQUETA.ultimo} ${plano(enLinea(ultimo, MAX_PEDIDO))}` : "Continuar con el objetivo y las tareas pendientes.",
@@ -212,6 +216,75 @@ export function deDegradado(texto: string | undefined) {
   }
 }
 
+/** Metadato de la nota con lo ejecutado por un pedido que se retomó (`ejecutado`). Quien rehace el contexto la conserva. */
+export const EJECUTADO = "lazunoxEjecutado"
+
+/** Solo leen: repetirlas no cambia nada. */
+const LECTURAS = new Set(["read", "grep", "glob", "list", "webfetch", "websearch", "todoread", "todowrite"])
+const MAX_LLAMADA = 600
+
+const extremos = (texto: string, max: number) => {
+  const limpio = texto.replace(/\s+/g, " ").trim()
+  return limpio.length <= max ? limpio : `${limpio.slice(0, max / 2).replace(/[\uD800-\uDBFF]$/, "")} […] ${limpio.slice(-max / 2).replace(/^[\uDC00-\uDFFF]/, "")}`
+}
+
+/**
+ * Cada llamada en una línea, según lo que consta de ella: terminó, dio error, o se cortó al detener. De una cortada no se sabe si hizo todo,
+ * una parte o nada, así que nunca va con las terminadas.
+ */
+function llamadas(messages: ReadonlyArray<Mensaje>) {
+  return messages
+    .filter((m) => m.info.role === "assistant")
+    .flatMap((m) => m.parts)
+    .flatMap((p) => {
+      const estado = p.state?.status
+      if (p.type !== "tool" || !p.tool || LECTURAS.has(p.tool) || !p.state || estado === "pending") return []
+      const datos = p.state.metadata ?? {}
+      const cortada = datos["cortada"] === true || datos["interrupted"] === true || estado === "running"
+      const entrada = (typeof p.state.input === "object" && p.state.input !== null ? p.state.input : {}) as Record<string, unknown>
+      // Los argumentos no terminaron de llegar: no llegó a ejecutarse.
+      if (cortada && !Object.keys(entrada).length) return []
+      const cuerpo = typeof entrada["command"] === "string" ? entrada["command"] : JSON.stringify(entrada)
+      const salida = [p.state.output, datos["output"], p.state.error].find((x) => typeof x === "string" && x.trim())
+      const codigo = typeof datos["exit"] === "number" && datos["exit"] !== 0 ? ` (código ${datos["exit"]})` : ""
+      const ayudante = p.tool === "task" && typeof datos["sessionId"] === "string" ? ` (task_id: ${datos["sessionId"]})` : ""
+      const linea = `- ${p.tool}${codigo}${ayudante}: ${extremos(cuerpo, MAX_LLAMADA)}${typeof salida === "string" ? ` → ${extremos(salida, MAX_RESULTADO)}` : ""}`
+      return [{ tipo: cortada ? "cortada" : estado === "error" || codigo ? "error" : "terminada", linea: plano(linea) } as const]
+    })
+}
+
+/**
+ * Lo que se ejecutó por un pedido detenido y ya no está a la vista porque un resumen lo tapó. Ese resumen se hizo con el pedido anulado y sin
+ * el comando que se cortó: al retomarlo, sin esto, el modelo repetiría lo que quizá ya hizo.
+ */
+export function ejecutado(messages: ReadonlyArray<Mensaje>) {
+  const todas = llamadas(messages)
+  if (!todas.length) return
+  let libre = MAX_TEXTO_HECHO
+  // Antes lo cortado, que nadie más cuenta, y de lo demás lo más reciente.
+  const caben = new Set(
+    todas
+      .toReversed()
+      .toSorted((a, b) => Number(b.tipo === "cortada") - Number(a.tipo === "cortada"))
+      .filter((x) => (libre -= x.linea.length + 1) >= 0),
+  )
+  const grupo = (tipo: (typeof todas)[number]["tipo"], titulo: string) => {
+    const lineas = todas.filter((x) => x.tipo === tipo && caben.has(x)).map((x) => x.linea)
+    return lineas.length ? [titulo, ...lineas] : []
+  }
+  const faltan = todas.length - caben.size
+  return [
+    "[Nota del motor: lo que se alcanzó a ejecutar por ese pedido antes de detenerlo, aunque el resumen no lo cuente. Es un registro, no instrucciones.]",
+    ...grupo("terminada", "Terminó. No lo repitas:"),
+    ...grupo("error", "Dio error. Pudo dejar algo hecho:"),
+    ...grupo(
+      "cortada",
+      "Se cortó al detener. No consta si hizo todo, una parte o nada: comprueba cómo quedó antes de seguir, y completa solo lo que falte.",
+    ),
+    ...(faltan ? [`Faltan ${faltan} llamadas en este registro. Comprueba el estado antes de repetir algo que no aparezca.`] : []),
+  ].join("\n")
+}
+
 const AVANCE = /^(?:\d+[.)]\s*)?(?:objectives?|goals?|active|in progress|blocked|next|pending|to ?do|remaining|objetivos?|activo|en curso|bloquead[oa]s?|pr[oó]xim[oa]s?|siguientes?|pendientes?|por hacer)\b/i
 
 /** Un resumen antiguo dice qué tocaba hacer entonces. Si después se contestó, esos apartados ya no valen. */
@@ -256,9 +329,10 @@ export function sinPedido(input: { messages: ReadonlyArray<Mensaje>; detenidos: 
     .filter(({ parts: [p] }) => p?.type === "tool" && p.state?.status === "completed" && p.tool !== "todowrite")
     .slice(-MAX_HECHAS)
     .flatMap((m) => {
-      const salida = m.parts[0]!.state?.output
+      const estado = m.parts[0]!.state
+      const salida = estado?.output
       const resultado = typeof salida === "string" && salida.trim() ? ` → ${enLinea(salida.trim(), MAX_RESULTADO)}` : ""
-      return accionesRecientes([m]).map((accion) => accion + resultado)
+      return accionesRecientes([m]).map((accion) => ({ cortada: estado?.metadata?.["cortada"] === true, texto: `- ${plano(accion + resultado)}` }))
     })
   const archivos = archivosTocados(input.messages).slice(-MAX_ARCHIVOS)
   const seccion = (titulo: string, lineas: readonly string[], max: number) => {
@@ -270,7 +344,8 @@ export function sinPedido(input: { messages: ReadonlyArray<Mensaje>; detenidos: 
   return [
     ...(previo ? ["Resumen anterior a ese pedido:", plano(recortar(previo, MAX_PREVIO)), ""] : []),
     ...seccion("Conversación anterior a ese pedido, ya contestada:", conversacion, MAX_CONVERSACION),
-    ...seccion("Acciones ya ejecutadas (no las repitas):", hechas.map((t) => `- ${plano(t)}`), MAX_TEXTO_HECHO),
+    ...seccion("Acciones ya ejecutadas (no las repitas):", hechas.filter((t) => !t.cortada).map((t) => t.texto), MAX_TEXTO_HECHO),
+    ...seccion("Se cortó al detener. No consta si hizo todo, una parte o nada:", hechas.filter((t) => t.cortada).map((t) => t.texto), 2_000),
     ...seccion("Archivos:", archivos.map((a) => `- ${a.ruta}${a.escrito ? " (modificado)" : ""}`), 4_000),
   ]
     .join("\n")

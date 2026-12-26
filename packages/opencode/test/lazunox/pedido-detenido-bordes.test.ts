@@ -660,6 +660,89 @@ describe("lo que quedó a medias al detener", () => {
     }),
   )
 
+  /** Dos comandos por un pedido, el segundo cortado cuando ya había hecho algo. Queda detenido. */
+  const conEfecto = Effect.fnUntraced(function* (x: Montaje, id: SessionID) {
+    yield* x.hecho(id, "Hola.")
+    yield* x.llm.tool("bash", { command: "echo HECHO-UNO", description: "uno" })
+    yield* x.llm.tool("bash", { command: "echo SALIDA-DOS; sleep 30; echo RESTO-DOS", description: "dos" })
+    yield* cortar(x, id, A, "SALIDA-DOS\\n")
+    yield* x.llm.reset
+  })
+  const registro = (t: string) => t.match(/lo que se alcanzó a ejecutar[^"]*(?:\\"[^"]*)*/)?.[0] ?? ""
+
+  for (const [caso, orden, otra] of [
+    ["enseguida", "Continúa con la tarea que detuve.", false],
+    ["tras hablar de otra cosa", "Retoma la tarea que detuve.", true],
+  ] as const)
+    it.instance(`si un resumen lo tapó, al retomar ${caso} consta lo ejecutado y lo que se cortó`, () =>
+      Effect.gen(function* () {
+        const x = yield* montar()
+        const { id } = yield* x.nueva()
+        yield* conEfecto(x, id)
+        if (otra) yield* x.hecho(id, B)
+        yield* compactar(x, id)
+        expect(yield* ultimo(x)).not.toMatch(/ORDEN-ALFA|RESTO-DOS/)
+        yield* x.hecho(id, orden)
+        const texto = yield* ultimo(x)
+        expect(texto).toMatch(/retoma con este mensaje.*ORDEN-ALFA/)
+        const [hecho, cortado] = registro(texto).split("Se cortó")
+        expect(hecho).toMatch(/echo HECHO-UNO → HECHO-UNO/)
+        expect(hecho).not.toContain("DOS")
+        expect(cortado).toMatch(/echo SALIDA-DOS; sleep 30; echo RESTO-DOS → SALIDA-DOS/)
+        expect(cortado).toContain("comprueba")
+        // Consta una vez, y otra charla no lo repite ni lo pierde.
+        yield* x.hecho(id, "Otra cosa.")
+        expect((yield* ultimo(x)).match(/echo SALIDA-DOS/g)).toHaveLength(1)
+      }),
+    )
+
+  it.instance("sin un resumen de por medio no se añade: lo ejecutado ya está a la vista", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* conEfecto(x, id)
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      const texto = yield* ultimo(x)
+      expect(registro(texto)).toBe("")
+      expect(texto.match(/echo SALIDA-DOS/g)).toHaveLength(1)
+    }),
+  )
+
+  it.instance("lo que consta se anula si se vuelve a detener, y vuelve entero al retomarlo otra vez", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* conEfecto(x, id)
+      yield* compactar(x, id)
+      yield* x.detenido(id, "Retoma la tarea que detuve.")
+      yield* x.hecho(id, B)
+      expect(yield* ultimo(x)).not.toMatch(/ORDEN-ALFA|RESTO-DOS/)
+      yield* x.hecho(id, "Retoma la tarea que detuve.")
+      const texto = yield* ultimo(x)
+      expect(texto.match(/retoma con este mensaje/g)).toHaveLength(1)
+      expect(texto.match(/echo SALIDA-DOS/g)).toHaveLength(1)
+      expect(texto.match(/echo HECHO-UNO/g)).toHaveLength(1)
+    }),
+  )
+
+  it.instance("sigue constando si otro resumen llega a mitad de lo retomado", () =>
+    Effect.gen(function* () {
+      const x = yield* montar()
+      const { id } = yield* x.nueva()
+      yield* conEfecto(x, id)
+      yield* compactar(x, id)
+      yield* x.llm.push(
+        reply().tool("bash", { command: "echo EFECTO-TRES", description: "t" }).usage({ input: 99_000, output: 50 }),
+      )
+      yield* x.llm.text("## Objective\n- nada")
+      yield* x.llm.text("Hecho.")
+      yield* x.pide(id, "Retoma la tarea que detuve.")
+      const texto = yield* ultimo(x)
+      expect(texto).toContain("ORDEN-ALFA")
+      expect(registro(texto)).toContain("echo SALIDA-DOS")
+    }),
+  )
+
   it.instance("la copia que dejó un resumen se retira al detener y vuelve al retomar", () =>
     Effect.gen(function* () {
       const x = yield* montar()

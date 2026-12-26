@@ -72,6 +72,7 @@ import { Continuidad } from "./continuidad"
 import { Parada } from "./parada"
 import { DetenerPedidos } from "./detener-pedidos"
 import { Detenido } from "./detenido"
+import { ResumenDegradado } from "./resumen-degradado"
 import { PedidosJuntos } from "./pedidos-juntos"
 import { SoloGratis } from "./solo-gratis"
 import { Afirmaciones } from "./afirmaciones"
@@ -1435,6 +1436,18 @@ const layer = Layer.effect(
                     synthetic: true,
                     text: `La persona retoma con este mensaje el pedido que había detenido:\n\n${retomado.texto}`,
                     metadata: { [Detenido.RETOMADO]: true },
+                  })
+                  yield* sessions.updatePart(parte)
+                  parts.push(parte)
+                }
+                if (retomado.ejecutado) {
+                  const parte = assign({
+                    messageID: info.id,
+                    sessionID: input.sessionID,
+                    type: "text",
+                    synthetic: true,
+                    text: retomado.ejecutado,
+                    metadata: { [ResumenDegradado.EJECUTADO]: true },
                   })
                   yield* sessions.updatePart(parte)
                   parts.push(parte)

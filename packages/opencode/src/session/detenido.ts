@@ -1,6 +1,7 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { PedidoPendiente } from "./pedido-pendiente"
 import * as PideRetomar from "./pide-retomar"
+import { ResumenDegradado } from "./resumen-degradado"
 import { VistazoCarpeta } from "./vistazo-carpeta"
 
 /**
@@ -58,12 +59,14 @@ export const marca = (d: Datos) =>
 /** Metadato de la copia del pedido que acompaña al mensaje que lo retoma. La app no la repite, y para el modelo es texto de la persona. */
 export const RETOMADO = "lazunox_retomado"
 const esRetomado = (p: Parte) => p.type === "text" && p.metadata?.[RETOMADO] === true
+/** La nota con lo que se ejecutó por él. Es del motor: no pasa por texto de la persona. */
+const esEjecutado = (p: Parte) => p.type === "text" && p.metadata?.[ResumenDegradado.EJECUTADO] === true
 
 /** Todo lo que el pedido decía, con el contenido de los archivos de texto que adjuntó. */
 export function original(m: SessionV1.WithParts) {
   return m.parts
     .flatMap((p) => {
-      if (esRetomado(p)) return []
+      if (esRetomado(p) || esEjecutado(p)) return []
       if (p.type === "text") return p.ignored || !p.text.trim() ? [] : [p.text]
       if (p.type === "subtask") return [p.prompt]
       if (p.type === "file") return [`[Adjunto: ${p.filename ?? p.mime}]`]
@@ -201,11 +204,13 @@ export function vista(m: SessionV1.WithParts, redactar: Redactar): SessionV1.Wit
   // Como texto interno, un resumen hecho a mitad no lo contaría entre lo que pidió la persona, y lo que falta se perdería.
   // Si este mensaje también se detuvo y se retomó, el pedido va con el que lo retomó a él.
   if (!d)
-    return m.parts.some(esRetomado)
+    return m.parts.some((p) => esRetomado(p) || esEjecutado(p))
       ? {
           ...m,
           parts: m.parts.flatMap((p) =>
-            !esRetomado(p) ? [p] : datos(m)?.retomado ? [] : [{ ...p, synthetic: false }],
+            datos(m)?.retomado && (esRetomado(p) || esEjecutado(p))
+              ? []
+              : [p.type === "text" && esRetomado(p) ? { ...p, synthetic: false } : p],
           ),
         }
       : m
