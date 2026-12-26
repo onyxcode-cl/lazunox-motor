@@ -372,11 +372,18 @@ function exigencias(programa: Texto, funciones: readonly ProgramaAmpliado.Funcio
   return piezas > MAX_PIEZAS || !vistas.size ? undefined : vistas
 }
 
+/** Comparar varios fallos con varias comprobaciones no vuelve a leer cada programa. */
+const leidas = new WeakMap<Conocido, { exige: ReturnType<typeof exigencias> }>()
+const exige = (c: Conocido) => {
+  const ya = leidas.get(c) ?? { exige: exigencias(c.programa, c.funciones) }
+  leidas.set(c, ya)
+  return ya.exige
+}
 type Conocido = { programa: Texto; funciones: readonly ProgramaAmpliado.Funcion[] }
 /** Los `nuevos` exigen a la función todo lo que le exigía `viejo`: el mismo valor y las mismas condiciones. Ante la duda, no. */
 export function mantiene(nuevos: readonly Conocido[], viejo: Conocido) {
-  const antes = exigencias(viejo.programa, viejo.funciones)
-  const ahora = new Set(nuevos.flatMap((n) => [...(exigencias(n.programa, n.funciones) ?? [])]))
+  const antes = exige(viejo)
+  const ahora = new Set(nuevos.flatMap((n) => [...(exige(n) ?? [])]))
   return antes !== undefined && antes.isSubsetOf(ahora)
 }
 

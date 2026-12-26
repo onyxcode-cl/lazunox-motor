@@ -533,13 +533,23 @@ export function resumir(
   const vigentes = new Set<string>()
   const funcionesDe = (temas: readonly string[]) => objetivos.flatMap((o) => (temas.includes(o.ruta) ? o.nombres : []))
   type Contrastes = Pick<Pendiente, "temas" | "programas" | "proyecto">
-  const conFunciones = (c: Contrastes) =>
-    c.programas.map((programa) => ({
+  /** Un fallo se contrasta con cada orden posterior: sus programas se leen una vez. */
+  const vistas = new Map<
+    Contrastes,
+    { programa: ProgramaComprobacion.Programa; funciones: ProgramaAmpliado.Funcion[] }[]
+  >()
+  const conFunciones = (c: Contrastes) => {
+    const ya = vistas.get(c)
+    if (ya) return ya
+    const suyas = c.programas.map((programa) => ({
       programa,
       funciones: objetivos.flatMap((o) =>
         c.temas.includes(o.ruta) ? ProgramaComprobacion.llamadas(programa, o, objetivos, c.proyecto) : [],
       ),
     }))
+    vistas.set(c, suyas)
+    return suyas
+  }
   /** Cada programa que falló está entero en alguno de los que ahora pasan. */
   const repite = (ahora: Contrastes, antes: Contrastes) =>
     antes.programas.length > 0 &&
@@ -553,6 +563,8 @@ export function resumir(
     const funciones = [...conFunciones(ahora), ...conFunciones(antes)].flatMap((x) => x.funciones.map((f) => f.local))
     return (
       antes.programas.length > 0 &&
+      // Si es la misma y antes fallaba, lo que cambió fue otra cosa: cómo se lanzó, por ejemplo.
+      !repite(ahora, antes) &&
       antes.programas.every((v) =>
         ahora.programas.some((n) => ProgramaAmpliado.contiene(n, v) || ValorEsperado.cambia(n, v, funciones)),
       )
@@ -661,7 +673,8 @@ export function resumir(
             r.limpia &&
             // Repetir entera la que falló, o ampliarla, supera aquel caso. Si además basta para el cambio se juzga aparte.
             (repite(r, p) || (p.temas.every((t) => bien.has(t)) && incluye(r, p)))
-        const misma = id === r.id && (existente || cubre)
+        // La misma orden puede lanzar un archivo que ya espera otra cosa: hay que mirar lo que ejecuta, no cómo se llama.
+        const misma = id === r.id && (existente || (cubre && (p.existente || repite(r, p))))
         const corregido =
           propia ||
           ediciones.some(
@@ -983,7 +996,10 @@ export function nota(visto: Resultado, dadas: Dadas): { tipo: Nota; texto: strin
   if (r.estado === "por_confirmar" && !dadas.has("repetir") && dadas.get?.("precisar")?.contraste !== r.contraste)
     return {
       tipo: "repetir",
-      texto: `${pendiente(r)} Sigue pendiente lo que se indicó antes: complétalo antes de escribir la respuesta final.`,
+      texto:
+        r.otra === "esperado"
+          ? `${pendiente(r)} ${RESUELVE}`
+          : `${pendiente(r)} Sigue pendiente lo que se indicó antes: complétalo antes de escribir la respuesta final.`,
       contraste: r.contraste,
     }
   const tipo = (["ampliar", "precisar"] as const).find((t) => !dadas.has(t))
@@ -1026,9 +1042,9 @@ const porque = (r: Resultado) =>
     ? `La comprobación que hiciste repite la misma fórmula del código, \`${r.formula}\`, así que comparte sus errores. Calcula por otra vía los casos que pasan por esa línea.`
     : POR_QUE[r.motivo!]
 const DESPUES: Record<NonNullable<Resultado["otra"]>, string> = {
-  cambiado: "Después de editar el código pasó otra que ya no exige lo mismo.",
+  cambiado: "Después pasó otra, pero no se pudo confirmar que exija lo mismo.",
   esperado:
-    "Después pasó por los mismos casos porque cambió lo que se esperaba, no el código. Eso no dice cuál de las dos cuentas es la correcta.",
+    "Después pasó otra con los mismos casos, en la que cambió lo que se esperaba y no el código. Eso no dice cuál de las dos cuentas es la correcta.",
   distinta: "Después pasó otra, pero no se puede confirmar que repita los casos que fallaron.",
   tapada: `La versión final no ha pasado esa misma comprobación. ${POR_QUE.salida}`,
   arranque: `La versión final no ha pasado esa misma comprobación. ${POR_QUE.arranque}`,
@@ -1041,7 +1057,7 @@ const REPASA =
   "Averigua qué lado se equivocaba y, si era el código, corrige la causa. Después ejecuta de nuevo sobre la última versión la comprobación que falló, con sus mismos casos y valores esperados; puedes añadir más."
 /** Las dos ya se ejecutaron sobre este código: repetirlas no aporta nada. Lo que decide tiene que venir de otro sitio. */
 const RESUELVE =
-  "No repitas ninguna de las dos: darían lo mismo. Resuelve el caso que falló con algo ajeno al código y a esas comprobaciones: lo que dice el pedido, una especificación del proyecto o ese caso calculado a mano paso a paso. Si la primera cuenta era la correcta, recupérala, corrige el código y repite la comprobación completa. Si lo era la nueva, no la ejecutes otra vez: di el caso, el valor que corresponde y de dónde sale. Si nada lo decide, dilo."
+  "No repitas ninguna de las dos: eso no lo decide. Resuelve el caso que falló con algo ajeno al código y a esas comprobaciones: lo que dice el pedido, una especificación del proyecto o ese caso calculado a mano paso a paso. Si la primera cuenta era la correcta, recupérala, corrige el código y repite la comprobación completa. Si lo era la nueva, no la ejecutes otra vez: di el caso, el valor que corresponde y de dónde sale. Si nada lo decide, dilo."
 const SUITE = "Ejecuta aparte las pruebas del proyecto: iban en la orden que falló y no consta que pasaran."
 
 const como = (r: Resultado) =>
@@ -1085,9 +1101,9 @@ export function texto(aviso: Aviso, r: Resultado) {
 const editados = (r: Resultado) => (r.editados?.length ? r.editados : r.archivos)
 const SIN_CONFIRMAR: Record<NonNullable<Resultado["otra"]>, string> = {
   cambiado:
-    "pasó otra que no exige lo mismo. No se pudo confirmar si se corrigió el código o solo cambió lo que se esperaba.",
+    "pasó otra, pero no se pudo confirmar que exija lo mismo. Puede que se corrigiera el código o que solo cambiara lo que se esperaba.",
   esperado:
-    "pasó por los mismos casos porque cambió el valor esperado, no el código. No se pudo confirmar cuál de los dos valores es el correcto.",
+    "pasó otra con los mismos casos, en la que cambió el valor esperado y no el código. No se pudo confirmar cuál de los dos valores es el correcto.",
   distinta: "pasó otra comprobación, pero no se pudo confirmar que repita los casos que antes fallaron.",
   tapada: "se hizo otra comprobación, pero no permite ver si falló. Lo que antes falló quedó sin confirmar.",
   arranque: "la comprobación que se intentó no llegó a arrancar. Lo que antes falló quedó sin confirmar.",

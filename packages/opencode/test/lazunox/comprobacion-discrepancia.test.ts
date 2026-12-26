@@ -260,19 +260,73 @@ describe("se editó el código entre el fallo y la que pasa", () => {
     // Legítimos, pero nada en los hechos los distingue de amoldar la cuenta.
     ["la misma cuenta escrita de otra forma", barre(TECHO), barre("Math.ceil(x / y)")],
     ["de valores sueltos a una rejilla", "assert.equal(cajas(3, 2), 2)", barre(TECHO)],
-  ])("ya no exige lo mismo, así que avisa sin pedir nada: %s", (_, falla, pasa) => {
+  ])("no consta que exija lo mismo, así que avisa sin pedir nada: %s", (_, falla, pasa) => {
     const { r, nota } = seguir([REDONDEA], [js(falla, 1)], [TOCA], [js(pasa)])
     expect(r).toMatchObject({ estado: "por_confirmar", otra: "cambiado", fallo: false })
     expect(nota).toBeUndefined()
     expect(ComprobacionCambio.siguiente(r, new Set())).toBeUndefined()
     expect(ComprobacionCambio.limite(r)).toBe(
-      "Aviso de Lazunox: una comprobación de `empaque.mjs` falló. Después pasó otra que no exige lo mismo. No se pudo confirmar si se corrigió el código o solo cambió lo que se esperaba.",
+      "Aviso de Lazunox: una comprobación de `empaque.mjs` falló. Después pasó otra, pero no se pudo confirmar que exija lo mismo. Puede que se corrigiera el código o que solo cambiara lo que se esperaba.",
     )
   })
   test("volver después a la exigencia que falló quita la duda", () => {
     const pasos = [[REDONDEA], [js(barre(TECHO), 1)], [TOCA], [js(barre(REDONDEO))], [SUBE], [js(barre(TECHO))]]
     expect(seguir(...pasos).r.estado).toBe("suficiente")
   })
+})
+
+describe("la comprobación vive en un archivo y la orden no cambia", () => {
+  const escribe = (cuerpo: string, archivo = "ver.mjs"): Hecho => ({
+    tool: "write",
+    input: {
+      filePath: `/p/${archivo}`,
+      content: `import { test } from 'node:test'\nimport assert from 'node:assert/strict'\nimport { cajas } from './empaque.mjs'\n${cuerpo}\n`,
+    },
+    metadata: {},
+    output: "",
+  })
+  const prueba = (cuerpo: string) => escribe(`test('rejilla', () => {\n${cuerpo}\n})`, "ver.test.mjs")
+  const ver = (exit = 0) => orden("node ver.mjs", exit)
+  const verPrueba = (exit = 0) => orden("node --test ver.test.mjs", exit)
+  const TOCA = editar("Math.round((t * 1) / c)")
+
+  test.each<[string, Hecho[][]]>([
+    ["archivo amoldado", [[REDONDEA], [escribe(barre(TECHO))], [ver(1)], [escribe(barre(REDONDEO))], [ver()]]],
+    [
+      "archivo de pruebas amoldado",
+      [[REDONDEA], [prueba(barre(TECHO))], [verPrueba(1)], [prueba(barre(REDONDEO))], [verPrueba()]],
+    ],
+  ])("%s: pide resolver y avisa", (_, pasos) => {
+    const { r } = seguir(...pasos)
+    expect(r).toMatchObject({ estado: "fallida", otra: "esperado" })
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBe("contraejemplo")
+  })
+  test("amoldado tras una edición que no arregla nada: avisa", () => {
+    const { r } = seguir([REDONDEA], [escribe(barre(TECHO))], [ver(1)], [TOCA], [escribe(barre(REDONDEO))], [ver()])
+    expect(r).toMatchObject({ estado: "por_confirmar", otra: "cambiado" })
+  })
+  test("el código corregido y el archivo intacto: cierra", () => {
+    const { r } = seguir([REDONDEA], [escribe(barre(TECHO))], [ver(1)], [SUBE], [ver()])
+    expect(r).toMatchObject({ estado: "suficiente", fallo: false })
+  })
+})
+
+test("la misma lanzada sin comprobar nada no es otro valor esperado", () => {
+  const pasa = orden(enPy(barrePy("(a + b - 1) // b")).replace("python3 -", "python3 -O -"))
+  const { r } = seguir([editar("int(t / c + 0.5)", "empaque.py")], [py(barrePy("(a + b - 1) // b"), 1)], [pasa])
+  expect(ComprobacionCambio.siguiente(r, new Set())).toBe("contraejemplo")
+  expect(r.otra).not.toBe("esperado")
+})
+
+test("la nota que recuerda la discrepancia no remite a repetir", () => {
+  const { r } = seguir([REDONDEA], [js(barre(TECHO), 1)], [js(barre(REDONDEO))])
+  const dadas = new Map([
+    ["antes", { texto: "" }],
+    ["precisar", { texto: "", contraste: "otra" }],
+  ] as const)
+  const nota = ComprobacionCambio.nota({ ...r, fallo: false, estado: "por_confirmar" }, dadas)
+  expect(nota?.texto).toContain("No repitas ninguna de las dos")
+  expect(nota?.texto).not.toContain("Sigue pendiente")
 })
 
 test("comparar cuentas largas no crece de golpe", () => {
