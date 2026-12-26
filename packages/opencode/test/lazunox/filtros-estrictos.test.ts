@@ -129,3 +129,31 @@ describe("un ancla en -t", () => {
     expect(con(sangrada, "fina$")).toBe("suficiente")
   })
 })
+
+describe("-k de unittest", () => {
+  const CLASE = `import unittest\nfrom tarifa import tarifa\nclass Tarifa(unittest.TestCase):\n${PY.split("\n")
+    .slice(1, -1)
+    .map((l) => `    ${l.replace("()", "(self)")}\n`)
+    .join("")}`
+
+  test.each<[string, ComprobacionCambio.Estado]>([
+    ["rejilla", "suficiente"],
+    ["Tarifa", "suficiente"],
+    ["test_nueva", "suficiente"],
+    [".", "suficiente"],
+    // No es una expresión: busca justo ese texto, y si no lo encuentra termina bien sin correr nada.
+    ["rejilla or borde", "ninguna"],
+    ["rejilla and test_", "ninguna"],
+    ["not ajena", "ninguna"],
+    // Distingue mayúsculas, y el módulo no lleva extensión.
+    ["REJILLA", "ninguna"],
+    ["tarifa", "ninguna"],
+    ["test_nueva.py", "ninguna"],
+  ])("es un texto literal: %s", (k, espera) =>
+    expect(enPy(escribir("test_nueva.py", CLASE), `python3 -m unittest test_nueva.py -k '${k}'`)).toBe(espera),
+  )
+  test("en pytest sigue siendo una expresión", () =>
+    expect(enPy(escribir("test_nueva.py", CLASE), "python3 -m pytest test_nueva.py -k 'REJILLA or borde'")).toBe(
+      "suficiente",
+    ))
+})

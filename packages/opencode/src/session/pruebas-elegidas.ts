@@ -103,6 +103,10 @@ const porPalabras = (expresion: string, nombres: readonly string[], falta: (pala
     }),
   )
 
+/** `-k` de unittest es un texto literal dentro de `módulo.Clase.prueba`, con sus mayúsculas: no une palabras ni las niega. */
+const porTexto = (texto: string, archivo: string, camino: readonly string[]) =>
+  [path.basename(archivo, ".py"), ...camino].join(".").includes(texto)
+
 /** Una expresión regular que no sea un texto literal no se interpreta. Anclada, solo se sabe si la prueba no está dentro de un grupo. */
 const porPatron = (patron: string, camino: readonly string[], arriba: boolean) =>
   patron
@@ -132,11 +136,12 @@ export interface Filtrada {
   archivo: string
   cwd: string
   python: boolean
+  unittest: boolean
 }
 
 /** Si los filtros por nombre dejan correr todas las pruebas escritas en `archivo`. Ante la duda, no. */
 export function todas(f: Filtrada): boolean {
-  const { filtros, codigo, archivo, cwd, python } = f
+  const { filtros, codigo, archivo, cwd, python, unittest } = f
   if (!filtros.length) return true
   const pruebas = escritas(codigo, python)
   if (!pruebas) return false
@@ -150,7 +155,10 @@ export function todas(f: Filtrada): boolean {
   // Una prueba con sangría añadida a un archivo que ya existía puede estar dentro de un grupo que no se ve.
   const arriba = f.entero || !/^[ \t]+(?:test|it|describe|suite|context)\b/m.test(codigo)
   const elige = (nombre: string, camino: readonly string[]) =>
-    python ? porPalabras(nombre, [path.basename(archivo), ...camino], falta) : porPatron(nombre, camino, arriba)
+    python
+      ? porPalabras(nombre, [path.basename(archivo), ...camino], falta) &&
+        (!unittest || porTexto(nombre, archivo, camino))
+      : porPatron(nombre, camino, arriba)
   return pruebas.every(
     (camino) =>
       nombres.every((n) => elige(n, camino)) &&

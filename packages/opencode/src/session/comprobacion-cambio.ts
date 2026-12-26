@@ -409,6 +409,7 @@ export function resumir(
           archivo: a,
           cwd,
           python,
+          unittest: /^\S+\s+-m\s+unittest(?=\s|$)/.test(texto),
         }),
     )
     const desde =
