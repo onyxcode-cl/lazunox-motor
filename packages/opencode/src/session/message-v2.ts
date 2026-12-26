@@ -458,7 +458,10 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             const sinCuadros = !options?.stripMedia && model.capabilities?.input?.image === false && tieneCuadros(part)
             const text = part.state.time.compacted
               ? SALIDA_ANTIGUA
-              : truncateToolOutput(part.state.output, options?.toolOutputMaxChars)
+              : truncateToolOutput(
+                  tarea?.resultado(part.state.output, part.state.status) ?? part.state.output,
+                  options?.toolOutputMaxChars,
+                )
             const recorte = omitidas?.get(part)
             const outputText =
               text +
@@ -526,7 +529,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 state: "output-error",
                 toolCallId: part.callID,
                 input: args,
-                errorText: part.state.error + ayudante,
+                errorText: (tarea?.resultado(part.state.error, part.state.status) ?? part.state.error) + ayudante,
                 ...(part.metadata?.providerExecuted ? { providerExecuted: true } : {}),
                 ...(differentModel ? {} : { callProviderMetadata: providerMeta(part.metadata) }),
               })

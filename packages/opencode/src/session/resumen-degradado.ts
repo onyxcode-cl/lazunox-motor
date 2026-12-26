@@ -87,10 +87,10 @@ export function archivosTocados(messages: ReadonlyArray<Mensaje>): Array<{ ruta:
 export function accionesRecientes(messages: ReadonlyArray<Mensaje>, max = MAX_ACCIONES): string[] {
   return messages
     .filter((m) => m.info.role === "assistant")
-    .flatMap((m) => m.parts.filter((p) => p.type === "tool" && typeof p.tool === "string"))
+    .flatMap((m) => m.parts.flatMap((p) => (p.type === "tool" && typeof p.tool === "string" ? [{ m, p }] : [])))
     .slice(-max)
-    .map((p) => {
-      const input = (typeof p.state?.input === "object" && p.state?.input !== null ? p.state.input : {}) as Record<string, unknown>
+    .map(({ m, p }) => {
+      const input = paraResumen(m, p).input
       const cuerpo = typeof input["command"] === "string" ? input["command"] : JSON.stringify(input)
       const estado = p.state?.status && p.state.status !== "completed" ? ` [${p.state.status}]` : ""
       return `${p.tool}${estado}: ${enLinea(String(cuerpo), MAX_ACCION)}`
@@ -259,18 +259,46 @@ export function contextoAyudante(
   input: Record<string, unknown>,
 ) {
   const hija = datos["sessionId"]
-  const propia =
-    !!sessionID &&
-    datos["parentSessionId"] === sessionID &&
-    datos["background"] !== true &&
-    hija !== sessionID &&
-    typeof hija === "string" &&
-    /^ses_[a-zA-Z0-9]{1,64}$/.test(hija)
+  const padre = datos["parentSessionId"]
+  const valida = !!sessionID && hija !== sessionID && typeof hija === "string" && /^ses_[a-zA-Z0-9]{1,64}$/.test(hija)
+  const propia = valida && padre === sessionID && datos["background"] !== true
   // Si era la segunda llamada, el argumento histórico también puede apuntar a la conversación original.
   const { task_id, ...resto } = input
   return {
     input: propia && task_id === hija ? input : resto,
     referencia: propia ? ` (task_id: ${hija})` : "",
+    // Las copias conservan la salida de TaskTool. Quitar solo la referencia de su cabecera si consta
+    // que pertenece a otro padre. El informe puede contener citas del mismo identificador.
+    resultado(texto: string, estado?: string) {
+      if (!valida || typeof padre !== "string" || !padre || padre === sessionID) return texto
+      if (estado === "completed") {
+        const id = ` id="${hija}"`
+        const tipo = datos["background"] === true ? "running" : "completed"
+        if (!texto.startsWith(`<task${id} state="${tipo}">\n`) || !texto.endsWith("\n</task_result>\n</task>")) return texto
+        return texto.replace(id, "")
+      }
+      if (estado !== "error") return texto
+      const aviso = datos["modelNotice"]
+      const inicio = typeof aviso === "string" && aviso ? aviso + "\n" : ""
+      const marca = `${inicio}Subagent failed (task_id: ${hija}): `
+      return texto.startsWith(marca) ? `${inicio}Subagent failed: ${texto.slice(marca.length)}` : texto
+    },
+  }
+}
+
+/** Misma vista en las acciones recientes, el registro de ejecución y el resumen que sustituye a una parada. */
+function paraResumen(m: Mensaje, p: Parte) {
+  const estado = p.state
+  const input = (typeof estado?.input === "object" && estado.input !== null ? estado.input : {}) as Record<string, unknown>
+  const output = estado?.output
+  const error = estado?.error
+  if (p.tool !== "task") return { input, output, error, referencia: "" }
+  const tarea = contextoAyudante(m.info.sessionID, estado?.metadata ?? {}, input)
+  return {
+    input: tarea.input,
+    referencia: tarea.referencia,
+    output: typeof output === "string" ? tarea.resultado(output, estado?.status) : output,
+    error: typeof error === "string" ? tarea.resultado(error, estado?.status) : error,
   }
 }
 
@@ -287,13 +315,12 @@ function llamadas(messages: ReadonlyArray<Mensaje>) {
         if (p.type !== "tool" || !p.tool || LECTURAS.has(p.tool) || !p.state || estado === "pending") return []
         const datos = p.state.metadata ?? {}
         const cortada = sinTerminar(p.state)
-        const entrada = (typeof p.state.input === "object" && p.state.input !== null ? p.state.input : {}) as Record<string, unknown>
+        const llamada = paraResumen(m, p)
         // Los argumentos no terminaron de llegar: no llegó a ejecutarse.
-        if (cortada && !Object.keys(entrada).length) return []
-        const salida = [p.state.output, datos["output"], p.state.error].find((x) => typeof x === "string" && x.trim())
+        if (cortada && !Object.keys(llamada.input).length) return []
+        const salida = [llamada.output, datos["output"], llamada.error].find((x) => typeof x === "string" && x.trim())
         const codigo = typeof datos["exit"] === "number" && datos["exit"] !== 0 ? ` (código ${datos["exit"]})` : ""
-        const ayudante = p.tool === "task" ? contextoAyudante(m.info.sessionID, datos, entrada) : undefined
-        const linea = `- ${p.tool}${codigo}${ayudante?.referencia ?? ""}: ${encargo(ayudante?.input ?? entrada)}${typeof salida === "string" ? ` → ${inerte(extremos(salida, MAX_RESULTADO))}` : ""}`
+        const linea = `- ${p.tool}${codigo}${llamada.referencia}: ${encargo(llamada.input)}${typeof salida === "string" ? ` → ${inerte(extremos(salida, MAX_RESULTADO))}` : ""}`
         return [{ tipo: cortada ? "cortada" : estado === "error" || codigo ? "error" : "terminada", linea: plano(linea) } as const]
       }),
     )
@@ -406,7 +433,7 @@ export function sinPedido(input: { messages: ReadonlyArray<Mensaje>; detenidos: 
     .slice(-MAX_HECHAS)
     .flatMap((m) => {
       const estado = m.parts[0]!.state
-      const salida = estado?.output
+      const salida = paraResumen(m, m.parts[0]!).output
       const resultado = typeof salida === "string" && salida.trim() ? ` → ${enLinea(salida.trim(), MAX_RESULTADO)}` : ""
       return accionesRecientes([m]).map((accion) => ({ cortada: !!estado && sinTerminar(estado), texto: `- ${plano(accion + resultado)}` }))
     })

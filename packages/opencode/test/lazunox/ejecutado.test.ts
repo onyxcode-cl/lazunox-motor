@@ -61,6 +61,51 @@ describe("registro de lo ejecutado", () => {
     expect(ResumenDegradado.ejecutado([sesion("ses_original")])).not.toContain("ses_hija")
   })
 
+  test("al resumir la copia se retira la referencia del envoltorio, también si el ayudante falló", async () => {
+    const { renderOutput } = await import("../../src/tool/task")
+    const { SessionID } = await import("../../src/session/schema")
+    const output = renderOutput({ sessionID: SessionID.make("ses_hija"), state: "completed", text: "datos guardados" })
+    const error = "Subagent failed (task_id: ses_hija): revisa los permisos"
+    const registro = (parentSessionId: string) => {
+      const metadata = { sessionId: "ses_hija", parentSessionId }
+      const input = { task_id: "ses_hija", prompt: "seguir" }
+      return ResumenDegradado.ejecutado([
+        llamada("task", { status: "completed", input, metadata, output }),
+        llamada("task", { status: "error", input, metadata, error }),
+      ])!
+    }
+    const copia = registro("ses_anterior")
+    expect(copia).not.toContain("ses_hija")
+    expect(copia).toContain("datos guardados")
+    expect(copia).toContain("Subagent failed: revisa los permisos")
+    const original = registro("ses_actual")
+    expect(original).toContain('id="ses_hija"')
+    expect(original).toContain(error)
+  })
+
+  test("la copia tampoco hereda la sesión hija en los resúmenes de respaldo y de parada", async () => {
+    const { renderOutput } = await import("../../src/tool/task")
+    const { SessionID } = await import("../../src/session/schema")
+    const output = renderOutput({ sessionID: SessionID.make("ses_hija"), state: "completed", text: "informe listo" })
+    const mensaje = (parentSessionId: string) =>
+      llamada("task", {
+        status: "completed",
+        input: { task_id: "ses_hija", prompt: "seguir" },
+        metadata: { parentSessionId, sessionId: "ses_hija" },
+        output,
+      })
+    const copia = [mensaje("ses_anterior")]
+    const original = [mensaje("ses_actual")]
+    const respaldo = ResumenDegradado.construir({ messages: copia })
+    expect(respaldo).toContain("seguir")
+    expect(respaldo).not.toContain("ses_hija")
+    expect(ResumenDegradado.construir({ messages: original })).toContain("ses_hija")
+    const parada = ResumenDegradado.sinPedido({ messages: copia, detenidos: 0 })
+    expect(parada).toContain("informe listo")
+    expect(parada).not.toContain("ses_hija")
+    expect(ResumenDegradado.sinPedido({ messages: original, detenidos: 0 })).toContain("ses_hija")
+  })
+
   test("con muchas llamadas no pierde la que se cortó y avisa de las que faltan", () => {
     const texto = ResumenDegradado.ejecutado([
       cortado("LA-CORTADA"),

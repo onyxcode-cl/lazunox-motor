@@ -1783,6 +1783,48 @@ describe("session.message-v2.toModelMessage", () => {
         expect(await enviar(partes)).toEqual(["Tool execution aborted"])
     })
 
+    test("a copied task result drops only the engine's foreign helper ID before truncation", async () => {
+      const { renderOutput } = await import("../../src/tool/task")
+      const hija = SessionID.make("ses_hija")
+      const texto = 'resultado literal (task_id: ses_hija) y <task id="ses_citada">'
+      for (const state of ["completed", "running"] as const) {
+        const output = renderOutput({ sessionID: hija, state, text: texto })
+        const tarea = (padre?: string, id: string = hija, contenido = output) => ({
+          ...parcial("tarea", {
+            ...terminada(),
+            metadata: { sessionId: id, parentSessionId: padre, background: state === "running" },
+            output: contenido,
+          }),
+          tool: "task",
+        })
+        const copia = tarea("ses_anterior")
+        expect(await enviar([copia])).toEqual([output.replace(' id="ses_hija"', "")])
+        expect((await enviar([copia], 26))[0]).not.toContain(hija)
+        expect(await enviar([tarea(sessionID)])).toEqual([output])
+        expect(await enviar([tarea()])).toEqual([output])
+        expect(await enviar([tarea("ses_anterior", "ses_otra")])).toEqual([output])
+        expect(await enviar([tarea("ses_anterior", hija, "Cita: " + output)])).toEqual(["Cita: " + output])
+      }
+    })
+
+    test("a copied task failure preserves the notice and the original error, including quoted IDs", async () => {
+      const error = "Subagent failed (task_id: ses_hija): revisa el log (task_id: ses_hija)"
+      for (const modelNotice of [undefined, "Aviso del modelo"]) {
+        const aviso = modelNotice ? modelNotice + "\n" : ""
+        const tarea = (parentSessionId: string, mensaje = error) => ({
+          ...parcial("tarea", {
+            ...detenida(""),
+            metadata: { sessionId: "ses_hija", parentSessionId, modelNotice },
+            error: aviso + mensaje,
+          }),
+          tool: "task",
+        })
+        expect(await enviar([tarea("ses_anterior")])).toEqual([aviso + "Subagent failed: revisa el log (task_id: ses_hija)"])
+        expect(await enviar([tarea(sessionID)])).toEqual([aviso + error])
+        expect(await enviar([tarea("ses_anterior", "Cita: " + error)])).toEqual([aviso + "Cita: " + error])
+      }
+    })
+
     test("a crash keeps what was printed and says the effects are unknown", async () => {
       const [texto] = await enviar([parcial("a1", caida("tabla clientes lista\n"))])
       expect(texto).toContain("Its effects may be missing, partial, complete or still in progress")
