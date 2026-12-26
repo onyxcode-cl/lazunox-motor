@@ -9,6 +9,7 @@ import { Permission } from "../../src/permission"
 import type { Tool } from "../../src/tool/tool"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { ChildProcessSpawner } from "effect/unstable/process"
 import fs from "fs"
 import path from "path"
 import { Agent } from "../../src/agent/agent"
@@ -323,6 +324,88 @@ it.instance(
     expect((yield* todos.get(sessionID))[0]!.verificar).toBeUndefined()
   }),
 )
+
+describe("aprobación previa de verificaciones del plan", () => {
+  // El lanzador nunca crea procesos, incluso si se pierde una comprobación de permiso.
+  const preparar = (decision: "denegar" | "cambiar" | "permitir") =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const sessionID = (yield* sessions.create({})).id
+      const consultas: unknown[] = []
+      const permisos: string[] = []
+      const ctx = {
+        ...contexto(sessionID, {
+          ask: (permiso) => {
+            permisos.push(permiso)
+            return permiso === "todowrite" ? Effect.void : Effect.die(new Error("permiso del shell denegado"))
+          },
+        }),
+        callID: "llamada-del-plan",
+      }
+      const plugin = Plugin.Service.of({
+        init: () => Effect.void,
+        list: () => Effect.succeed([]),
+        trigger: (name, input, output) =>
+          Effect.sync(() => {
+            if (name !== "tool.execute.before") return output
+            consultas.push({ input, output })
+            if (decision === "denegar") throw new Error("plan sin aprobar")
+            if (decision === "cambiar") Object.assign(output as object, { args: { command: "otra" } })
+            return output
+          }),
+      })
+      const tool = yield* herramienta.pipe(
+        Effect.provideService(Plugin.Service, plugin),
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.die(new Error("no se deben lanzar procesos"))),
+        ),
+      )
+      return { sessionID, consultas, permisos, guardar: (todos: Todo.Info[]) => tool.execute({ todos }, ctx) }
+    })
+
+  it.instance(
+    "permite planificar sin ejecutar y exige aprobación al cerrar una tarea con criterio heredado",
+    Effect.gen(function* () {
+      const x = yield* preparar("denegar")
+      yield* x.guardar([
+        t("revisar", "completed", { verificar: "comprobación manual" }),
+        t("prueba", "pending", { id: "a", verificar: "$ node --test" }),
+      ])
+      expect(x.consultas).toEqual([])
+      const error = yield* fallo(
+        x.guardar([t("renombrada", "completed", { id: "a" }), t("siguiente", "completed", { depende_de: ["a"] })]),
+      )
+      expect(error.message).toContain("plan sin aprobar")
+      expect(x.consultas).toEqual([
+        {
+          input: { tool: "bash", sessionID: x.sessionID, callID: "llamada-del-plan" },
+          output: { args: { command: "node --test" } },
+        },
+      ])
+      expect(x.permisos).toEqual(["todowrite", "todowrite"])
+      expect(yield* estados(x.sessionID)).toEqual(["in_progress", "pending"])
+    }),
+  )
+
+  for (const [decision, mensaje] of [
+    ["denegar", "plan sin aprobar"],
+    ["cambiar", "modificó"],
+    ["permitir", "permiso del shell denegado"],
+  ] as const) {
+    it.instance(
+      "criterio explícito y decisión del gancho: " + decision,
+      Effect.gen(function* () {
+        const x = yield* preparar(decision)
+        const error = yield* fallo(x.guardar([t("prueba", "completed", { verificar: "$ node --test" })]))
+        expect(error.message).toContain(mensaje)
+        expect(x.consultas).toHaveLength(1)
+        expect(x.permisos).toEqual(decision === "permitir" ? ["todowrite", "bash"] : ["todowrite"])
+        expect(yield* estados(x.sessionID)).toEqual(["in_progress"])
+      }),
+    )
+  }
+})
 
 describe.skipIf(!posix)("todowrite con verificar (shell real)", () => {
   it.instance(

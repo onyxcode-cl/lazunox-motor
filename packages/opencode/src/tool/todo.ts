@@ -1,4 +1,5 @@
 import { Effect, Schema } from "effect"
+import { Plugin } from "@/plugin"
 import { Tool } from "./tool"
 import DESCRIPTION_WRITE from "./todowrite.txt"
 import DESCRIPTION_WRITE_CORTA from "./todowrite-corto.txt"
@@ -237,6 +238,7 @@ export const TodoWriteTool = Tool.define(
   "todowrite",
   Effect.gen(function* () {
     const todo = yield* Todo.Service
+    const plugin = yield* Plugin.Service
     const shellInfo = yield* ShellTool
 
     return () =>
@@ -279,6 +281,18 @@ export const TodoWriteTool = Tool.define(
                   if (tarea.depende_de?.some((id) => !completas.has(id))) continue
                   const comando = comandos.get(indice)
                   if (comando) {
+                    // Planificar está permitido antes de aprobar el plan. Cada ejecución real debe pasar
+                    // por los mismos ganchos previos del shell, incluso cuando se heredó el criterio.
+                    const { args } = yield* plugin.trigger(
+                      "tool.execute.before",
+                      { tool: shell.id, sessionID: ctx.sessionID, callID: ctx.callID },
+                      { args: { command: comando } },
+                    )
+                    // Si un gancho cambió la orden, no se puede acreditar el criterio original.
+                    if (args?.command !== comando || Object.keys(args).length !== 1)
+                      throw new Error(
+                        "Un gancho modificó la orden de verificación. Revisa el criterio antes de continuar.",
+                      )
                     const r = yield* shell.execute({ command: comando }, shellCtx)
                     const exit = (r.metadata as { exit?: number | null }).exit ?? null
                     resultados.push({ indice, comando, ok: exit === 0, salida: r.output, exit })
