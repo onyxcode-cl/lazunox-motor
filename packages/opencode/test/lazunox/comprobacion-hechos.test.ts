@@ -839,6 +839,16 @@ describe("un archivo que compara algo y cuya última lógica nadie pudo ejecutar
     `import { tarifa } from './tarifa.mjs'\nexport const cobro = (a, p) => {\n  if (p < 0) process.exit(1)\n  return ${cuenta}\n}\n`
   const probado = [[editar()], [escribir("rango.mjs", RANGO)], [orden("node rango.mjs")]]
 
+  test("calcular en una variable no convierte el segundo archivo en una prueba del primero", () => {
+    const alta = escribir(
+      "resumen.mjs",
+      "import { tarifa } from './tarifa.mjs'\nexport function resumen(x, p) {\n  assert.ok(p > 0)\n  const coste = tarifa(x, 3) * p\n  return coste\n}",
+    )
+    const r = estado(...probado, [{ ...alta, metadata: { exists: true } }], [orden("node rango.mjs")])
+    expect(r.archivos).toContain("resumen.mjs")
+    expect(ComprobacionCambio.siguiente(r, new Set())).toBe("pedir")
+  })
+
   test("una aserción de entrada no verifica la función exportada que ni siquiera arrancó", () => {
     const exportada = GUARDA("tarifa(a, 3) * * p").replace("if (p < 0) process.exit(1)", "assert.ok(p >= 0)")
     const intento = orden("node cobro.mjs", { exit: 1 }, "SyntaxError: Unexpected token '*'")

@@ -7,6 +7,23 @@ import { MessageID, PartID, SessionID } from "@/session/schema"
 type Pedido = Parameters<typeof GuionPendiente.detectar>[0]
 
 describe("las guardas de entrada no acreditan el resultado", () => {
+  test("sigue el resultado calculado en una variable local después de validar un parámetro", () => {
+    const py =
+      "def importe(unidades, precio):\n    assert precio > 0\n    neto = unidades * precio\n    if unidades > 3:\n        neto += 1\n    return neto"
+    const js = "export const importe = (u, p) => { assert.ok(p > 0); const neto = u * p; return neto }"
+    expect(GuionPendiente.calculaResultado("importe.py", py)).toBe(true)
+    expect(GuionPendiente.calculaResultado("importe.mjs", js)).toBe(true)
+    expect(
+      GuionPendiente.calculaResultado("importe.py", py.replace("return neto", "neto = precio\n    return neto")),
+    ).toBe(false)
+    expect(
+      GuionPendiente.calculaResultado(
+        "ayuda.py",
+        py.replace("return neto", "assert neto == esperado\n    return neto"),
+      ),
+    ).toBe(false)
+    expect(GuionPendiente.calculaResultado("ayuda.mjs", js.replace("p > 0", "dato > 0"))).toBe(false)
+  })
   test("funciones y consolas que devuelven su propio cálculo", () => {
     expect(GuionPendiente.calculaResultado("operar.py", "def total(x):\n    assert x > 0\n    return x * 3")).toBe(true)
     expect(GuionPendiente.calculaResultado("cli.py", "if n < 0: sys.exit(1)\nprint(n // 4)")).toBe(true)

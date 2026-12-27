@@ -32,6 +32,29 @@ const BUSCA =
   /\b(?:importlib|__import__|runpy|glob\w*|readdir\w*|listdir|scandir|iterdir|walk|subprocess|child_process|spawn\w*|exec\w*|system|popen|fork|Worker|eval|discover|loadTests\w*)\b|\b(?:import|require)\s*\(\s*(?!["'][^"'\n]*["']\s*\))/
 const completo = (e: Edicion) => e.completo ?? e.escritura?.codigo ?? e.creado
 
+/** Una función puede guardar la cuenta en una variable local antes de devolverla.
+ * Exige una guarda sobre un parámetro al inicio, sin aserciones de resultados ni funciones anidadas. */
+function devuelveVariable(parametros: string, cuerpo: string, archivo: string) {
+  const lineas = cuerpo
+    .split(/[;\n]/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const guarda = /^assert(?:\.ok)?\s*(?:\(\s*)?([A-Za-z_]\w*)\s*(?:[<>!=]=?|is\b)/.exec(lineas[0] ?? "")
+  if (!guarda || !parametros.split(",").some((p) => p.trim().split(/[:=]/, 1)[0]?.trim() === guarda[1])) return false
+  const calculadas = new Set<string>()
+  for (const l of lineas.slice(1)) {
+    if (/\b(?:assert|expect|def|class|function|lambda)\b|=>/.test(l)) return false
+    const retorno = /^return\s+([A-Za-z_]\w*)$/.exec(l)
+    if (retorno) return calculadas.has(retorno[1]!)
+    const asignacion = /^(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*([+\-*/%]?=)(?!=)/.exec(l)
+    if (!asignacion) continue
+    const nombre = asignacion[1]!
+    if (CambioLogica.nivel([l], archivo) === "calculo") calculadas.add(nombre)
+    else if (asignacion[2] === "=") calculadas.delete(nombre)
+  }
+  return false
+}
+
 /** Una guarda de entrada no contrasta el valor que calcula y devuelve la propia función.
  * Solo se decide con el archivo entero, nunca con líneas sueltas de un parche. */
 export function calculaResultado(archivo: string, codigo: string) {
@@ -45,16 +68,19 @@ export function calculaResultado(archivo: string, codigo: string) {
       return true
     for (const funcion of texto.split(/^def\s+\w+\s*\(/m).slice(1)) {
       const cuerpo = funcion.split(/\n(?=\S)/, 1)[0]!
+      const cabecera = /^([^\n()]*)\)\s*(?:->[^:\n]+)?:[ \t]*\n/.exec(cuerpo)
+      if (cabecera && devuelveVariable(cabecera[1]!, cuerpo.slice(cabecera[0].length), archivo)) return true
       if (/^[ \t]+assert\s/m.test(cuerpo) && cuerpo.split("\n").some((l) => /^\s+return\s/.test(l) && calculo(l)))
         return true
     }
     return false
   }
   const funciones = texto.matchAll(
-    /\bexport\s+(?:default\s+)?(?:function\s+\w+|(?:const|let)\s+\w+\s*=)\s*\([^()]*\)\s*(?:=>\s*)?\{([^{}]*)\}/g,
+    /\bexport\s+(?:default\s+)?(?:function\s+\w+|(?:const|let)\s+\w+\s*=)\s*\(([^()]*)\)\s*(?:=>\s*)?\{([^{}]*)\}/g,
   )
-  for (const [, cuerpo] of funciones) {
+  for (const [, parametros, cuerpo] of funciones) {
     if (!cuerpo || !/\bassert(?:\.\w+)?\s*\(/.test(cuerpo)) continue
+    if (devuelveVariable(parametros!, cuerpo, archivo)) return true
     if (
       cuerpo
         .split(/[;\n]/)
