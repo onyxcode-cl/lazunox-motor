@@ -94,6 +94,11 @@ describe("lectura de una orden ya ejecutada", () => {
     "node x.mjs 2>&1 && git status",
     "node - <<'FIN' && echo listo\na || b; c | d\nFIN",
     "node -e 'a | b; c || d'",
+    "cat a | node x.mjs",
+    "time cat a | node x.mjs",
+    "set -o pipefail; cat a | node x.mjs | tail -3",
+    "true || cat a | cat; node x.mjs",
+    "! cat a | false && node x.mjs",
   ])("su fallo se vería: %s", (orden) => expect(prueba(orden)?.acredita).toBe(true))
 
   test.each([
@@ -102,6 +107,15 @@ describe("lectura de una orden ya ejecutada", () => {
     "node x.mjs | tail -3",
     "node x.mjs & wait",
     "! node x.mjs",
+    "! cat a | node x.mjs",
+    "true || cat a | node x.mjs",
+    "true || cat a | cat | node x.mjs",
+    "set -o pipefail; ! cat a | node x.mjs | tail -3",
+    "time ! cat a | node x.mjs",
+    "time -p ! cat a | node x.mjs",
+    "set -e; if cat a | node x.mjs; then true; fi",
+    "set -e; if false; then true; elif cat a | node x.mjs; then true; fi",
+    "set -e; while cat a | node x.mjs; do break; done",
     "if node x.mjs; then echo a; fi",
     "true || node x.mjs",
     "false && node x.mjs || echo ok",

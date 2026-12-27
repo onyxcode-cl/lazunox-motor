@@ -184,14 +184,17 @@ export function segmentos(orden: string, conservarPrefijo = false, salida?: stri
       if (partes[j]!.sigue === "&&" && !acredita(j)) return false
     return true
   }
-  return partes.map((p, i) => ({
-    texto: conservarPrefijo ? p.texto : p.texto.replace(PREFIJO, ""),
-    acredita:
-      acredita(i) &&
-      corrio(i) &&
-      partes[i - 1]?.sigue !== "||" &&
-      !/^(?:!|(?:if|while|until|for|case|do|then|else)\b)/.test(p.texto),
-  }))
+  // La tubería completa puede omitirse, invertirse o servir de condición, incluso con `set -e`.
+  let condicionada = false
+  return partes.map((p, i) => {
+    const anterior = partes[i - 1]?.sigue
+    if (anterior !== "|") condicionada = anterior === "||"
+    condicionada ||= /^(?:!|time\s+(?:-p\s+)?!|(?:if|elif|while|until|for|case|do|then|else)\b)/.test(p.texto)
+    return {
+      texto: conservarPrefijo ? p.texto : p.texto.replace(PREFIJO, ""),
+      acredita: !condicionada && acredita(i) && corrio(i),
+    }
+  })
 }
 
 export * as OrdenShell from "./orden-shell"
