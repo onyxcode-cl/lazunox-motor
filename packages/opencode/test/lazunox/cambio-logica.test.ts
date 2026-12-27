@@ -111,6 +111,61 @@ describe("lectura de una orden ya ejecutada", () => {
     "node - <<'FIN' | cat\na\nFIN",
   ])("quedaría tapado: %s", (orden) => expect(prueba(orden)?.acredita).toBe(false))
 
+  const FALLA = "python3 - <<'PY'\nassert 1 == 2\nPY"
+  const ESTADO = 'echo "exit=$?"'
+  const acredita = (orden: string, salida: string | undefined, programa = "python3") =>
+    OrdenShell.segmentos(orden, false, salida).find((s) => s.texto.includes(programa))?.acredita
+
+  test.each<[string, string]>([
+    [`${FALLA}\n${ESTADO}`, "exit=0\n"],
+    [`${FALLA}\n${ESTADO}\necho fin`, "listo\nexit=0\nfin\n"],
+    [`cd a && ${FALLA}\necho salida: $?`, "salida: 0\n"],
+    [`"/opt/mi app/python3" a.py; ${ESTADO}; ./otro.sh`, "exit=0\n"],
+    [`python3 a.py; ${ESTADO}; ls`, "todo bien\r\nexit=0\r\nREADME\r\n"],
+    [`python3 a.py; ${ESTADO}\npython3 b.py; ${ESTADO}`, "exit=0\nexit=0\n"],
+  ])("el estado impreso justo detrás deja ver que terminó bien: %s", (orden, salida) => {
+    expect(acredita(orden, salida)).toBe(true)
+    // Sin la salida, o si está recortada, la orden sola sigue sin decirlo.
+    expect(acredita(orden, undefined)).toBe(false)
+    expect(acredita(orden, salida.replaceAll("=0", "=1").replaceAll(": 0", ": 1"))).toBe(false)
+  })
+
+  test.each<[string, string, string]>([
+    ["se omite tras un «o» con tubería", `true || : | ${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["se invierte el estado de la tubería", `! : | ${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["se invierte el estado", `! ${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["rama que no corre", `if false; then\n${FALLA}\n${ESTADO}\nelse\necho "exit=0"\nfi`, "exit=0\n"],
+    ["rama que no corre y el 0 lo escribe otro", `if false; then\n${FALLA}\n${ESTADO}\nelse\nsh b.sh\nfi`, "exit=0\n"],
+    ["bucle sin vueltas", `for x in; do\n${FALLA}\n${ESTADO}\ndone\nsh b.sh`, "exit=0\n"],
+    ["caso que no coincide", `case a in\nb)\n${FALLA}\n${ESTADO}\n;;\nesac\nsh b.sh`, "exit=0\n"],
+    ["función que nadie llama", `f() {\n${FALLA}\n${ESTADO}\n}\nsh b.sh`, "exit=0\n"],
+    ["función con la llave aparte", `function f\n{\n${FALLA}\n${ESTADO}\n}\nsh b.sh`, "exit=0\n"],
+    ["la shell termina antes", `sh b.sh\nexit 0\n${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["otro programa sustituye a la shell", `exec sh b.sh\n${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["otro guion corre dentro de la misma shell", `. ./b.sh\n${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["la salida excede el límite de lectura", `${FALLA}\n${ESTADO}`, "x".repeat(1_000_000) + "\nexit=0\n"],
+    ["la lista es demasiado larga", "pwd; ".repeat(130) + FALLA + "\n" + ESTADO, "exit=0\n"],
+    ["el mismo estado puede omitirse", `python3 a.py && ${ESTADO}\n${FALLA}\n${ESTADO}`, "exit=0\nexit=0\n"],
+    ["una orden que no se conoce", `$ORDEN\n${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["la sesión cambia cómo sale", `trap 'echo "exit=0"; exit 0' EXIT\n${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["`set -e` ya no rige", `set -e\nset +e\n${FALLA}\n${ESTADO}`, "exit=0\n"],
+    ["el fallo se tapa con un «o»", `${FALLA.replace("<<'PY'", "<<'PY' || true")}\n${ESTADO}`, "exit=0\n"],
+    ["tubería", `${FALLA.replace("<<'PY'", "<<'PY' | tail -3")}\n${ESTADO}`, "exit=0\n"],
+    ["en segundo plano", `python3 a.py &\n${ESTADO}`, "exit=0\n"],
+    ["el estado es de otra orden", `${FALLA}\nls\n${ESTADO}`, "exit=0\n"],
+    ["el 0 está escrito a mano", `${FALLA}\necho "exit=0"`, "exit=0\n"],
+    ["otra línea igual en la orden", `${FALLA}\n${ESTADO}\necho "exit=0"`, "exit=0\nexit=0\n"],
+    ["el programa escribe lo mismo", `python3 a.py\n${ESTADO}`, "exit=0\nexit=1\n"],
+    ["el programa deja una línea sin acabar", `python3 a.py\n${ESTADO}`, "exit=0\nfooexit=1\n"],
+    ["el estado va a un archivo", `python3 a.py\n${ESTADO} > r.txt`, "exit=0\n"],
+    ["el estado va a una tubería", `python3 a.py\n${ESTADO} | cat`, "exit=0\n"],
+    ["un número suelto puede ser un resultado", "python3 a.py\necho $?", "0\n"],
+    ["comillas simples: no se sustituye", `python3 a.py\necho 'exit=$?'`, "exit=0\n"],
+    ["un mensaje de éxito no es el estado", `python3 - <<'PY'\nprint("todo bien")\nPY\nls`, "todo bien\n"],
+  ])("no acredita si no se puede demostrar qué corrió: %s", (_, orden, salida) =>
+    expect(acredita(orden, salida)).toBe(false),
+  )
+
   test("quita lo que va delante y conserva el documento en línea con su orden", () => {
     expect(OrdenShell.segmentos('A=1 timeout 5 node x.mjs "a;b"')[0]!.texto).toBe('node x.mjs "a;b"')
     const [a, b] = OrdenShell.segmentos("cat > a.py <<'E' && python3 a.py\nassert 1; x\nE\necho fin")

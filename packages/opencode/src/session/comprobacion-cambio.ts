@@ -793,7 +793,7 @@ export function resumir(
   let posterior: Resultado["posterior"]
   let ultimaPrueba = 0
   for (const c of ejecuciones) {
-    const partes = OrdenShell.segmentos(c.orden)
+    const partes = OrdenShell.segmentos(c.orden, false, c.exit === 0 && !c.truncada ? c.salida : undefined)
     for (const [i, segmento] of partes.entries()) {
       const r = evaluar(
         segmento,

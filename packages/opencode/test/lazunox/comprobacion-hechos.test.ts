@@ -76,6 +76,52 @@ const contraste = (modulo = "tarifa") =>
   `node -e "import('./${modulo}.mjs').then(m => { for (let i = 0; i < 99; i++) assert.equal(m.${modulo}(i, 3), i) })"`
 const RANGO = "import { tarifa } from './tarifa.mjs'\nfor (let i = 0; i < 99; i++) assert.equal(tarifa(i, 3), i)\n"
 
+describe("órdenes detrás de la comprobación", () => {
+  const cambio: Hecho = {
+    ...editar("tarifa.py"),
+    metadata: { diff: "@@ -1,2 +1,2 @@\n def tarifa(a, b):\n-    return a\n+    return a * b // 3\n" },
+  }
+  const recorre = (cuerpo: string) =>
+    `python3 - <<'PY'\nfrom tarifa import tarifa\nfor a in range(60):\n    for b in range(1, 20):\n        ${cuerpo}\nprint("todo bien")\nPY\n`
+  const BIEN = recorre("assert tarifa(a, b) == sum(a for _ in range(b)) // 3")
+  const ESTADO = 'echo "exit=$?"'
+  const correr = (orden_: string, salida: string, metadata = {}) => estado([cambio], [orden(orden_, metadata, salida)])
+
+  test("el estado impreso justo detrás basta, también con más órdenes", () => {
+    expect(correr(BIEN + ESTADO, "todo bien\nexit=0\n").estado).toBe("suficiente")
+    expect(correr(`${BIEN + ESTADO}\npython3 tarifa.py 3 4`, "todo bien\nexit=0\n4\n").estado).toBe("suficiente")
+  })
+
+  test.each<[string, string, string]>([
+    ["el estado impreso no es 0", BIEN + ESTADO, "AssertionError\nexit=1\n"],
+    ["un mensaje propio no es el estado", BIEN + "python3 tarifa.py 3 4", "todo bien\n4\n"],
+    ["la rama no corrió", `if false; then\n${BIEN}${ESTADO}\nelse\necho "exit=0"\nfi`, "exit=0\n"],
+    ["la tubería lo tapa", BIEN.replace("<<'PY'", "<<'PY' | tail -3") + ESTADO, "todo bien\nexit=0\n"],
+  ])("sigue sin verse si %s", (_, orden_, salida) =>
+    expect(correr(orden_, salida)).toMatchObject({ estado: "insuficiente", motivo: "salida" }),
+  )
+
+  test("sigue sin verse si la salida está recortada", () =>
+    expect(correr(BIEN + ESTADO, "todo bien\nexit=0\n", { truncated: true }).motivo).toBe("salida"))
+
+  test.each<[string, string, string]>([
+    ["contraste", "no compara lo que cambió", recorre("tarifa(a, b); assert a + b == b + a")],
+    ["casos", "prueba un solo valor", recorre("pass").replace("print(", "assert tarifa(3, 4) == 4\nprint(")],
+    ["sueltas", "ata una entrada a la otra", recorre("assert tarifa(a, a) == sum(a for _ in range(a)) // 3")],
+  ])("ver el estado no la vuelve suficiente: %s, %s", (motivo, _, programa) => {
+    expect(correr(programa, "todo bien\n").motivo as string).toBe(motivo)
+    expect(correr(programa + ESTADO, "todo bien\nexit=0\n").motivo as string).toBe(motivo)
+  })
+
+  test("un fallo anterior solo se supera repitiendo el mismo programa con el estado a la vista", () => {
+    const tras = (orden_: string, salida: string) =>
+      estado([cambio], [orden(BIEN, { exit: 1 }, "AssertionError")], [cambio], [orden(orden_, {}, salida)])
+    expect(tras(BIEN + ESTADO, "todo bien\nexit=0\n").fallo).toBe(false)
+    expect(tras(BIEN + ESTADO, "AssertionError\nexit=1\n")).toMatchObject({ fallo: true, otra: "tapada" })
+    expect(tras(BIEN + "ls", "todo bien\nREADME\n")).toMatchObject({ fallo: true, otra: "tapada" })
+  })
+})
+
 describe("salir bien antes de comparar", () => {
   const enJs = (antes: string, despues = "") =>
     `import assert from 'node:assert/strict'\nimport { tarifa } from './tarifa.mjs'\n${antes}\nfor (let a = 0; a < 60; a++) for (let b = 1; b < 20; b++) assert.equal(tarifa(a, b), Number((BigInt(a) * BigInt(b)) / 3n))\n${despues}`

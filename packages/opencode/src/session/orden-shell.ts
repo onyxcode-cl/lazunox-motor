@@ -9,8 +9,58 @@ export interface Segmento {
 const PREFIJO =
   /^(?:(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"']*)|env|time|command|exec|timeout\s+(?:-\S+\s+)*\S+|npx|bunx|(?:pnpm|yarn|npm)\s+exec|(?:uv|poetry|pipenv)\s+run)\s+)+/
 
-/** Separa por `;`, `&&`, `||`, `|`, `&` y saltos de línea fuera de comillas, sustituciones y documentos en línea. */
-export function segmentos(orden: string, conservarPrefijo = false): Segmento[] {
+/** `echo "exit=$?"` o `echo salida: $?`. Sin una palabra delante, el número podría ser un resultado del programa. */
+const ESTADO =
+  /^echo (?:"([^"$`\\!\n]*\p{L}[^"$`\\!\n\d]*)\$\?"|((?:[\p{L}_][\p{L}_=:.,-]* )*[\p{L}_][\p{L}_=:.,-]* ?)\$\?)$/u
+/**
+ * Órdenes que no pueden cortar la shell, saltarse la parte siguiente ni cambiar su estado: estas, o un programa por su ruta, que nunca es
+ * parte de la propia shell. Cualquier otra deja la duda.
+ */
+const LLANA =
+  /^(?:[A-Z_]+=[\w./:-]* )*(?:python[\d.]*|py|node|bun|deno|tsx|ruby|php|pytest|cd|echo|printf|pwd|ls|cat|head|tail|wc|grep|rg|diff|git|"[^"$`\\\n]*\/[^"$`\\\n]*"|[\w.~+-]*\/[\w./+-]*)(?: +[^\s(]|$)/
+
+/**
+ * Partes que imprimieron un 0 como estado de lo anterior. Solo en una lista llana, unida con `&&`, `;` o saltos de línea: ahí el `echo` corre
+ * siempre y escribe una línea por fuerza. Si su texto aparece en cualquier otro sitio no se sabe quién la escribió, y no cuenta.
+ */
+function ceros(orden: string, partes: readonly { texto: string; sigue: string }[], salida: string) {
+  // No multiplicar el trabajo por el número de marcas en listas extensas.
+  // Fuera de estos límites sigue mandando el código de salida de la orden.
+  if (partes.length > 128 || salida.length > 1_000_000 || orden.length > 1_000_000) return
+  if (!partes.every((p) => /^(?:|&&|;|\n)$/.test(p.sigue) && LLANA.test(p.texto))) return
+  const informes = partes.flatMap(({ texto }, i) => {
+    if (texto.length > 256) return []
+    const m = ESTADO.exec(texto)
+    return m ? [{ i, antes: m[1] ?? m[2]! }] : []
+  })
+  if (!informes.length) return
+  const grupos = Map.groupBy(informes, (x) => x.antes)
+  if (grupos.size > 16) return
+  const coincide = (texto: string, parte: string, cantidad: number) => {
+    let inicio = 0
+    for (let n = 0; n < cantidad; n++) {
+      const i = texto.indexOf(parte, inicio)
+      if (i < 0) return false
+      inicio = i + parte.length
+    }
+    return texto.indexOf(parte, inicio) === -1
+  }
+  const lineas = salida.split(/\r?\n/)
+  const vistos = new Set<number>()
+  for (const [antes, grupo] of grupos) {
+    if (grupo.some(({ i }) => partes[i - 1]?.sigue === "&&")) continue
+    if (!coincide(orden, antes, grupo.length) || !coincide(salida, antes, grupo.length)) continue
+    if (lineas.filter((l) => l === antes + "0").length !== grupo.length) continue
+    for (const { i } of grupo) vistos.add(i)
+  }
+  return vistos
+}
+
+/**
+ * Separa por `;`, `&&`, `||`, `|`, `&` y saltos de línea fuera de comillas, sustituciones y documentos en línea. Con `salida`, el texto
+ * completo que dejó la orden, también cuenta el estado que ella misma imprimió en una lista llana.
+ */
+export function segmentos(orden: string, conservarPrefijo = false, salida?: string): Segmento[] {
   const partes: { texto: string; sigue: string }[] = []
   let texto = ""
   let comilla = ""
@@ -106,6 +156,7 @@ export function segmentos(orden: string, conservarPrefijo = false): Segmento[] {
     }
     return { estricto, tuberia }
   })
+  const vistos = salida === undefined || !orden.includes("$?") ? undefined : ceros(orden, partes, salida)
   /** El fallo de la parte `i` llega al final, o corta la orden, sin que otra lo tape. */
   const acredita = (i: number) => {
     let lista = false
@@ -117,7 +168,8 @@ export function segmentos(orden: string, conservarPrefijo = false): Segmento[] {
       // Tras un && la tubería es de otra parte: si esta falla, ni siquiera arranca.
       else if (sigue === "|" && !lista && !opciones[j]!.tuberia) return false
       // Dentro de una lista con &&, `set -e` no corta por las partes anteriores a la última.
-      else if (sigue !== "|") return opciones[j]!.estricto && !lista
+      // Lo que imprime el estado justo detrás cuenta la lista entera, también lo unido con &&.
+      else if (sigue !== "|") return (opciones[j]!.estricto && !lista) || vistos?.has(j + 1) === true
     }
     return true
   }

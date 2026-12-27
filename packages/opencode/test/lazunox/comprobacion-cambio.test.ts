@@ -86,6 +86,36 @@ describe("bucle: un cambio de lógica sin contraste", () => {
   )
 
   it.instance(
+    "el estado impreso detrás de la comprobación cierra sin otra llamada si es 0, y no tapa un fallo",
+    () =>
+      Effect.gen(function* () {
+        const { llm, editar, bash, prompt, session } = yield* preparar()
+        yield* editar("floor", "ceil")
+        yield* bash(correr(CONTRASTE, '; echo "exit=$?"; ls'))
+        yield* llm.text("Listo.")
+        yield* prompt.loop({ sessionID: session.id })
+        expect(marcas((yield* todasLasPartes(session.id)).partes)).toEqual([])
+        expect(yield* llm.calls).toBe(3)
+      }),
+    { git: true },
+  )
+
+  it.instance(
+    "con el código mal, el mismo estado impreso no acredita y el cierre lo dice",
+    () =>
+      Effect.gen(function* () {
+        const { llm, editar, bash, prompt, session } = yield* preparar()
+        yield* editar("floor", "round")
+        yield* bash(correr(CONTRASTE, '; echo "exit=$?"; ls'))
+        yield* llm.text("Listo.")
+        yield* llm.text("Comprobado.")
+        yield* prompt.loop({ sessionID: session.id })
+        expect(marcas((yield* todasLasPartes(session.id)).partes)).toEqual(["pedir", "limite"])
+      }),
+    { git: true },
+  )
+
+  it.instance(
     "editar después de comprobar deja vieja la comprobación, y un fallo nuevo pide usarlo de contraejemplo",
     () =>
       Effect.gen(function* () {
@@ -341,7 +371,9 @@ describe("bucle: costo del cierre", () => {
           yield* prompt.cancel(session.id)
           yield* Fiber.await(fibra)
           // El turno extra se pidió y queda guardado; como se detuvo, el modelo ya no lo recibe.
-          expect(marcas((yield* sessions.messages({ sessionID: session.id })).flatMap((m) => m.parts))).toEqual(["pedir"])
+          expect(marcas((yield* sessions.messages({ sessionID: session.id })).flatMap((m) => m.parts))).toEqual([
+            "pedir",
+          ])
           expect(marcas((yield* todasLasPartes(session.id)).partes)).toEqual([])
         })
         yield* Effect.replicateEffect(cancelada, 5)
