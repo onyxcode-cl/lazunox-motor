@@ -2076,7 +2076,7 @@ const layer = Layer.effect(
       // Si falta una edición, espera su parche antes de analizar los programas. Con toda la
       // información a la vista solo se vuelve a analizar si llega un parche distinto del vacío.
       const conocido = porLeer.every((c) => c.conocido)
-      const directo = conocido ? ComprobacionCambio.resumir(msgs) : undefined
+      const directo = conocido ? ComprobacionCambio.resumir(msgs, undefined, undefined, "paso") : undefined
       const rapido = directo && ComprobacionCambio.nota(directo, dadas)
       if (conocido && !rapido) return
       const parches = porLeer.length
@@ -2084,7 +2084,10 @@ const layer = Layer.effect(
         : undefined
       const nota =
         parches?.size || !conocido
-          ? ComprobacionCambio.nota(ComprobacionCambio.alLeer(directo, ComprobacionCambio.resumir(msgs, parches)), dadas)
+          ? ComprobacionCambio.nota(
+              ComprobacionCambio.alLeer(directo, ComprobacionCambio.resumir(msgs, parches, undefined, "paso")),
+              dadas,
+            )
           : rapido
       if (!nota) return
       const { part, state } = destino
@@ -2128,7 +2131,8 @@ const layer = Layer.effect(
         const directo = porLeer.every((c) => c.conocido) ? ComprobacionCambio.resumir(historial) : undefined
         if (directo && !ComprobacionCambio.falta(directo)) return
         const leer = yield* lectorParches(input.leidos, real?.info.id)
-        const parches = porLeer.length ? yield* leerParches(porLeer, leer) : undefined
+        const pedidos = ComprobacionCambio.porConfirmar(directo, porLeer)
+        const parches = pedidos.length ? yield* leerParches(pedidos, leer) : undefined
         const visto =
           directo && !parches?.size
             ? directo
@@ -2153,7 +2157,7 @@ const layer = Layer.effect(
           sin && ComprobacionCambio.soloDuda(visto)
             ? sin
             : ComprobacionCambio.alLeer(sin, ComprobacionCambio.resumir(historial, parches, revertidos))
-        return ComprobacionCambio.falta(resultado) ? resultado : undefined
+        return ComprobacionCambio.trasRevertir(visto, resultado, revertidos)
       })
       if (!afirmacion && !cambio) return
       const agent = yield* agents.get(lastUser.agent)

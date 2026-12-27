@@ -320,6 +320,22 @@ describe("la comprobación vive en un archivo y la orden no cambia", () => {
     })
     const prepara = [editar("int(t / c + 0.5)", "empaque.py"), archivo(original, false)]
     const corre = orden("python3 revisa.py")
+    test("volver al original y cambiar la referencia tras un fallo conserva solo el aviso", () => {
+      const revertidos = new Set([path.resolve("/p/empaque.py")])
+      const compara = (antes: Hecho, despues: string) => {
+        const { r, mensajes } = seguir(prepara, [antes], [editar("t // c", "empaque.py")], [archivo(despues)], [corre])
+        const neto = ComprobacionCambio.resumir(mensajes, undefined, revertidos)
+        return ComprobacionCambio.trasRevertir(r, neto, revertidos)
+      }
+      const fallo = orden("python3 revisa.py", 1)
+      const modificado = original.replace("(a + b - 1) // b", "a // b")
+      const aviso = compara(fallo, modificado)
+      expect(aviso).toMatchObject({ otra: "cambiado", archivos: ["empaque.py"] })
+      expect(ComprobacionCambio.siguiente(aviso!, new Set())).toBeUndefined()
+      expect(compara(corre, modificado)).toBeUndefined()
+      expect(compara(fallo, original.replace("range(61)", "range(80)"))).toBeUndefined()
+      expect(compara({ ...fallo, output: "NameError: variable desconocida" }, modificado)).toBeUndefined()
+    })
     const circular = archivo(original.replace("(a + b - 1) // b", "cajas(a, b)"))
     const margen = archivo(
       "import math\n" + original.replace("cajas(a, b) == debe", "math.isclose(cajas(a, b), debe, abs_tol=1)"),

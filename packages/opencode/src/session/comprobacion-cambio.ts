@@ -3,6 +3,7 @@ import path from "node:path"
 import { CambioLogica } from "./cambio-logica"
 import { Continuidad } from "./continuidad"
 import { EntornoPrueba } from "./entorno-prueba"
+import { GuionPendiente } from "./guion-pendiente"
 import { OrdenShell } from "./orden-shell"
 import { ProgramaAmpliado } from "./programa-ampliado"
 import { ProgramaComprobacion } from "./programa-comprobacion"
@@ -52,8 +53,12 @@ export interface Resultado {
   otra?: "distinta" | "tapada" | "arranque" | "esperado" | "cambiado"
   /** Cambiaron el cálculo y la referencia entre dos comprobaciones que pasaron. */
   criteriosCambiados?: string[]
+  /** Una aserción falló y luego se cambió su referencia sin volver a acreditar la original. */
+  referenciasPendientes?: string[]
   /** Rutas de los guiones debilitados antes de correr. No hay dos éxitos que comparar. */
   pruebasDebilitadas?: string[]
+  /** Guion con lógica propia cuya última versión quedó sin ejecutar al cerrar. */
+  sinLanzar?: boolean
   /** Con `esperado`: la orden que falló llevaba también las pruebas del proyecto, y no consta que pasaran. */
   suite?: boolean
   /** Lo único que corrió sobre la versión final, si no llega a ser una comprobación del cambio. */
@@ -265,6 +270,7 @@ export function resumir(
   messages: readonly SessionV1.WithParts[],
   parches: Parches = new Map(),
   revertidos: ReadonlySet<string> = new Set(),
+  fase: "paso" | "cierre" = "cierre",
 ): Resultado {
   const pasos = turno(messages)
   const ajenos = new Set<string>()
@@ -302,12 +308,14 @@ export function resumir(
     CambioLogica.esPrueba(e.archivo) ||
     (/\bassert\w*\b|\bexpect\s*\(|\bexit(?:Code)?\b/.test(e.parche) &&
       !/^[- ]/m.test(e.parche.replace(/^(?:---|\+\+\+|@@|diff |index |new file|===|Index:|\\).*$/gm, "")) &&
-      [...nombres].some((n) => n !== ProgramaComprobacion.modulo(e.archivo) && nombra(e.parche, n)))
+      [...nombres].some((n) => n !== ProgramaComprobacion.modulo(e.archivo) && nombra(e.parche, n)) &&
+      !(e.escritura && GuionPendiente.calculaResultado(e.archivo, e.escritura.codigo)))
   const ejecuciones = corridas(pasos)
   // Solo cambia el papel del archivo si se puede reconstruir TODA su historia en este pedido.
   // Una edición incompleta, un script mixto o una última versión sin ejecutar conservan el tratamiento normal.
   const verificadores = new Set<string>()
   const primeras = new Map<string, string>()
+  const antesDelContraste = new Set<string>()
   if (ediciones.some((e) => e.edicion || (e.escritura && e.creado))) {
     const porRuta = Map.groupBy(ediciones, (e) => path.normalize(e.archivo))
     const destinos = [...porRuta].flatMap(([ruta, historial]) =>
@@ -319,7 +327,22 @@ export function resumir(
     for (const [ruta, historial] of porRuta) {
       const primero = historial[0]!
       const ultimo = historial.at(-1)!
-      if (historial.length < 2 || !primero.creado || ajenos.has(ruta) || !deComprobar(primero)) continue
+      if (historial.length < 2 || !primero.creado || ajenos.has(ruta)) continue
+      if (historial.length === 2 && (ultimo.escritura || ultimo.edicion) && ruta.endsWith(".py")) {
+        const directas = ejecuciones.filter((c) => {
+          if (c.inicio < primero.fin || c.truncada) return false
+          const invoca = /^(?:python[0-9.]*|py)\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))$/.exec(normal(c.orden))
+          return !!invoca && path.resolve(c.carpeta, invoca[1] ?? invoca[2] ?? invoca[3]!) === ruta
+        })
+        const reparada = VerificadorEditado.reparacion(ruta, historial, destinos, directas)
+        if (reparada) {
+          for (const [i, paso] of historial.entries()) paso.completo = reparada.textos[i]
+          if (reparada.ignorar) antesDelContraste.add(reparada.ignorar)
+          verificadores.add(ruta)
+          continue
+        }
+      }
+      if (!deComprobar(primero)) continue
       if (ultimo.escritura) {
         if (!VerificadorEditado.escritas(historial)) continue
         primeras.set(ruta, primero.creado)
@@ -372,9 +395,36 @@ export function resumir(
     autora = e.parte
   }
   const cambiados = [...logica].filter(([, c]) => c.nivel)
+  // Escribir un guion y lanzarlo en el paso siguiente es normal. Buscar omisiones solo en el cierre.
+  const comprobados: (ProgramaComprobacion.Programa & { inicio: number })[] = []
+  const pendienteDeEjecucion = (estado: "ninguna" | "anterior"): Resultado | undefined => {
+    if (fase === "paso") return
+    const pendientes = GuionPendiente.detectar({
+      pasos,
+      ediciones,
+      revertidos,
+      deComprobar,
+      comprobados,
+      soloLee,
+      nombra,
+      normal,
+    })
+    if (!pendientes.length) return
+    const archivos = pendientes.map((p) => path.basename(p.archivo))
+    return {
+      estado,
+      nivel: pendientes.some((p) => p.nivel === "calculo") ? "calculo" : "decision",
+      archivos,
+      rutas: pendientes.map((p) => p.archivo),
+      editados: archivos,
+      fallo: false,
+      sinLanzar: true,
+    }
+  }
   const archivos = cambiados.map(([archivo]) => path.basename(archivo))
   const rutas = cambiados.map(([archivo]) => archivo)
-  if (!cambiados.length) return { estado: "no_aplica", archivos, rutas, fallo: false }
+  if (!cambiados.length)
+    return pendienteDeEjecucion("ninguna") ?? { estado: "no_aplica", archivos, rutas, fallo: false }
   const nivel: CambioLogica.Nivel = cambiados.some(([, c]) => c.nivel === "calculo") ? "calculo" : "decision"
   const auxiliares = ediciones.filter((e) => !logica.get(path.normalize(e.archivo))?.nivel)
   const objetivos = cambiados.map(([ruta, c]) => ({
@@ -512,11 +562,28 @@ export function resumir(
             .map((codigo) => programa(codigo, path.dirname(path.resolve(cwd, guion))))),
     ]
     const callado = !c.salida.trim() || c.salida.trim() === "(no output)"
+    const rutaDirecta = guion && path.resolve(cwd, guion)
+    const lanzador =
+      callado &&
+      python &&
+      rutaDirecta &&
+      logica.get(rutaDirecta)?.nivel === "decision" &&
+      !suplantable(cwd) &&
+      GuionPendiente.lanzador({
+        archivo: rutaDirecta,
+        cwd,
+        ediciones,
+        objetivos,
+        corrida: c,
+        acredita: segmento.acredita,
+      })
+        ? rutaDirecta
+        : undefined
     // El propio archivo cambiado, lanzado como programa, se ejercita si deja ver algo.
     const lanzado = objetivos.filter(
       ({ ruta }) =>
-        !callado &&
-        ((guion !== undefined && path.resolve(cwd, guion) === ruta) ||
+        (!callado || ruta === lanzador) &&
+        (rutaDirecta === ruta ||
           (/\s-m\s+([\w.]+)/.exec(texto)?.[1] ?? "").split(".").join("/") ===
             path
               .relative(cwd, ruta)
@@ -535,7 +602,8 @@ export function resumir(
     })
     const temas = [...new Set([...vistos.flatMap((v) => v.temas), ...lanzado.map((o) => o.ruta)])]
     // Un tiempo agotado o una señal no demuestran ninguna diferencia.
-    const parado = Number.isSafeInteger(c.exit) && c.exit !== 0 && noArranca(c.exit!, c.salida)
+    const parado =
+      Number.isSafeInteger(c.exit) && c.exit !== 0 && (antesDelContraste.has(c.id) || noArranca(c.exit!, c.salida))
     const termino = Number.isSafeInteger(c.exit) && c.exit! >= 0 && c.exit! < 124
     const fallo = termino && c.exit !== 0 && !parado
     const datos = {
@@ -565,7 +633,7 @@ export function resumir(
       const cambio = logica.get(tema)!
       if (cambio.nivel !== "calculo") {
         // Ver correr lo que cambió basta, si se ve algo y el fallo no quedó tapado.
-        if (!contrastan.length && callado) return { motivo: "contraste" }
+        if (!contrastan.length && callado && tema !== lanzador) return { motivo: "contraste" }
         return !segmento.acredita &&
           (contrastan.length || /\b(?:\w*Error|Traceback|Exception|panic(?:ked)?)\b/.test(c.salida))
           ? { motivo: "salida" }
@@ -743,6 +811,7 @@ export function resumir(
         pendientes.add({
           orden: r.id,
           corrida: c.id,
+          asercion: !c.truncada && COMPARO.test(c.salida),
           cwd: r.cwd,
           pytest: r.pytest,
           paso: c.paso,
@@ -803,8 +872,11 @@ export function resumir(
         motivos.delete(tema)
         if (vigente) vigentes.add(tema)
       }
-      if (r.resultado === "visto" && r.limpia && r.archivo && r.temas.length === 1 && r.programas.length === 1)
+      if (r.resultado === "visto" && r.limpia && r.archivo && r.temas.length === 1 && r.programas.length === 1) {
+        if (fase === "cierre" && vigente && bien.has(r.temas[0]!))
+          comprobados.push({ ...r.programas[0]!, inicio: c.inicio })
         compararExitos(r, r.archivo, c, propia, bien)
+      }
       for (const p of dudosos.keys())
         if (
           r.resultado === "visto" &&
@@ -848,6 +920,17 @@ export function resumir(
               e.parte !== p.corrida,
           )
         const revisada = cubre && (corregido || contraejemplo(messages, p.inicio, c.inicio))
+        if (
+          fase === "cierre" &&
+          p.asercion &&
+          !p.existente &&
+          vigente &&
+          r.resultado === "visto" &&
+          r.limpia &&
+          p.temas.every((t) => bien.has(t)) &&
+          discrepa(r, p)
+        )
+          p.cambioReferencia = true
         if (misma || revisada) {
           pendientes.delete(p)
           if (!misma && !p.existente && r.resultado === "visto" && !mantiene(r, p))
@@ -860,9 +943,24 @@ export function resumir(
     }
   }
   const editados = cambiados.flatMap(([ruta, l]) => (l.fin > ultimaPrueba ? [path.basename(ruta)] : []))
-  const base = { nivel, archivos, rutas, fallo: pendientes.size > 0, contraste, posterior, editados }
+  const referenciasPendientes = [
+    ...new Set([...pendientes, ...dudosos.keys()].flatMap((p) => (p.cambioReferencia ? p.temas : []))),
+  ]
+  const base = {
+    nivel,
+    archivos,
+    rutas,
+    fallo: pendientes.size > 0,
+    contraste,
+    posterior,
+    editados,
+    ...(referenciasPendientes.length ? { referenciasPendientes } : {}),
+  }
   // Comprobar una cuenta no dice nada de otra que también cambió.
-  const faltan = cambiados.flatMap(([ruta, l]) => (l.nivel === "calculo" && !cubiertos.has(ruta) ? [ruta] : []))
+  // Un fallo de carga también queda pendiente aunque en otra ruta se haya probado un cálculo.
+  const faltan = cambiados.flatMap(([ruta, l]) =>
+    (l.nivel === "calculo" || motivos.get(ruta) === "arranque") && !cubiertos.has(ruta) ? [ruta] : [],
+  )
   const bien = [...vigentes].some((t) => cubiertos.has(t))
   if (pendientes.size) {
     const quedan = [...pendientes]
@@ -893,6 +991,8 @@ export function resumir(
   const formula = motivo === "copia" ? formulas.get(corto!) : undefined
   if (bien && !faltan.length) {
     const [duda] = dudosos.values()
+    const sinLanzar = dudosos.size === 0 ? pendienteDeEjecucion("anterior") : undefined
+    if (sinLanzar) return { ...sinLanzar, contraste, ...(cortos.size ? { corta: true } : {}) }
     if (!duda && referencias.size) {
       const criteriosCambiados = [...referencias.values()].flatMap((ref) =>
         ref.estado === "cambio" ? [path.basename(ref.prueba.temas[0]!)] : [],
@@ -914,7 +1014,7 @@ export function resumir(
       ...(duda ? { otra: duda } : {}),
     }
   }
-  if (bien)
+  if (bien || (motivo === "arranque" && corto && faltan.includes(corto)))
     return {
       ...base,
       rutas: faltan,
@@ -930,6 +1030,8 @@ export function resumir(
 /** Lo que una orden deja ver de un objetivo: por qué no vale, o con qué casos lo recorrió cada programa. */
 type Caso = { llamadas: VariedadCasos.Llamada[]; seguido: boolean; asertos: number }
 interface Pendiente {
+  asercion: boolean
+  cambioReferencia?: boolean
   orden: string
   cwd: string
   pytest: boolean
@@ -1085,6 +1187,29 @@ export function avisados(messages: readonly SessionV1.WithParts[]) {
 
 export const falta = (r: Resultado) => r.estado !== "no_aplica" && r.estado !== "suficiente"
 
+/** Deshacer una edición no demuestra que el código original pase la prueba que falló.
+ * Conservar solo la discrepancia documentada, sin pedir un nuevo turno ni alertar por dos éxitos. */
+export function trasRevertir(
+  visto: Resultado,
+  resultado: Resultado,
+  revertidos: ReadonlySet<string>,
+): Resultado | undefined {
+  if (falta(resultado)) return resultado
+  const rutas = visto.referenciasPendientes?.filter((ruta) => revertidos.has(ruta))
+  if (!rutas?.length) return
+  return {
+    estado: "por_confirmar",
+    archivos: rutas.map((ruta) => path.basename(ruta)),
+    rutas,
+    otra: "cambiado",
+    fallo: false,
+  }
+}
+
+/** Al cerrar solo falta averiguar si el parche modificó la lógica de estos guiones. */
+export const porConfirmar = <T extends { archivo: string }>(r: Resultado | undefined, porLeer: T[]) =>
+  r?.sinLanzar ? porLeer.filter((c) => r.rutas.includes(path.normalize(c.archivo))) : porLeer
+
 /** La versión final está comprobada, pero queda una duda sobre la exigencia anterior. */
 export const soloDuda = (r: Resultado) => !!r.otra && !r.fallo
 
@@ -1093,6 +1218,13 @@ export const soloDuda = (r: Resultado) => !!r.otra && !r.fallo
  * reescrito parece lógica sin comprobar: haría pedir otra comprobación en vez de lo que falta, o pedir donde solo había que avisar.
  */
 export function alLeer(directo: Resultado | undefined, leido: Resultado) {
+  if (directo?.sinLanzar) {
+    if (leido.fallo || !falta(leido) || leido.sinLanzar || soloDuda(leido)) return leido
+    const rutas = directo.rutas.filter((ruta) => leido.rutas.includes(ruta))
+    if (!rutas.length || rutas.length === directo.rutas.length) return directo
+    const archivos = rutas.map((ruta) => path.basename(ruta))
+    return { ...directo, rutas, archivos, editados: archivos }
+  }
   // Un fallo documentado tiene prioridad sobre una duda entre dos ejecuciones exitosas.
   if (directo?.criteriosCambiados && leido.fallo) return leido
   if (directo?.pruebasDebilitadas && falta(leido) && !soloDuda(leido)) {
@@ -1176,7 +1308,7 @@ interface Dadas {
 /** Qué indicación toca tras este paso, si toca alguna. */
 export function nota(visto: Resultado, dadas: Dadas): { tipo: Nota; texto: string; contraste?: string } | undefined {
   // Lo que se podía comprobar ya se comprobó: esa duda es para la persona, no otro encargo.
-  const r: Resultado = visto.otra === "cambiado" ? { ...visto, estado: "suficiente" } : visto
+  const r: Resultado = visto.otra === "cambiado" || visto.sinLanzar ? { ...visto, estado: "suficiente" } : visto
   if (falta(r) && !dadas.has("antes"))
     return {
       tipo: "antes",
@@ -1325,6 +1457,9 @@ export function texto(aviso: Aviso, r: Resultado) {
       : `Cambiaste la lógica de ${lista(r.archivos)} y falta una comprobación independiente posterior al último cambio. ${
           r.motivo ? porque(r) : "Repetir las pruebas que ya existían no la sustituye."
         } Hazla ahora, antes de cerrar.`,
+    r.sinLanzar
+      ? "Si ese archivo es la propia comprobación, basta con ejecutarlo en su versión final y corregir lo que falle."
+      : "",
     como(r),
     UNA_ORDEN,
     aviso === "pedir" ? REPETIR : "",
@@ -1353,6 +1488,8 @@ const SOLO = {
 /** Lo que ve la persona cuando el pedido se cierra sin poder confirmar el cambio. */
 export function limite(r: Resultado) {
   const de = lista(afectados(r))
+  if (r.sinLanzar)
+    return `Aviso de Lazunox: no consta que se ejecutara la última versión de ${de}, así que quedó sin comprobar.`
   if (r.pruebasDebilitadas && r.criteriosCambiados)
     return `Aviso de Lazunox: se relajó la comprobación de ${lista(r.criteriosCambiados)} antes de ejecutarla. Que pase ahora no confirma que se cumpla el criterio inicial.`
   if (r.criteriosCambiados)

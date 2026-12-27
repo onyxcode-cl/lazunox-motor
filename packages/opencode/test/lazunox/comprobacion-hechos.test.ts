@@ -775,3 +775,156 @@ describe("un fallo con objetos solo se da por superado si se repite de verdad", 
     expect(con(`${dos}\n${uno}`, `${dos}\n${uno}`)).toBe(false)
   })
 })
+
+describe("un archivo que compara algo y cuya última lógica nadie pudo ejecutar", () => {
+  const GUARDA = (cuenta: string) =>
+    `import { tarifa } from './tarifa.mjs'\nexport const cobro = (a, p) => {\n  if (p < 0) process.exit(1)\n  return ${cuenta}\n}\n`
+  const probado = [[editar()], [escribir("rango.mjs", RANGO)], [orden("node rango.mjs")]]
+
+  test("una aserción de entrada no verifica la función exportada que ni siquiera arrancó", () => {
+    const exportada = GUARDA("tarifa(a, 3) * * p").replace("if (p < 0) process.exit(1)", "assert.ok(p >= 0)")
+    const intento = orden("node cobro.mjs", { exit: 1 }, "SyntaxError: Unexpected token '*'")
+    const r = estado(...probado, [escribir("cobro.mjs", exportada)], [intento])
+    expect(r).toMatchObject({ estado: "insuficiente", motivo: "arranque", archivos: ["cobro.mjs"] })
+  })
+
+  test("la revisión de guiones omitidos espera al cierre y conserva los fallos al leer parches", () => {
+    const h = historia(...probado, [escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))])
+    expect(ComprobacionCambio.resumir(h, undefined, undefined, "paso").sinLanzar).toBeUndefined()
+    const cierre = ComprobacionCambio.resumir(h)
+    expect(cierre.sinLanzar).toBe(true)
+    const fallo = estado([editar()], [escribir("rango.mjs", RANGO)], [orden("node rango.mjs", { exit: 1 })])
+    expect(fallo.fallo).toBe(true)
+    expect(ComprobacionCambio.alLeer(cierre, fallo)).toBe(fallo)
+  })
+
+  test("un parche sin cambio lógico libera solo el archivo al que corresponde", () => {
+    const uno = escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))
+    const dos = escribir("abono.mjs", GUARDA("tarifa(a, 2) * p / 5"))
+    const r = estado(...probado, [uno], [dos])
+    expect(r.archivos).toEqual(["cobro.mjs", "abono.mjs"])
+    expect(ComprobacionCambio.alLeer(r, { ...r, sinLanzar: false, rutas: ["/p/abono.mjs"] })).toMatchObject({
+      archivos: ["abono.mjs"],
+      rutas: ["/p/abono.mjs"],
+      editados: ["abono.mjs"],
+      sinLanzar: true,
+    })
+  })
+
+  test("se pide, estuviera ya en el proyecto o sea nuevo", () => {
+    for (const exists of [true, false]) {
+      const r = estado(...probado, [{ ...escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2")), metadata: { exists } }])
+      expect(r).toMatchObject({ estado: "anterior", archivos: ["cobro.mjs"], nivel: "calculo", sinLanzar: true })
+      expect(ComprobacionCambio.siguiente(r, new Set())).toBe("pedir")
+      expect(ComprobacionCambio.texto("pedir", r)).toContain("Si ese archivo es la propia comprobación")
+      expect(ComprobacionCambio.limite(r)).toContain("no consta que se ejecutara la última versión de `cobro.mjs`")
+    }
+  })
+  test("también si es una comprobación reforzada después de lanzarla", () => {
+    expect(estado(...probado, [escribir("rango.mjs", RANGO.replace("i < 99", "i < 2 * 99"))])).toMatchObject({
+      estado: "anterior",
+      archivos: ["rango.mjs"],
+    })
+  })
+  test("y si no hay ningún otro cambio de código", () => {
+    const r = estado(
+      [
+        escribir(
+          "tarifa.mjs",
+          "// lo usa cobro\nexport const tarifa = (a, b) => {\n  if (!b) process.exit(1)\n  return a * b / 3\n}\n",
+        ),
+      ],
+      [escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p"))],
+    )
+    expect(r).toMatchObject({ estado: "ninguna", archivos: ["tarifa.mjs", "cobro.mjs"], sinLanzar: true })
+  })
+  test("mirar o seguir escribiendo no es ejecutarlo", () => {
+    const cobro = escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))
+    const lee: Hecho = { tool: "read", input: { filePath: "/p/cobro.mjs" } }
+    expect(estado(...probado, [cobro], [orden("git diff && cat cobro.mjs")], [lee]).sinLanzar).toBe(true)
+  })
+  test("si algo pudo ejecutarlo no se afirma nada", () => {
+    const cobro = escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))
+    const otras: Hecho[] = [
+      orden("node cobro.mjs"),
+      orden("npm run -s revisa"),
+      orden("for f in *.mjs; do node $f; done"),
+      orden("rm cobro.mjs"),
+      { tool: "task", input: { prompt: "revisa" } },
+      { tool: "shell_wait", input: { shell_id: "s1" }, metadata: { exit: 0 } },
+    ]
+    for (const otra of otras) expect(estado(...probado, [cobro], [otra]).estado).toBe("suficiente")
+    // Una vigilancia en segundo plano lo vuelve a lanzar sola.
+    const vigila = orden("node --watch cobro.mjs", { running: true, shellId: "s1" })
+    expect(estado([vigila], ...probado, [cobro]).estado).toBe("suficiente")
+  })
+  describe("si después corrió otra cosa", () => {
+    const nuevo = (archivo: string, contenido: string): Hecho => ({
+      ...escribir(archivo, contenido),
+      metadata: { exists: false },
+    })
+    const cobro = nuevo("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))
+    const rango = nuevo("rango.mjs", RANGO)
+    const corre = orden("node rango.mjs")
+
+    test("se pide si era nuevo y nada de lo que corrió podía cargarlo", () => {
+      const casos = [
+        estado([editar()], [cobro], [rango], [corre]),
+        estado([editar()], [cobro], [rango], [orden("cd /p && node ./rango.mjs")]),
+        estado([editar()], [cobro], [nuevo("LEEME.md", "Usa cobro.mjs")], [rango], [corre]),
+        estado(
+          [editar()],
+          [rango],
+          [cobro],
+          [orden("node rango.mjs && node cobro.mjs")],
+          [{ ...escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 5")), metadata: { exists: true } }],
+          [corre],
+        ),
+      ]
+      for (const r of casos) expect(r).toMatchObject({ archivos: ["cobro.mjs"], sinLanzar: true })
+    })
+    test("no, si ya existía o pudo cargarlo", () => {
+      const ayuda = nuevo("rango.mjs", "import { cobro } from './cobro.mjs'\nconsole.log(cobro(1, 2))\n" + RANGO)
+      const busca = nuevo(
+        "rango.mjs",
+        "import { readdirSync } from 'node:fs'\nfor (const f of readdirSync('.')) console.log(f)\n" + RANGO,
+      )
+      const casos = [
+        estado([editar()], [escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))], [rango], [corre]),
+        estado([editar()], [cobro], [ayuda], [corre]),
+        estado([editar()], [cobro], [busca], [corre]),
+        estado(
+          [editar()],
+          [cobro],
+          [rango],
+          [nuevo("package.json", '{"scripts":{"x":"node cobro.mjs"}}')],
+          [corre],
+          [orden("npm run x")],
+        ),
+        ...["npm run x", "node todo.mjs", "node $GUION", "for f in *.mjs; do node $f; done", "make", "node --test"].map(
+          (o) => estado([editar()], [cobro], [rango], [corre], [orden(o)]),
+        ),
+      ]
+      for (const r of casos) expect(r.sinLanzar).toBeUndefined()
+    })
+  })
+  test("cambiar solo comentarios o formato no cuenta", () => {
+    expect(
+      estado(...probado, [escribir("rango.mjs", "// tarifas\n" + RANGO.replace("(i, 3)", "( i, 3 )"))]).estado,
+    ).toBe("suficiente")
+  })
+  test("no se anota al escribirla: lo normal es lanzarla después", () => {
+    const r = estado(...probado, [escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))])
+    expect(ComprobacionCambio.nota(r, new Set())).toEqual(ComprobacionCambio.nota(estado(...probado), new Set()))
+    expect(ComprobacionCambio.nota(r, new Set(["ampliar"] as const))).toBeUndefined()
+  })
+  test("solo se leen los parches de ese archivo, y mandan si no cambió su lógica", () => {
+    const r = estado(...probado, [escribir("cobro.mjs", GUARDA("tarifa(a, 3) * p / 2"))])
+    expect(ComprobacionCambio.porConfirmar(r, [{ archivo: "/p/rango.mjs" }, { archivo: "/p/cobro.mjs" }])).toEqual([
+      { archivo: "/p/cobro.mjs" },
+    ])
+    const bien = estado(...probado)
+    expect(ComprobacionCambio.alLeer(r, bien)).toBe(bien)
+    expect(ComprobacionCambio.alLeer(r, { ...bien, estado: "ninguna" })).toBe(r)
+  })
+})
