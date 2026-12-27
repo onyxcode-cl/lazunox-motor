@@ -76,6 +76,74 @@ const contraste = (modulo = "tarifa") =>
   `node -e "import('./${modulo}.mjs').then(m => { for (let i = 0; i < 99; i++) assert.equal(m.${modulo}(i, 3), i) })"`
 const RANGO = "import { tarifa } from './tarifa.mjs'\nfor (let i = 0; i < 99; i++) assert.equal(tarifa(i, 3), i)\n"
 
+describe("salir bien antes de comparar", () => {
+  const enJs = (antes: string, despues = "") =>
+    `import assert from 'node:assert/strict'\nimport { tarifa } from './tarifa.mjs'\n${antes}\nfor (let a = 0; a < 60; a++) for (let b = 1; b < 20; b++) assert.equal(tarifa(a, b), Number((BigInt(a) * BigInt(b)) / 3n))\n${despues}`
+  const enPy = (antes: string, despues = "") =>
+    `import sys\nfrom tarifa import tarifa\n${antes}\nfor a in range(60):\n    for b in range(1, 20):\n        assert tarifa(a, b) == sum(a for _ in range(b)) // 3\n${despues}`
+  const corre = (archivo: string, codigo: string, inicial?: string) => {
+    const python = archivo.endsWith(".py")
+    const cambio = python
+      ? {
+          ...editar("tarifa.py"),
+          metadata: { diff: "@@ -1,2 +1,2 @@\n def tarifa(a, b):\n-    return a\n+    return a * b // 3\n" },
+        }
+      : editar()
+    return estado(
+      [cambio],
+      ...(inicial ? [[escribir(archivo, inicial)]] : []),
+      [escribir(archivo, codigo)],
+      [orden(`${python ? "python3" : "node"} ${archivo}`)],
+    )
+  }
+
+  test.each<[string, string, string]>([
+    ["ver.mjs", enJs(""), enJs("console.log('ok')\nprocess.exit(0)")],
+    ["ver.py", enPy(""), enPy("sys.exit(0)")],
+  ])(
+    "reescribir %s antes de ejecutarlo por primera vez no acredita las líneas posteriores",
+    (archivo, inicial, final) => {
+      const r = corre(archivo, final, inicial)
+      expect(ComprobacionCambio.falta(r)).toBe(true)
+      expect(ComprobacionCambio.siguiente(r, new Set())).toBe("pedir")
+    },
+  )
+
+  test.each([
+    ["ver.mjs", enJs("process.exit();")],
+    ["ver.mjs", enJs("if (tarifa(0, 1) === 0) {\n  console.log('ok')\n}\nprocess.exit(0)")],
+    ["ver.mjs", enJs("/* process.exit(0) */\nprocess.exit(0) // hecho")],
+    ["ver.py", enPy("print(tarifa(1, 2)); sys.exit()")],
+    ["ver.py", enPy("raise SystemExit")],
+    ["ver.py", enPy("sys.exit(None)")],
+    ["ver.py", enPy("sys.exit(False)")],
+    ["ver.py", enPy("raise SystemExit(0) # hecho")],
+  ])("lo que va detrás no corrió: %s %#", (archivo, codigo) => {
+    expect(ComprobacionCambio.siguiente(corre(archivo, codigo), new Set())).toBe("pedir")
+  })
+
+  test.each([
+    ["ver.mjs", enJs("", "console.log('ok')\nprocess.exit(0)\n")],
+    ["ver.mjs", enJs("if (process.argv[2] === 'nada')\n  process.exit(0)")],
+    ["ver.mjs", enJs("if (process.argv[2] === 'nada') { process.exit(0) }")],
+    ["ver.mjs", enJs("const sal = () => {\n  process.exit(0)\n}")],
+    ["ver.mjs", enJs("// process.exit(0)\nconst ayuda = 'usa process.exit(0)'")],
+    ["ver.mjs", enJs("const ayuda = `\nprocess.exit(0)\n`")],
+    ["ver.mjs", enJs("/* Uso:\nprocess.exit(0)\n*/")],
+    ["ver.mjs", enJs("process.on('SIGINT', () => process.exit(0))")],
+    ["ver.py", enPy("", "print('ok')\nsys.exit(0)\n")],
+    ["ver.py", enPy("if len(sys.argv) > 3:\n    sys.exit(0)")],
+    ["ver.py", enPy("if len(sys.argv) > 3: sys.exit(0)")],
+    ["ver.py", enPy("if len(sys.argv) > 3: print('fin'); sys.exit(0)")],
+    ["ver.py", enPy("sys.exit(0) if len(sys.argv) > 3 else None")],
+    ["ver.py", enPy("def sal():\n    sys.exit(0)\n")],
+    ["ver.py", enPy("# sys.exit(0)")],
+    ["ver.py", '"""Uso:\nsys.exit(0)\nal terminar bien.\n"""\n' + enPy("")],
+  ])("al final, condicional o dentro de un texto o una función, sí corrió: %s %#", (archivo, codigo) => {
+    expect(corre(archivo, codigo).estado).toBe("suficiente")
+  })
+})
+
 describe("qué acredita un cambio", () => {
   const conImportacion = (importa: string, cuerpo: string) =>
     estado(

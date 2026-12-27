@@ -13,6 +13,7 @@ import {
   AZAR,
   CIERRA,
   FIJO,
+  MAX_CODIGO,
   NOMBRE,
   NUMERO,
   TEXTO,
@@ -29,6 +30,7 @@ import {
   soloMuestra,
   todas,
   trozos,
+  valor,
 } from "./lectura-programa"
 import type { Instruccion, Nodo, Texto } from "./lectura-programa"
 import { ProgramaAmpliado } from "./programa-ampliado"
@@ -172,6 +174,95 @@ const condicion = (n: readonly Nodo[], python: boolean) => {
   const ultimo = n.at(-1)
   if (python) return { delante: n.slice(0, 1), partes: trozos(n.slice(1)) }
   return { delante: n.slice(0, -1), partes: esGrupo(ultimo, "(") ? trozos(ultimo.nodos) : [] }
+}
+
+/** Solo una igualdad sustituida por una comparación vacía o con margen de una unidad.
+ * No deducirlo de que falte una prueba de equivalencia. */
+export function debilita(nuevo: Texto, viejo: Texto, funciones: readonly string[]): boolean {
+  const python = nuevo.python
+  if (!funciones.length || python !== viejo.python || nuevo.codigo === viejo.codigo) return false
+  if (Math.max(nuevo.codigo.length, viejo.codigo.length) > MAX_CODIGO) return false
+  const propias = new Set(funciones)
+  // Solo una aserción, opcionalmente con una cuenta local, en el mismo recorrido sin ramas.
+  const prueba = (texto: Texto) => {
+    const leido = leer(texto)
+    if (!leido) return
+    let cuerpo: readonly Instruccion[] = leido.hechas
+    const bucles: string[] = []
+    while (cuerpo.length === 1 && cuerpo[0]!.nodos[0] === "for") {
+      const i = cuerpo[0]!
+      const fin = python ? i.nodos.indexOf(":") + 1 : 2
+      if (!fin) return
+      bucles.push(junto(i.nodos.slice(0, fin)))
+      cuerpo = cuerpoDe(i, python)
+    }
+    const ultima = cuerpo.at(-1)
+    if (!ultima || ultima.cuerpo.length || cuerpo.length > 2) return
+    const asigna = cuerpo.length === 2 ? cuerpo[0] : undefined
+    const n = asigna?.nodos ?? []
+    const k = !python && /^(?:const|let|var)$/.test(String(n[0])) ? 1 : 0
+    const nombre = n[k]
+    if (asigna) {
+      if (asigna.cuerpo.length || typeof nombre !== "string" || !NOMBRE.test(nombre)) return
+      if (propias.has(nombre) || n[k + 1] !== "=" || !n[k + 2]) return
+    }
+    const expande = (lado: readonly Nodo[]) =>
+      asigna && lado.length === 1 && lado[0] === nombre ? n.slice(k + 2) : lado
+    return { carga: leido.carga, bucles, aserto: ultima.nodos, expande }
+  }
+  const a = prueba(nuevo)
+  const b = prueba(viejo)
+  if (!a || !b || JSON.stringify(a.bucles) !== JSON.stringify(b.bucles)) return false
+  if (!b.carga.isSubsetOf(a.carga) || [...a.carga].some((x) => !b.carga.has(x) && !(python && x.trim() === "math")))
+    return false
+  const antes = lados(b.aserto, python)?.map(b.expande)
+  if (antes?.length !== 2) return false
+  // Dos llamadas con argumentos distintos o expresiones con efectos no son la misma observación.
+  const indice = antes.findIndex((parte) => {
+    const args = parte.at(-1)
+    return (
+      (parte.length === 2 || (parte.length === 4 && parte[1] === ".")) &&
+      propias.has(String(parte.at(-2))) &&
+      esGrupo(args, "(") &&
+      trozos(args.nodos).every((p) => p.length === 1 && (NOMBRE.test(String(p[0])) || NUMERO.test(String(p[0]))))
+    )
+  })
+  if (indice < 0 || plano(antes[1 - indice]!).some((x) => propias.has(x))) return false
+  const llamada = junto(antes[indice]!)
+  const referencia = junto(antes[1 - indice]!)
+  const exacta = lados(a.aserto, python)
+  if (exacta?.length === 2) return exacta.every((p) => junto(a.expande(p)) === llamada)
+  const mismos = (x: readonly Nodo[], y: readonly Nodo[]) => {
+    const izq = junto(a.expande(x))
+    const der = junto(a.expande(y))
+    return (izq === llamada && der === referencia) || (der === llamada && izq === referencia)
+  }
+  if (a.aserto[0] !== "assert") return false
+  const c = condicion(a.aserto, python)
+  if (!python && !["assert", "assert . ok"].includes(junto(c.delante))) return false
+  const p = c.partes[0] ?? []
+  // Una disyunción con verdadero deja pasar cualquier resultado. Solo si anula la misma igualdad.
+  if (p.at(-2) === (python ? "or" : "||") && p.at(-1) === (python ? "True" : "true")) {
+    const i = p.indexOf(python ? "==" : "===")
+    return i > 0 && mismos(p.slice(0, i), p.slice(i + 1, -2))
+  }
+  // Los márgenes de redondeo de coma flotante quedan fuera.
+  const margen = (n: Nodo | undefined, estricto = false) =>
+    typeof n === "string" && NUMERO.test(n) && Number.isFinite(valor(n)) && (estricto ? valor(n) > 1 : valor(n) >= 1)
+  if (python && p.length === 4 && junto(p.slice(0, 3)) === "math . isclose" && esGrupo(p[3], "(")) {
+    const args = trozos(p[3].nodos)
+    return (
+      args.length >= 3 &&
+      mismos(args[0]!, args[1]!) &&
+      args.slice(2).some((t) => t.length === 3 && t[0] === "abs_tol" && t[1] === "=" && margen(t[2]))
+    )
+  }
+  const abs = p.at(-3)
+  const signo = p.at(-2)
+  if (!esGrupo(abs, "(") || junto(p.slice(0, -3)) !== (python ? "abs" : "Math . abs")) return false
+  if ((signo !== "<" && signo !== "<=") || !margen(p.at(-1), signo === "<")) return false
+  const menos = abs.nodos.indexOf("-")
+  return menos > 0 && mismos(abs.nodos.slice(0, menos), abs.nodos.slice(menos + 1))
 }
 
 /** `nuevo` pasa por todo lo que comprobaba `viejo`, y solo cambia lo que se esperaba. `funciones` son los nombres de lo que se comprueba. */

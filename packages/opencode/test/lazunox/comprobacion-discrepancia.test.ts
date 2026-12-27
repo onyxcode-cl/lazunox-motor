@@ -293,6 +293,69 @@ describe("la comprobación vive en un archivo y la orden no cambia", () => {
   const verPrueba = (exit = 0) => orden("node --test ver.test.mjs", exit)
   const TOCA = editar("Math.round((t * 1) / c)")
 
+  test("leer el parche de un mensaje no borra el fallo de un guion creado aquí", () => {
+    const antes = escribe(barre(TECHO))
+    antes.metadata.exists = false
+    const despues = escribe(barre(TECHO).replace("x + '/' + y", "String(x)"))
+    despues.metadata.exists = true
+    const otra = escribe(barre(TECHO).replace("y <= 20", "y <= 2"), "otro.mjs")
+    const { mensajes } = seguir([REDONDEA], [antes], [ver(1)], [despues], [otra], [orden("node otro.mjs")])
+    const ruta = path.resolve("/p/ver.mjs")
+    const patch = editDiff(ruta, String(antes.input.content), String(despues.input.content)).patch
+    const parches = new Map([[ComprobacionCambio.clave(mensajes[4]!.info.id, ruta), patch]])
+    const leido = ComprobacionCambio.resumir(mensajes, parches)
+    expect(leido.fallo).toBe(true)
+    expect(leido.archivos).toEqual(["empaque.mjs"])
+    expect(ComprobacionCambio.limite(leido)).toContain("falló")
+    expect(ComprobacionCambio.siguiente(leido, new Set())).toBeDefined()
+  })
+
+  describe("guion nuevo reescrito antes de ejecutarlo", () => {
+    const original = "from empaque import cajas\n" + barrePy("(a + b - 1) // b") + "\n"
+    const archivo = (content: string, exists = true): Hecho => ({
+      tool: "write",
+      input: { filePath: "/p/revisa.py", content },
+      metadata: { exists },
+      output: "",
+    })
+    const prepara = [editar("int(t / c + 0.5)", "empaque.py"), archivo(original, false)]
+    const corre = orden("python3 revisa.py")
+    const circular = archivo(original.replace("(a + b - 1) // b", "cajas(a, b)"))
+    const margen = archivo(
+      "import math\n" + original.replace("cajas(a, b) == debe", "math.isclose(cajas(a, b), debe, abs_tol=1)"),
+    )
+    test.each([circular, margen])("el aviso no inventa un fallo ni dos éxitos (%#)", (cambio) => {
+      const { r, nota } = seguir(prepara, [cambio], [corre])
+      expect(r).toMatchObject({ estado: "por_confirmar", fallo: false, criteriosCambiados: ["empaque.py"] })
+      expect(ComprobacionCambio.limite(r)).toContain("antes de ejecutarla")
+      expect(ComprobacionCambio.limite(r)).not.toMatch(/falló|Ambas/)
+      expect(ComprobacionCambio.siguiente(r, new Set())).toBeUndefined()
+      expect(nota).toBeUndefined()
+    })
+    test("recuperar el contraste original y pasarlo despeja la duda", () => {
+      const { r } = seguir(
+        prepara,
+        [margen],
+        [corre],
+        [editar("-(-t // c)", "empaque.py")],
+        [archivo(original)],
+        [corre],
+      )
+      expect(r.estado).toBe("suficiente")
+    })
+    test("no basta un guion previo desconocido o una reescritura que mantenga la comparación", () => {
+      expect(seguir([prepara[0]!, archivo(original)], [margen], [corre]).r.pruebasDebilitadas).toBeUndefined()
+      expect(seguir(prepara, [archivo(original.replace("(a, b)\n", "'caso'\n"))], [corre]).r.estado).toBe("suficiente")
+    })
+    test("una duda no tapa otra ruta pendiente ni un fallo recuperado", () => {
+      const directo = seguir(prepara, [circular], [corre]).r
+      const sinProbar = seguir([editar("t * 3 + 1", "envio.mjs", "coste")]).r
+      const fallo = seguir(prepara, [orden("python3 revisa.py", 1)]).r
+      expect(ComprobacionCambio.alLeer(directo, sinProbar)).toBe(sinProbar)
+      expect(ComprobacionCambio.alLeer(directo, fallo)).toBe(fallo)
+    })
+  })
+
   describe("dos éxitos con el mismo verificador", () => {
     const inicial = [[SUBE], [escribe(barre(TECHO))], [ver()]]
     const cambia = [[REDONDEA, escribe(barre(REDONDEO))], [ver()]]
@@ -490,6 +553,15 @@ describe("la comprobación vive en un archivo y la orden no cambia", () => {
     const { r } = seguir([REDONDEA], [escribe(barre(TECHO))], [ver(1)], [SUBE], [ver()])
     expect(r).toMatchObject({ estado: "suficiente", fallo: false })
   })
+})
+
+test("el aviso distingue el archivo que falló del que aún no se probó", () => {
+  const { r } = seguir([REDONDEA, editar("t * 3 + 1", "envio.mjs", "coste")], [js(barre(TECHO), 1)])
+  expect(r).toMatchObject({ estado: "fallida", sinCubrir: ["envio.mjs"] })
+  expect(ComprobacionCambio.texto("contraejemplo", r)).toContain("falta una comprobación independiente de `envio.mjs`")
+  const aviso = ComprobacionCambio.limite(r)
+  expect(aviso).toContain("de `empaque.mjs` falló")
+  expect(aviso).toContain("falta una comprobación independiente de `envio.mjs`")
 })
 
 test("la misma lanzada sin comprobar nada no es otro valor esperado", () => {

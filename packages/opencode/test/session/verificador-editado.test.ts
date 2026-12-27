@@ -13,6 +13,20 @@ const dos = guion("assert.equal(cajas(7, 3), 3)")
 const tres = guion("assert(cajas(9, 3) === 3)")
 const alta = { fin: 10, creado: uno, parche: "" }
 
+test("solo se reconstruyen escrituras completas y ordenadas de un guion nuevo, sin código de producto", () => {
+  const inicio = { ...alta, escritura: { inicio: 1, codigo: uno } }
+  const escribe = (codigo: string, inicio = 11) => ({ fin: 20, escritura: { inicio, codigo }, parche: "" })
+  const rec = (h: Parameters<typeof VerificadorEditado.reconstruir>[1]) =>
+    VerificadorEditado.reconstruir(ruta, h, destinos)
+  expect(rec([inicio, escribe(dos)])).toEqual([uno, dos])
+  expect(rec([inicio, escribe(dos, 9)])).toBeUndefined()
+  expect(rec([inicio, escribe(dos, 21)])).toBeUndefined()
+  expect(rec([{ ...inicio, creado: undefined }, escribe(dos)])).toBeUndefined()
+  expect(rec([alta, escribe(dos)])).toBeUndefined()
+  expect(rec([inicio, escribe(dos + "export function suma(x) {return x + 1}")])).toBeUndefined()
+  expect(rec([inicio, escribe(guion("assert.equal(1, 1)"))])).toBeUndefined()
+})
+
 describe("renombrado de índices en una comprobación", () => {
   const programa = (codigo: string, python = false) => ({ codigo, python, base: path.dirname(ruta) })
   const js = "for (let i=0; i<100; i++) for (let j=1; j<10; j++) assert.equal(tasa(i, j), i / j)"

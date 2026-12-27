@@ -1,6 +1,7 @@
 import os from "node:os"
 import path from "node:path"
 import { CambioLogica } from "./cambio-logica"
+import { junto, leer, MAX_CODIGO, PIEZAS } from "./lectura-programa"
 import { VariedadCasos } from "./variedad-casos"
 
 /** Archivo cuya lógica cambió, con los nombres propios que toca el cambio. */
@@ -129,6 +130,39 @@ function sinCalladas(codigo: string, python: boolean) {
     return CALLA_PYTHON.test(hace.join("\n")) ? [[i, cierra] as const] : []
   })
   return lineas.map((l, i) => (calladas.some(([de, a]) => i >= de && i < a) ? borra(l) : l)).join("\n")
+}
+
+/** Tras una salida directa del programa no llegaron a ejecutarse las comprobaciones siguientes. */
+export function alcanzado(codigo: string, python: boolean): string {
+  if (codigo.length > MAX_CODIGO || !/\b(?:exit|_exit|quit|SystemExit)\b/.test(codigo)) return codigo
+  // El final de instrucción importa: en Python puede seguir una condición después de la llamada.
+  const salida = python
+    ? /(?:(?:sys\s*\.\s*exit|os\s*\.\s*_exit|exit|quit)\s*\(\s*(?:0|False|None)?\s*\)|raise\s+SystemExit(?:\s*\(\s*(?:0|False|None)?\s*\))?)(?=[ \t]*(?:;|#|\r?$))/my
+    : /process\s*\.\s*exit\s*\(\s*0?\s*\)(?=[ \t]*(?:;|\/\/|\r?$))/my
+  let restantes = 16
+  let nivel = 0
+  let enLinea = false
+  // Recorrer el texto entero deja las cadenas multilínea, plantillas y comentarios en una sola pieza.
+  for (const pieza of codigo.matchAll(PIEZAS(python))) {
+    const p = pieza[0]
+    if (p === "(" || p === "[" || p === "{") nivel++
+    if (p === ")" || p === "]" || p === "}") nivel--
+    if (nivel > 128 || nivel < 0) return codigo
+    if (nivel) continue
+    // En «if condición: acción(); sys.exit()» las dos instrucciones dependen del if.
+    if (python && p[0] === "\n") enLinea = false
+    if (python && p === ":") enLinea = true
+    if (enLinea || !(python ? /^(?:sys|os|exit|quit|raise)$/.test(p) : p === "process")) continue
+    salida.lastIndex = pieza.index
+    const m = salida.exec(codigo)
+    if (!m) continue
+    if (restantes-- === 0) return codigo
+    const ultima = leer({ codigo: codigo.slice(0, salida.lastIndex), python })?.hechas.at(-1)
+    const sola = leer({ codigo: m[0], python })?.hechas[0]
+    if (ultima && sola && !ultima.cuerpo.length && junto(ultima.nodos) === junto(sola.nodos))
+      return codigo.slice(0, pieza.index)
+  }
+  return codigo
 }
 
 /** Solo llamadas directas a comparadores importados de Node. Una importación no acredita otras llamadas. */

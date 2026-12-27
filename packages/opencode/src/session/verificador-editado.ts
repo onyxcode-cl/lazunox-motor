@@ -22,6 +22,7 @@ interface Cambio {
   fin: number
   parche: string
   creado?: string
+  escritura?: { inicio: number; codigo: string }
   edicion?: { inicio: number; versiones: unknown }
 }
 
@@ -94,8 +95,26 @@ function contrasta(archivo: string, codigo: string, destinos: ProgramaComprobaci
   })
 }
 
+/** Una escritura completa solo da una referencia si se creó aquí y no hubo operaciones mixtas o solapadas. */
+export function escritas(historial: Cambio[]) {
+  if (historial.length < 2 || historial.length > 32 || !historial[0]?.creado) return
+  const textos: string[] = []
+  let anterior = -Infinity
+  for (const { escritura, fin } of historial) {
+    if (!escritura || !(anterior <= escritura.inicio && escritura.inicio <= fin) || !esGuion(escritura.codigo)) return
+    textos.push(escritura.codigo)
+    anterior = fin
+  }
+  return textos
+}
+
 /** No se infiere el contenido inicial de un archivo existente ni se lee el directorio de trabajo. */
 export function reconstruir(ruta: string, historial: Cambio[], destinos: ProgramaComprobacion.Cambiado[]) {
+  if (historial.at(-1)?.escritura) {
+    const textos = escritas(historial)
+    if (textos?.every((texto) => contrasta(ruta, texto, destinos))) return textos
+    return
+  }
   const inicial = historial[0]?.creado
   if (inicial === undefined || historial.length > 32 || !contrasta(ruta, inicial, destinos)) return
   const textos = [inicial]
