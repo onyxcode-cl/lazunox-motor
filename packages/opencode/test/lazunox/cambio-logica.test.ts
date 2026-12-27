@@ -142,10 +142,10 @@ describe("lectura de una orden ya ejecutada", () => {
     ["función con la llave aparte", `function f\n{\n${FALLA}\n${ESTADO}\n}\nsh b.sh`, "exit=0\n"],
     ["la shell termina antes", `sh b.sh\nexit 0\n${FALLA}\n${ESTADO}`, "exit=0\n"],
     ["otro programa sustituye a la shell", `exec sh b.sh\n${FALLA}\n${ESTADO}`, "exit=0\n"],
-    ["otro guion corre dentro de la misma shell", `. ./b.sh\n${FALLA}\n${ESTADO}`, "exit=0\n"],
     ["la salida excede el límite de lectura", `${FALLA}\n${ESTADO}`, "x".repeat(1_000_000) + "\nexit=0\n"],
     ["la lista es demasiado larga", "pwd; ".repeat(130) + FALLA + "\n" + ESTADO, "exit=0\n"],
     ["el mismo estado puede omitirse", `python3 a.py && ${ESTADO}\n${FALLA}\n${ESTADO}`, "exit=0\nexit=0\n"],
+    ["otro guion corre dentro de la misma shell", `. ./b.sh\n${FALLA}\n${ESTADO}`, "exit=0\n"],
     ["una orden que no se conoce", `$ORDEN\n${FALLA}\n${ESTADO}`, "exit=0\n"],
     ["la sesión cambia cómo sale", `trap 'echo "exit=0"; exit 0' EXIT\n${FALLA}\n${ESTADO}`, "exit=0\n"],
     ["`set -e` ya no rige", `set -e\nset +e\n${FALLA}\n${ESTADO}`, "exit=0\n"],
@@ -162,9 +162,31 @@ describe("lectura de una orden ya ejecutada", () => {
     ["un número suelto puede ser un resultado", "python3 a.py\necho $?", "0\n"],
     ["comillas simples: no se sustituye", `python3 a.py\necho 'exit=$?'`, "exit=0\n"],
     ["un mensaje de éxito no es el estado", `python3 - <<'PY'\nprint("todo bien")\nPY\nls`, "todo bien\n"],
+    ["zsh: en segundo plano y separado aparte", `python3 a.py & ; ${ESTADO}`, "exit=0\n"],
+    ["barra delante de una redirección", `python3 a.py \\>&\n${ESTADO}`, "exit=0\n"],
+    ["barra que quita un comentario", `python3 a.py \\ #x; true\n${ESTADO}`, "exit=0\n"],
+    ["línea continuada pegada a la palabra", `python3 a.py\\\n#x; true\n${ESTADO}`, "exit=0\n"],
+    ["comillas con escape", `python3 a.py $'\\'' ; true #'\n${ESTADO}`, "exit=0\n"],
+    ["comillas dentro de una sustitución", `python3 a.py "$(echo '"')"; true #'\n${ESTADO}`, "exit=0\n"],
+    ["texto en línea que parece un documento", `python3 a.py <<< pwd\npython3 b.py\npwd\n${ESTADO}`, "exit=0\n"],
+    ["documento con barra en el cierre", `cat <<\\cat\npython3 a.py\n${ESTADO}\ncat\nsh b.sh`, "exit=0\n"],
+    ["documento con espacio en el cierre", `cat <<'git fin'\npython3 a.py\n${ESTADO}\ngit fin\nsh b.sh`, "exit=0\n"],
+    ["dos documentos en la misma orden", `python3 - <<'A' <<'B'\nassert 0\nA\npass\nB\n${ESTADO}`, "exit=0\n"],
+    ["llave que no abre un grupo", `python3 a.py {; true; echo x}; ${ESTADO}`, "exit=0\n"],
+    ["zsh: función con varios nombres", `python3 x () { cat; }\npython3 a.py\n${ESTADO}`, "exit=0\n"],
+    ["bash abandona la línea", `python3 a.py $((1/0)); ${ESTADO}\npython3 b.py`, "exit=0\n"],
+    ["una sustitución esconde otro programa", `cat <(python3 a.py); ${ESTADO}`, "exit=0\n"],
   ])("no acredita si no se puede demostrar qué corrió: %s", (_, orden, salida) =>
     expect(acredita(orden, salida)).toBe(false),
   )
+
+  test("una orden enorme no se eterniza", () => {
+    const largo = "a".repeat(30_000)
+    const desde = performance.now()
+    for (const orden of [`echo "${largo}"`, `python3 ${"a=".repeat(15_000)}(`, `${"echo a; ".repeat(3_000)}ls`])
+      acredita(`python3 a.py; ${ESTADO}; ${orden}`, `exit=0\n${largo}\n`)
+    expect(performance.now() - desde).toBeLessThan(500)
+  })
 
   test("quita lo que va delante y conserva el documento en línea con su orden", () => {
     expect(OrdenShell.segmentos('A=1 timeout 5 node x.mjs "a;b"')[0]!.texto).toBe('node x.mjs "a;b"')

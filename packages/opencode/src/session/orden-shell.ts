@@ -12,27 +12,26 @@ const PREFIJO =
 /** `echo "exit=$?"` o `echo salida: $?`. Sin una palabra delante, el número podría ser un resultado del programa. */
 const ESTADO =
   /^echo (?:"([^"$`\\!\n]*\p{L}[^"$`\\!\n\d]*)\$\?"|((?:[\p{L}_][\p{L}_=:.,-]* )*[\p{L}_][\p{L}_=:.,-]* ?)\$\?)$/u
+const PALABRA = String.raw`(?:'[^']*'|"[^"$\x60\\]*"|[\w./:=,@%+-])+`
+const ARGUMENTOS = String.raw`(?:[ \t]+(?:2>&1|[12]?>>?[ \t]*${PALABRA}|${PALABRA}))*`
 /**
- * Órdenes que no pueden cortar la shell, saltarse la parte siguiente ni cambiar su estado: estas, o un programa por su ruta, que nunca es
- * parte de la propia shell. Cualquier otra deja la duda.
+ * Una orden simple que se lee igual que la lee la shell: programas aparte, que no pueden cortarla ni saltarse lo siguiente, con argumentos
+ * literales y como mucho un documento en línea. Sustituciones, barras, grupos o cualquier otra forma dejan la duda y no encajan.
  */
-const LLANA =
-  /^(?:[A-Z_]+=[\w./:-]* )*(?:python[\d.]*|py|node|bun|deno|tsx|ruby|php|pytest|cd|echo|printf|pwd|ls|cat|head|tail|wc|grep|rg|diff|git|"[^"$`\\\n]*\/[^"$`\\\n]*"|[\w.~+-]*\/[\w./+-]*)(?: +[^\s(]|$)/
+const SIMPLE = new RegExp(
+  String.raw`^(?:[A-Z_]+=[\w./:-]*[ \t]+)*(?:python[\d.]*|py|node|bun|deno|tsx|ruby|php|pytest|go|cargo|make|npm|npx|pnpm|yarn|sh|bash|cd|echo|printf|pwd|ls|cat|head|tail|wc|grep|rg|diff|git|mkdir|rmdir|rm|cp|mv|touch|"[^"$\x60\\\n]*/[^"$\x60\\\n]*"|[\w.+-]*/[\w./+-]*)${ARGUMENTOS}[ \t]*(?:<<-?[ \t]*(?:(["'])\w+\1${ARGUMENTOS}(?:\n[\s\S]*)?|\w+${ARGUMENTOS}(?:\n[^$\x60\\]*)?))?$`,
+)
+const MAX_PARTES = 64
 
 /**
- * Partes que imprimieron un 0 como estado de lo anterior. Solo en una lista llana, unida con `&&`, `;` o saltos de línea: ahí el `echo` corre
- * siempre y escribe una línea por fuerza. Si su texto aparece en cualquier otro sitio no se sabe quién la escribió, y no cuenta.
+ * Partes que imprimieron un 0 como estado de lo anterior. Solo si todas son simples y las unen `&&`, `;` o saltos de línea: ahí el `echo`
+ * corre siempre y escribe una línea por fuerza. Si su texto aparece en cualquier otro sitio no se sabe quién la escribió, y no cuenta.
  */
 function ceros(orden: string, partes: readonly { texto: string; sigue: string }[], salida: string) {
-  // No multiplicar el trabajo por el número de marcas en listas extensas.
-  // Fuera de estos límites sigue mandando el código de salida de la orden.
-  if (partes.length > 128 || salida.length > 1_000_000 || orden.length > 1_000_000) return
-  if (!partes.every((p) => /^(?:|&&|;|\n)$/.test(p.sigue) && LLANA.test(p.texto))) return
-  const informes = partes.flatMap(({ texto }, i) => {
-    if (texto.length > 256) return []
-    const m = ESTADO.exec(texto)
-    return m ? [{ i, antes: m[1] ?? m[2]! }] : []
-  })
+  if (partes.length > MAX_PARTES || salida.length > 1_000_000 || orden.length > 1_000_000) return
+  const estados = partes.map((p) => (p.texto.length > 80 ? null : ESTADO.exec(p.texto)))
+  if (!partes.every((p, i) => /^(?:|&&|;|\n)$/.test(p.sigue) && (estados[i] || SIMPLE.test(p.texto)))) return
+  const informes = estados.flatMap((m, i) => (m ? [{ i, antes: m[1] ?? m[2]! }] : []))
   if (!informes.length) return
   const grupos = Map.groupBy(informes, (x) => x.antes)
   if (grupos.size > 16) return
@@ -66,9 +65,14 @@ export function segmentos(orden: string, conservarPrefijo = false, salida?: stri
   let comilla = ""
   let nivel = 0
   let documentos: { fin: string; tab: boolean }[] = []
+  /** Hubo algo que el texto de las partes ya no enseña: una barra fuera de comillas o dos separadores seguidos. */
+  let dudosa = false
   const cerrar = (sigue: string) => {
     if (texto.trim()) partes.push({ texto: texto.trim(), sigue })
-    else if (partes.length && sigue !== "\n") partes[partes.length - 1]!.sigue = sigue
+    else if (partes.length && sigue !== "\n") {
+      partes[partes.length - 1]!.sigue = sigue
+      dudosa ||= sigue !== ""
+    }
     texto = ""
   }
   for (let i = 0; i < orden.length; i++) {
@@ -82,6 +86,7 @@ export function segmentos(orden: string, conservarPrefijo = false, salida?: stri
       continue
     }
     if (c === "\\") {
+      dudosa = true
       // Una barra al final de línea solo continúa la orden.
       if (orden[i + 1] === "\n") texto += " "
       else texto += c + (orden[i + 1] ?? "")
@@ -156,7 +161,7 @@ export function segmentos(orden: string, conservarPrefijo = false, salida?: stri
     }
     return { estricto, tuberia }
   })
-  const vistos = salida === undefined || !orden.includes("$?") ? undefined : ceros(orden, partes, salida)
+  const vistos = salida === undefined || dudosa || !orden.includes("$?") ? undefined : ceros(orden, partes, salida)
   /** El fallo de la parte `i` llega al final, o corta la orden, sin que otra lo tape. */
   const acredita = (i: number) => {
     let lista = false
