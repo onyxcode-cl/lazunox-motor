@@ -735,6 +735,34 @@ export const ultimaFecha = Effect.fnUntraced(function* (db: Database.Interface["
  * impediría cerrar el turno y provocaría otra petición al proveedor por la misma respuesta. */
 export const despuesDe = (fecha: number) => Math.max(Date.now(), fecha + 1)
 
+const requireSession = Effect.fnUntraced(function* (db: Database.Interface["db"], sessionID: SessionID) {
+  const row = yield* db
+    .select({ id: SessionTable.id })
+    .from(SessionTable)
+    .where(eq(SessionTable.id, sessionID))
+    .get()
+    .pipe(Effect.orDie)
+  if (!row) return yield* new NotFoundError({ message: `Session not found: ${sessionID}` })
+})
+
+/** Igual orden que page, sin buscar otra coincidencia para un cursor que el cierre no usa. */
+export const latestByRole = Effect.fn("MessageV2.latestByRole")(function* (sessionID: SessionID, role: Info["role"]) {
+  const { db } = yield* Database.Service
+  const row = yield* db
+    .select()
+    .from(MessageTable)
+    .where(and(eq(MessageTable.session_id, sessionID), sql`json_extract(${MessageTable.data}, '$.role') = ${role}`))
+    .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  if (!row) {
+    yield* requireSession(db, sessionID)
+    return
+  }
+  return { info: info(row), parts: yield* parts(row.id) }
+})
+
 export const page = Effect.fn("MessageV2.page")(function* (input: {
   sessionID: SessionID
   limit: number
@@ -755,13 +783,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
     .all()
     .pipe(Effect.orDie)
   if (rows.length === 0) {
-    const row = yield* db
-      .select({ id: SessionTable.id })
-      .from(SessionTable)
-      .where(eq(SessionTable.id, input.sessionID))
-      .get()
-      .pipe(Effect.orDie)
-    if (!row) return yield* new NotFoundError({ message: `Session not found: ${input.sessionID}` })
+    yield* requireSession(db, input.sessionID)
     return {
       items: [] as WithParts[],
       more: false,

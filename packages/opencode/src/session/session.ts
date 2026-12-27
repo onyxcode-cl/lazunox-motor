@@ -492,10 +492,10 @@ export interface Interface {
     field: string
     delta: string
   }) => Effect.Effect<void>
-  /** Finds the first message matching the predicate, searching newest-first. */
+  /** Finds the newest message matching the role or predicate. */
   readonly findMessage: (
     sessionID: SessionID,
-    predicate: (msg: SessionV1.WithParts) => boolean,
+    predicate: SessionV1.Info["role"] | ((msg: SessionV1.WithParts) => boolean),
   ) => Effect.Effect<Option.Option<SessionV1.WithParts>, NotFound>
 }
 
@@ -967,8 +967,16 @@ const layer: Layer.Layer<
       yield* events.publish(MessageV2.Event.PartDelta, input)
     })
 
-    /** Finds the first message matching the predicate, searching newest-first. */
+    /** Finds the newest message matching the role or predicate. */
     const findMessage: Interface["findMessage"] = Effect.fn("Session.findMessage")(function* (sessionID, predicate) {
+      // Al cerrar el turno solo necesitamos las partes de la última respuesta. Los predicados
+      // arbitrarios sí pueden inspeccionar las partes de cada mensaje y conservan su paginación.
+      if (typeof predicate === "string") {
+        const match = yield* MessageV2.latestByRole(sessionID, predicate).pipe(
+          Effect.provideService(Database.Service, database),
+        )
+        return Option.fromNullishOr(match)
+      }
       const size = 50
       let before: string | undefined
       while (true) {

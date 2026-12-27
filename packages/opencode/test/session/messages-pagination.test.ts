@@ -89,7 +89,7 @@ const addUser = Effect.fn("Test.addUser")(function* (sessionID: SessionID, text?
 const addAssistant = Effect.fn("Test.addAssistant")(function* (
   sessionID: SessionID,
   parentID: MessageID,
-  opts?: { summary?: boolean; finish?: string; error?: SessionV1.Assistant["error"] },
+  opts?: { summary?: boolean; finish?: string; error?: SessionV1.Assistant["error"]; created?: number },
 ) {
   const session = yield* SessionNs.Service
   const id = MessageID.ascending()
@@ -97,7 +97,7 @@ const addAssistant = Effect.fn("Test.addAssistant")(function* (
     id,
     sessionID,
     role: "assistant",
-    time: { created: Date.now() },
+    time: { created: opts?.created ?? Date.now() },
     parentID,
     modelID: ModelV2.ID.make("test"),
     providerID: ProviderV2.ID.make("test"),
@@ -700,6 +700,48 @@ describe("Session.findMessage", () => {
         const result = yield* session.findMessage(sessionID, () => true)
         expect(Option.isSome(result) ? result.value.info.id : undefined).toBe(ids.at(-1))
       }),
+    ),
+  )
+
+  it.instance("busca la última respuesta por rol sin cargar páginas de pedidos más recientes", () =>
+    withSession(({ session, sessionID }) =>
+      Effect.gen(function* () {
+        const [pedido] = yield* fill(sessionID, 1, () => 1)
+        yield* addAssistant(sessionID, pedido, { created: 10 })
+        const ultima = yield* addAssistant(sessionID, pedido, { created: 10, finish: "stop" })
+        yield* session.updatePart({ id: PartID.ascending(), sessionID, messageID: ultima, type: "text", text: "hecho" })
+        yield* addAssistant(sessionID, pedido, { created: 9 })
+        const nuevos = yield* fill(sessionID, 105, () => 11)
+        const referencia = yield* session.findMessage(sessionID, (m) => m.info.role !== "user")
+        const decode = spyOn(MessageV2.cursor, "decode")
+        try {
+          const encontrada = yield* session.findMessage(sessionID, "assistant")
+          expect(encontrada).toEqual(referencia)
+          expect(Option.getOrUndefined(encontrada)?.info.id).toBe(ultima)
+          expect(Option.getOrUndefined(encontrada)?.parts).toMatchObject([{ type: "text", text: "hecho" }])
+          expect(decode).not.toHaveBeenCalled()
+        } finally {
+          decode.mockRestore()
+        }
+        const usuario = yield* session.findMessage(sessionID, "user")
+        expect(Option.getOrUndefined(usuario)?.info.id).toBe(nuevos.at(-1))
+      }),
+    ),
+  )
+
+  it.instance("distingue una sesión sin respuestas de otra sesión y de una sesión inexistente", () =>
+    withSession(({ session, sessionID }) =>
+      withSession(({ sessionID: otra }) =>
+        Effect.gen(function* () {
+          const pedido = yield* addUser(otra, "otro")
+          yield* addAssistant(otra, pedido)
+          expect(Option.isNone(yield* session.findMessage(sessionID, "assistant"))).toBe(true)
+          yield* addUser(sessionID, "sin respuesta")
+          expect(Option.isNone(yield* session.findMessage(sessionID, "assistant"))).toBe(true)
+          const error = yield* Effect.flip(session.findMessage("inexistente" as SessionID, "assistant"))
+          expect(error).toBeInstanceOf(NotFoundError)
+        }),
+      ),
     ),
   )
 
