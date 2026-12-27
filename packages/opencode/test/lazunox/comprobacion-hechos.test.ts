@@ -550,6 +550,18 @@ describe("un fallo superado y lo que aún falta son cosas distintas", () => {
     expect(estado([mal], [falla], [bien], [corre(amplia)], [mirar])).toMatchObject({ motivo: "copia", fallo: false })
   })
 
+  test("preservar la salida se indica antes de ejecutar y al recuperar una prueba tapada", () => {
+    const previa = ComprobacionCambio.nota(estado([mal]), new Set())!
+    expect(previa.texto).toContain("Deja la prueba al final")
+    const tapada = estado([mal], [corre(programa(lista()), 0, {}, " || true")])
+    expect(tapada.motivo).toBe("salida")
+    const aviso = ComprobacionCambio.texto("pedir", tapada)
+    expect(aviso).toContain("en una llamada separada")
+    expect(aviso).toContain("ya recibe el código de salida")
+    expect(aviso).toContain("sin echo")
+    expect(ComprobacionCambio.siguiente(tapada, new Set(["pedir"]))).toBeUndefined()
+  })
+
   test("la guía pide decimales solo donde caben, en el mismo recorrido", () => {
     const r = estado([mal])
     const texto = ComprobacionCambio.nota(r, new Set())!.texto

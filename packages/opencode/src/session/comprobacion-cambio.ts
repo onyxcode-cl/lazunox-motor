@@ -1393,7 +1393,8 @@ const POR_QUE: Record<NonNullable<Resultado["motivo"]>, string> = {
   sueltas:
     "La comprobación que hiciste no mueve las entradas de forma independiente: cada una cambia con las demás fijas o atada a otra, y así no se ven los fallos que solo aparecen al combinarlas.",
   contraste: "Imprimiste resultados, pero nada los comparó con un valor esperado.",
-  salida: "La comprobación que hiciste no permite ver si falló: su salida o su código quedaron tapados o recortados.",
+  salida:
+    "La orden no permite ver si falló la prueba. Repite solo la comprobación pendiente en una llamada separada. El motor ya recibe el código de salida.",
   arranque:
     "La comprobación que intentaste no llegó a arrancar, así que no dice nada del código. Lánzala de otra forma.",
 }
@@ -1437,7 +1438,7 @@ const como = (r: Resultado) =>
 const DOMINIO =
   "Para cada entrada, si puede llevar decimales incluye valores con una y varias cifras decimales en ese mismo recorrido. Omítelos si solo puede ser entera."
 const UNA_ORDEN =
-  "Usa una orden breve y repetible. Prefiere un assert estándar directo por caso, sin armar un banco de pruebas ni listar todos los datos. El primer fallo debe mostrar el caso y salir con error sin ocultarlo."
+  "Usa una orden breve con un assert directo por caso. Deja la prueba al final, sin echo, tuberías ni comandos posteriores. Muestra solo el primer fallo y termina con error si ocurre."
 const REPETIR = "Si falla, corrige la causa y repite todo sobre la última versión, incluido el caso fallido."
 const PRUDENCIA =
   "Respeta el alcance y los permisos. No impongas reglas no pedidas ni dejes archivos auxiliares. Declara lo que no pudiste comprobar."
