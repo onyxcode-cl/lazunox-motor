@@ -67,6 +67,42 @@ test("las dos rutas conservan los mismos turnos con una plantilla de tamaño fij
   }
 })
 
+test("la plantilla fija conserva los límites de redondeo, los huecos y los reintentos sin montar las candidatas", () => {
+  const messages = [
+    mensaje("Primero\n[User]: dato"),
+    mensaje("", true),
+    respuesta("Resultado de prueba ".repeat(40)),
+    mensaje("Sí, con 🍏"),
+  ]
+  for (const extra of ["", "x", "xy", "xyz"]) {
+    const armar = (s: string) => (extra.length % 2 ? prompt(s) : buildPrompt({ context: [s] })) + extra
+    const completo = ajustarConversacion({ messages, presupuesto: 0, armar })
+    const total = Token.estimate(armar(completo.conversation))
+    for (const presupuesto of [0, 1, total - 1, total, total + 1, Math.floor(total * 0.7)]) {
+      const input = { messages, presupuesto, armar, longitudMonotona: true }
+      const mediciones: string[] = []
+      const rapido = ajustarConversacion({
+        ...input,
+        plantillaFija: true,
+        armar: (s) => {
+          mediciones.push(s)
+          return armar(s)
+        },
+      })
+      expect(rapido).toEqual(ajustarConversacion(input))
+      expect(mediciones).toEqual(presupuesto > 0 ? [""] : [])
+    }
+  }
+})
+
+test("una plantilla monótona puede duplicar el historial y necesita medir la petición completa", () => {
+  const messages = [mensaje("a".repeat(500)), mensaje("último")]
+  const armar = (texto: string) => texto + texto
+  const input = { messages, presupuesto: 180, armar }
+  const resultado = ajustarConversacion({ ...input, longitudMonotona: true })
+  expect(resultado).toEqual({ conversation: "[User]: último", nivel: 2, descartados: 1 })
+})
+
 test("si la plantilla depende del texto, se sigue probando cada descarte en orden", () => {
   const messages = ["uno", "dos", "tres", "cuatro", "cinco"].map((text) => mensaje(text))
   const armar = (conversation: string) => (conversation.startsWith("[User]: dos") ? conversation : "x".repeat(200))

@@ -161,11 +161,22 @@ export function ajustarConversacion(input: {
   armar: (conversation: string) => string
   /** Solo si al quitar mensajes iniciales nunca aumenta el tamaño de la petición. */
   longitudMonotona?: boolean
+  /** Solo si armar añade una única copia literal de la conversación a una plantilla fija. */
+  plantillaFija?: boolean
   /** Ids de las partes anteriores a la poda en toda la conversación visible. La herramienta podada puede estar en la cola, que no se resume. */
   anterioresALaPoda?: ReadonlySet<string>
 }) {
+  // Token.estimate redondea caracteres/4 al entero más próximo. Se mide la envoltura sin redondearla por separado.
+  const limite = input.presupuesto * 4 + 1
+  const disponible =
+    input.plantillaFija && Number.isSafeInteger(input.presupuesto) && input.presupuesto > 0
+      ? limite - input.armar("").length
+      : undefined
   const cabe = (conversation: string) =>
-    input.presupuesto <= 0 || Token.estimate(input.armar(conversation)) <= input.presupuesto
+    input.presupuesto <= 0 ||
+    (disponible === undefined
+      ? Token.estimate(input.armar(conversation)) <= input.presupuesto
+      : conversation.length <= disponible)
   const ultimo = NIVELES_RECORTE_SALIDAS.length - 1
   const separador = "\n\n"
   const propias = MessageV2.anterioresALaPoda(input.messages)
@@ -173,9 +184,24 @@ export function ajustarConversacion(input: {
   const serializar = (nivel: number) =>
     input.messages.map((m) => serialize(m, NIVELES_RECORTE_SALIDAS[nivel], antigua))
   const unir = (textos: string[]) => textos.filter(Boolean).join(separador)
+  // En niveles provisionales podemos abandonar una candidata en cuanto excede el límite.
+  // El nivel final necesita todos los textos y sus posiciones para seleccionar turnos.
+  const candidata = (nivel: number) => {
+    if (disponible === undefined) return unir(serializar(nivel))
+    const textos: string[] = []
+    let largo = 0
+    for (const mensaje of input.messages) {
+      const texto = serialize(mensaje, NIVELES_RECORTE_SALIDAS[nivel], antigua)
+      if (!texto) continue
+      largo += texto.length + (textos.length ? separador.length : 0)
+      if (largo > disponible) return
+      textos.push(texto)
+    }
+    return textos.join(separador)
+  }
   for (let nivel = 0; nivel < ultimo; nivel++) {
-    const conversation = unir(serializar(nivel))
-    if (cabe(conversation)) return { conversation, nivel, descartados: 0 }
+    const conversation = candidata(nivel)
+    if (conversation !== undefined && cabe(conversation)) return { conversation, nivel, descartados: 0 }
   }
 
   const textos = serializar(ultimo)
@@ -185,8 +211,7 @@ export function ajustarConversacion(input: {
   const ajuste = RecorteResumen.recortar({
     messages: input.messages,
     textos,
-    // Token.estimate redondea al entero más próximo, así que caben hasta 4*n + 1 caracteres.
-    disponible: input.presupuesto * 4 + 1 - input.armar("").length,
+    disponible: disponible ?? limite - input.armar("").length,
     longitudMonotona: input.longitudMonotona,
     cabe,
   })
@@ -1056,11 +1081,12 @@ const layer = Layer.effect(
       // Lazunox (6.4): apagado por defecto. Con un prompt de plugin no se valida la plantilla (no es la nuestra).
       const robusto = resumenRobustoActivo()
       const lineaDeHerramientas = robusto ? lineaHerramientas(msgs) : undefined
+      const resumenPrevio = compacting.prompt == null && previousSummary ? contenido(previousSummary) : undefined
       const armar = (conversation: string) =>
         compacting.prompt ??
         [
           buildPrompt({
-            previousSummary: previousSummary && contenido(previousSummary),
+            previousSummary: resumenPrevio,
             context: [conversation],
           }),
           RecorteResumen.REGLA,
@@ -1077,8 +1103,9 @@ const layer = Layer.effect(
         ajustarConversacion({
           messages: msgs,
           presupuesto,
-          // Ambas plantillas añaden texto fijo a una sola copia de la conversación.
+          // Si un complemento sustituye la plantilla, seguimos midiendo la petición completa.
           longitudMonotona: true,
+          plantillaFija: compacting.prompt == null,
           anterioresALaPoda,
           armar: (conversation) => [armar(conversation), ...(compacting.prompt ? ["The following is the conversation history:", conversation] : [])].join("\n\n"),
         })
