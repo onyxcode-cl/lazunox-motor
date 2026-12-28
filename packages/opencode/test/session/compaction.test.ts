@@ -10,6 +10,9 @@ import { Config } from "@/config/config"
 import { LLM } from "../../src/session/llm"
 import { Todo } from "@/session/todo"
 import { SessionCompaction } from "../../src/session/compaction"
+import { Continuidad } from "../../src/session/continuidad"
+import { Detenido } from "../../src/session/detenido"
+import { Parada } from "../../src/session/parada"
 import { Token } from "@/util/token"
 import { Plugin } from "../../src/plugin"
 import { provideTmpdirInstance, TestInstance } from "../fixture/fixture"
@@ -810,6 +813,83 @@ describe("session.compaction.prune", () => {
       }),
     ),
   )
+})
+
+describe("pedido original de la continuación automática", () => {
+  const continuar = (sessionID: SessionID, auto = true) =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionNs.Service
+      yield* SessionCompaction.use.create({ sessionID, agent: "build", model: ref, auto })
+      const messages = yield* MessageV2.filterCompactedEffect(sessionID)
+      const parentID = messages.at(-1)!.info.id
+      expect(yield* SessionCompaction.use.process({ parentID, messages, sessionID, auto: true })).toBe("continue")
+      const sigue = (yield* sessions.messages({ sessionID })).at(-1)!
+      const parte = sigue.parts.find((p): p is SessionV1.TextPart => p.type === "text" && !!p.synthetic)
+      expect(parte?.metadata).toMatchObject({ compaction_continue: true, [MessageV2.DE_COMPACTACION]: parentID })
+      return { id: sigue.info.id, origen: parte?.metadata?.[Continuidad.ORIGINAL] }
+    })
+
+  it.instance(
+    "la respuesta enlaza el pedido explícito de este turno, aunque se haya citado",
+    Effect.gen(function* () {
+      const sessions = yield* SessionNs.Service
+      const { id } = yield* sessions.create({})
+      const pedido = yield* createUserMessage(id, "hola")
+      yield* createAssistantMessage(id, pedido.id, "/")
+      expect((yield* continuar(id)).origen).toBe(pedido.id)
+    }),
+  )
+
+  itCompaction.instance("conserva el mismo pedido tras dos resúmenes aunque el primero lo haya ocultado", () => {
+    const stub = llm()
+    stub.push(reply("Primer resumen"))
+    stub.push(reply("Segundo resumen"))
+    return Effect.gen(function* () {
+      const sessions = yield* SessionNs.Service
+      const { id } = yield* sessions.create({})
+      const pedido = yield* createUserMessage(id, "Revisa el archivo")
+      const respuesta = yield* createAssistantMessage(id, pedido.id, "/")
+      yield* sessions.updatePart({
+        id: PartID.ascending(),
+        sessionID: id,
+        messageID: respuesta.id,
+        type: "text",
+        text: "Empecé a revisar.",
+      })
+      const primera = yield* continuar(id)
+      expect(primera.origen).toBe(pedido.id)
+      expect((yield* MessageV2.filterCompactedEffect(id)).some((m) => m.info.id === pedido.id)).toBe(false)
+      yield* createAssistantMessage(id, primera.id, "/")
+      expect((yield* continuar(id)).origen).toBe(pedido.id)
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 0 }) }))
+  })
+
+  for (const caso of ["sin respuesta", "otro pedido", "otra sesión", "aviso", "nota", "detenido", "corte", "manual"]) {
+    it.instance(
+      `no atribuye un pedido por cercanía si hay ${caso}`,
+      Effect.gen(function* () {
+        const sessions = yield* SessionNs.Service
+        const { db } = yield* Database.Service
+        const { id } = yield* sessions.create({})
+        const pedido = yield* createUserMessage(id, "hola")
+        if (caso === "otro pedido") yield* createUserMessage(id, "corrección")
+        if (caso === "aviso") yield* Parada.anotarEntrega(db, id, ["aviso"], pedido.id)
+        if (caso === "nota") yield* sessions.updateMessage({ ...pedido, noReply: true })
+        if (caso === "detenido") {
+          yield* sessions.updatePart({
+            ...Detenido.marca({ tipo: "pedido" }),
+            id: PartID.ascending(),
+            sessionID: id,
+            messageID: pedido.id,
+          })
+        }
+        if (caso === "corte") yield* Parada.cortar(db, id, pedido.time.created)
+        const padre = caso === "otra sesión" ? yield* createUserMessage((yield* sessions.create({})).id, "otra") : pedido
+        if (caso !== "sin respuesta") yield* createAssistantMessage(id, padre.id, "/")
+        expect((yield* continuar(id, caso !== "manual")).origen).toBeUndefined()
+      }),
+    )
+  }
 })
 
 describe("session.compaction: modelo del agente", () => {
@@ -2146,6 +2226,78 @@ describe("splitTurn: coste al conservar la parte reciente de un turno largo", ()
       expect(corte?.start ?? -1).toBe(i)
     }
   })
+  const imagen = (m: SessionV1.WithParts, tool = "read", bytes = 120) => {
+    const parte = () => ({ id: PartID.ascending(), messageID: m.info.id, sessionID })
+    m.parts.push({
+      ...parte(),
+      type: "tool",
+      tool,
+      callID: "call-" + m.info.id,
+      state: {
+        status: "completed",
+        input: {},
+        output: "captura",
+        metadata: {},
+        title: tool,
+        time: { start: 0, end: 1 },
+        attachments: [{ ...parte(), type: "file", mime: "image/png", url: "data:image/png;base64," + "A".repeat(bytes) }],
+      },
+    })
+  }
+  test("un adjunto tardío no obliga a convertir todo el turno por cada corte", async () => {
+    const input = turno(160)
+    input.model = createModel({ context: 100_000, output: 8000 })
+    input.model.capabilities.input.image = true
+    imagen(input.messages[148]!, "computer_screenshot", 65536)
+    let llamadas = 0
+    const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) => {
+      llamadas++
+      return MessageV2.toModelMessagesEffect(messages, input.model).pipe(
+        Effect.map((msgs) => Token.estimate(JSON.stringify(msgs))),
+      )
+    }
+    const budget = await Effect.runPromise(estimate({ messages: input.messages.slice(153) }))
+    llamadas = 0
+    const corte = await Effect.runPromise(
+      SessionCompaction.splitTurn({ ...input, estimate, budget, monotonaEntreAdjuntos: true }),
+    )
+    expect(corte?.id).toBe(input.messages[153]!.info.id)
+    expect(llamadas).toBeLessThanOrEqual(10)
+  })
+  test("coincide con el primer corte que cabe al cambiar los adjuntos, incluso con empates", async () => {
+    const input = turno(27)
+    input.model = createModel({ context: 8192, output: 1024 })
+    input.model.capabilities.input.image = true
+    for (const i of [1, 4, 6, 10, 14, 21, 22, 27]) {
+      imagen(input.messages[i]!, i === 10 ? "computer_screenshot" : "read", i * 200)
+    }
+    for (const i of [2, 3, 7, 18, 19, 25]) input.messages[i]!.parts = []
+    const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) =>
+      MessageV2.toModelMessagesEffect(messages, input.model).pipe(
+        Effect.map((msgs) => Token.estimate(JSON.stringify(msgs))),
+      )
+    const precios = await Promise.all(
+      input.messages.map((_, i) => Effect.runPromise(estimate({ messages: input.messages.slice(i) }))),
+    )
+    for (const budget of new Set([0, 1, ...precios.flatMap((n) => [n - 1, n, n + 1])])) {
+      const i = precios.findIndex((n, j) => j > 0 && n <= budget)
+      const corte = await Effect.runPromise(
+        SessionCompaction.splitTurn({ ...input, estimate, budget, monotonaEntreAdjuntos: true }),
+      )
+      expect(corte?.start ?? -1).toBe(i)
+    }
+  })
+  test("revisa los cortes en orden si quitar un adjunto deja crecer el tamaño", async () => {
+    const input = turno(30)
+    imagen(input.messages[8]!)
+    imagen(input.messages[24]!)
+    const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) =>
+      Effect.succeed(messages.length > 22 ? messages.length - 22 : messages.length)
+    const corte = await Effect.runPromise(
+      SessionCompaction.splitTurn({ ...input, budget: 2, estimate, monotonaEntreAdjuntos: true }),
+    )
+    expect(corte?.start).toBe(7)
+  })
   test("respeta el primer corte válido si hay adjuntos con límites compartidos", async () => {
     const input = turno(30)
     input.messages[7]!.parts.push({
@@ -2155,6 +2307,92 @@ describe("splitTurn: coste al conservar la parte reciente de un turno largo", ()
     const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) =>
       Effect.succeed(messages.length === 28 ? 1 : 20)
     const corte = await Effect.runPromise(SessionCompaction.splitTurn({ ...input, budget: 2, estimate }))
+    expect(corte?.start).toBe(3)
+  })
+
+  const capturas = (n: number, caracteres: number, imagenBytes: number) => {
+    const input = turno(n)
+    input.model = createModel({ context: 262144, output: 8192 })
+    input.model.capabilities.input.image = true
+    input.model.capabilities.attachment = true
+    for (let i = 1; i <= n; i++) {
+      const m = input.messages[i]!
+      m.parts = []
+      imagen(m, "computer_screenshot", imagenBytes)
+      const p = m.parts[0]!
+      if (p.type !== "tool" || p.state.status !== "completed") throw new Error("Preparación")
+      p.state.output = ("salida-" + i + " ").padEnd(caracteres, "ñ")
+    }
+    return input
+  }
+
+  test("descarta cortes imposibles aunque cada respuesta contenga una captura", async () => {
+    const input = capturas(160, 3100, 4096)
+    const budget = 7000
+    let llamadas = 0
+    const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) => {
+      llamadas++
+      return MessageV2.toModelMessagesEffect(messages, input.model).pipe(
+        Effect.map((msgs) => Token.estimate(JSON.stringify(msgs))),
+      )
+    }
+    const corte = await Effect.runPromise(SessionCompaction.splitTurn({
+      ...input, estimate, budget, monotonaEntreAdjuntos: true, salidasSinRecorte: true,
+    }))
+    const conversiones = llamadas
+    expect(corte?.start).toBe(158)
+    expect(corte?.id).toBe(input.messages[158]!.info.id)
+    expect(await Effect.runPromise(estimate({ messages: input.messages.slice(157) }))).toBeGreaterThan(budget)
+    expect(await Effect.runPromise(estimate({ messages: input.messages.slice(158) }))).toBeLessThanOrEqual(budget)
+    expect(conversiones).toBeLessThanOrEqual(9)
+  })
+
+  test("las salidas compactadas, los errores y las vistas especiales nunca alejan el primer corte válido", async () => {
+    const input = capturas(27, 419, 32)
+    for (let i = 1; i < input.messages.length; i++) {
+      const m = input.messages[i]!
+      const p = m.parts[0]!
+      if (p.type !== "tool" || p.state.status !== "completed") throw new Error("Preparación")
+      if (i % 5 === 0) {
+        p.state.output = "z".repeat(80000)
+        p.state.time.compacted = 1
+      } else if (i % 7 === 0 && m.info.role === "assistant") {
+        p.state.output = "a".repeat(90000)
+        m.info.error = { name: "UnknownError", data: { message: "sin respuesta" } }
+      } else if (i % 6 === 0) {
+        p.tool = "glob"
+        p.state.output = "archivo.txt\n".repeat(300)
+      } else {
+        p.state.output += "🌙\n\t" + "\\".repeat(i % 4) + "x".repeat(i)
+      }
+    }
+    for (const image of [true, false]) {
+      input.model.capabilities.input.image = image
+      const estimate = ({ messages }: { messages: SessionV1.WithParts[] }) =>
+        MessageV2.toModelMessagesEffect(messages, input.model).pipe(
+          Effect.map((msgs) => Token.estimate(JSON.stringify(msgs))),
+        )
+      const costes: number[] = []
+      for (let j = 1; j < input.turn.end; j++) {
+        costes.push(await Effect.runPromise(estimate({ messages: input.messages.slice(j) })))
+      }
+      for (const budget of new Set(costes.flatMap((n) => [n - 1, n, n + 1]))) {
+        const esperado = costes.findIndex((n) => budget > 0 && n <= budget)
+        const corte = await Effect.runPromise(SessionCompaction.splitTurn({
+          ...input, estimate, budget, monotonaEntreAdjuntos: true, salidasSinRecorte: true,
+        }))
+        expect(corte?.start).toBe(esperado < 0 ? undefined : esperado + 1)
+        expect(corte?.id).toBe(esperado < 0 ? undefined : input.messages[esperado + 1]!.info.id)
+      }
+    }
+  })
+
+  test("no infiere el coste de salidas cuando se facilita otro estimador", async () => {
+    const input = capturas(24, 32768, 12)
+    const corte = await Effect.runPromise(SessionCompaction.splitTurn({
+      ...input, budget: 2, monotonaEntreAdjuntos: true,
+      estimate: ({ messages }) => Effect.succeed(messages.length === 22 ? 2 : 5000),
+    }))
     expect(corte?.start).toBe(3)
   })
 })

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
-import { CABECERA_AYUDANTE, acotarResultado, modeloDelAyudante, resultadoMaximo } from "../../src/tool/task"
+import { CABECERA_AYUDANTE, acotarResultado, modeloDelAyudante, resultadoMaximo, textoInforme } from "../../src/tool/task"
 
 const env = (v?: string) => ({ ...(v === undefined ? {} : { LAZUNOX_SUBAGENT_RESULT_MAX: v }) }) as NodeJS.ProcessEnv
 const P = (s: string) => ProviderV2.ID.make(s)
@@ -10,6 +10,14 @@ const M = (s: string) => ModelV2.ID.make(s)
 const padre = { providerID: P("prov"), modelID: M("grande") }
 
 describe("tope del informe de un ayudante", () => {
+  test("un aviso de continuidad no oculta la respuesta que tiene que recibir el padre", () => {
+    const texto = [{ text: "intermedio" }, { text: "entrega" }]
+    const aviso = { text: "\n\npendiente", metadata: { lazunox_continuidad: "incompleto" } }
+    expect(textoInforme(texto)).toBe("entrega")
+    expect(textoInforme([...texto, aviso])).toBe("entrega\n\npendiente")
+    expect(textoInforme([aviso])).toBe(aviso.text)
+    expect(textoInforme([])).toBe("")
+  })
   test("4096 por defecto; respeta valores válidos y acota", () => {
     expect(resultadoMaximo(env())).toBe(4096)
     expect(resultadoMaximo(env("8000"))).toBe(8000)

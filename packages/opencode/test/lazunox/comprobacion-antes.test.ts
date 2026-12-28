@@ -136,6 +136,7 @@ describe("bucle: pedir la comprobación antes de la primera respuesta final", ()
         ])
         expect(r.avisos).toEqual([])
         expect(yield* s.llm.calls).toBe(5)
+        expect(JSON.stringify((yield* s.llm.inputs)[3])).toContain("Volviste a editar")
         expect(JSON.stringify((yield* s.llm.inputs)[3])).toContain("las pruebas del proyecto relacionadas")
       }),
     { git: true },
@@ -404,6 +405,30 @@ for (const [modo, agente] of [
     )
 
   describe(`bucle en ${modo}: qué acredita y qué se repite`, () => {
+    caso("un segundo cálculo recibe los criterios antes de su primera prueba y sigue exigiendo un contraste", (s) =>
+      Effect.gen(function* () {
+        yield* s.editar(FLOOR, BIEN)
+        yield* s.bash(CRUZADO)
+        yield* s.llm.tool("write", {
+          filePath: path.join(s.dir, "grupos.mjs"),
+          content: "export function grupos(t, c) {\n  return Math.ceil(t / c)\n}\n",
+        })
+        const probar = (prueba: typeof CRUZADO) =>
+          s.bash({ ...prueba, command: prueba.command.replaceAll("reparto", "grupos") })
+        yield* probar(SUELTO)
+        yield* probar(CRUZADO)
+        yield* s.llm.text("Listo.")
+        yield* s.prompt.loop({ sessionID: s.session.id })
+        const r = yield* s.notas
+        expect(r.notas.map((n) => n[1])).toEqual(["antes", "repetir", "ampliar"])
+        expect(r.avisos).toEqual([])
+        const ultima = JSON.stringify(mensajes((yield* s.llm.inputs)[3]!).at(-1))
+        expect(ultima).toContain("grupos.mjs")
+        expect(ultima).not.toContain("Volviste a editar")
+        expect(ultima).toContain("crúzalas en el mismo recorrido")
+      }),
+    )
+
     caso("las pruebas encadenadas con el contraste no se piden otra vez", (s) =>
       Effect.gen(function* () {
         yield* Effect.promise(() =>

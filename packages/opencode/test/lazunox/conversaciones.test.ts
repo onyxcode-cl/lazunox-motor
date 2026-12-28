@@ -87,6 +87,41 @@ describe("una respuesta breve va con lo que contesta", () => {
     )!
     expect(citas.slice(0, 5)).toEqual([...REGLA, "Mejor tres.", "Haz dos portadas de prueba.", "Mejor tres."])
   })
+
+  test("tras dos resúmenes cada uno de tres encargos conserva su propia corrección idéntica", () => {
+    const dichos = [
+      "Prepara dos fotos para cada producto del catálogo.",
+      "Mejor tres.",
+      "Escribe dos versiones de la carta de presentación.",
+      "Mejor tres.",
+      "Incluye dos ejemplos en la guía de uso.",
+      "Mejor tres.",
+    ]
+    const [primero, segundo] = pasar(dichos)
+    expect(primero.citas).toEqual(dichos.slice(0, 4))
+    expect(segundo.citas).toEqual(dichos)
+    expect(segundo.huecos).toEqual([0, 0, 0, 0, 0, 0])
+  })
+
+  test("dos pedidos iguales y acumulativos conservan ambos pasos", () => {
+    const dichos = ["El total es diez.", "Suma uno.", "Suma uno."]
+    expect(pasar(dichos)[0].citas).toEqual(dichos)
+  })
+
+  test("repetir la misma instrucción breve en cadena no desplaza la corrección anterior", () => {
+    const { citas } = pasar([...REGLA, ...serie(40, () => "Continúa.")]).at(-1)!
+    expect(citas.slice(0, 2)).toEqual(REGLA)
+    expect(citas.filter((c) => c === "Continúa.").length).toBeLessThanOrEqual(2)
+    expect(citas.at(-1)).toBe("Continúa.")
+  })
+
+  test("si también se repite el antecedente, las copias de la respuesta siguen acotadas", () => {
+    const par = ["Haz dos versiones de la misma portada.", "Mejor tres."]
+    const { citas } = pasar([...REGLA, ...Array.from({ length: 20 }, () => par).flat()]).at(-1)!
+    expect(citas.slice(0, 2)).toEqual(REGLA)
+    expect(citas.filter((c) => c === par[1]).length).toBeLessThanOrEqual(2)
+    expect(citas.at(-1)).toBe(par[1])
+  })
 })
 
 describe("una serie de pedidos iguales cuenta como uno", () => {

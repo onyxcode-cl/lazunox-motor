@@ -1,7 +1,7 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import path from "node:path"
 import { CambioLogica } from "./cambio-logica"
-import { cuerpoDe, esGrupo, junto, lados, leer, MAX_CODIGO, plano } from "./lectura-programa"
+import { cuerpoDe, esGrupo, junto, lados, leer, MAX_CODIGO, NOMBRE, plano } from "./lectura-programa"
 import { OrdenShell } from "./orden-shell"
 import { ProgramaAmpliado } from "./programa-ampliado"
 import { ProgramaComprobacion } from "./programa-comprobacion"
@@ -28,12 +28,26 @@ interface Pedido {
 
 const NO_LANZA =
   /^(?:read|glob|grep|list|lsp|edit|multiedit|write|apply_patch|todowrite|todoread|question|skill|webfetch|websearch)$/
-const BUSCA =
+/** Carga o lanza archivos sin nombrarlos. */
+export const BUSCA =
   /\b(?:importlib|__import__|runpy|glob\w*|readdir\w*|listdir|scandir|iterdir|walk|subprocess|child_process|spawn\w*|exec\w*|system|popen|fork|Worker|eval|discover|loadTests\w*)\b|\b(?:import|require)\s*\(\s*(?!["'][^"'\n]*["']\s*\))/
 const completo = (e: Edicion) => e.completo ?? e.escritura?.codigo ?? e.creado
 
+/** Si una llamada recibe una flecha, solo importa el cálculo que se hace fuera de sus argumentos.
+ * Una flecha que se asigna o se devuelve directamente no demuestra que se ejecute su cuerpo. */
+function sinArgumentos(linea: string) {
+  // Limita la profundidad posible del lector y evita interpretar flechas anidadas.
+  if (linea.length > 2048 || linea.indexOf("=>") !== linea.lastIndexOf("=>")) return
+  const nodos = leer({ codigo: linea, python: false })?.hechas[0]?.nodos
+  if (!nodos || nodos.some((n) => n === "," || n === "?" || n === "||" || n === "&&" || n === "??")) return
+  const i = nodos.findIndex((n) => esGrupo(n, "(") && n.nodos.includes("=>"))
+  const nombre = nodos[i - 1]
+  if (typeof nombre !== "string" || !NOMBRE.test(nombre)) return
+  return nodos.map((n) => (typeof n === "string" ? n : "()")).join(" ")
+}
+
 /** Una función puede guardar la cuenta en una variable local antes de devolverla.
- * Exige una guarda sobre un parámetro al inicio, sin aserciones de resultados ni funciones anidadas. */
+ * Exige una guarda sobre un parámetro al inicio y ninguna aserción de resultados. */
 function devuelveVariable(parametros: string, cuerpo: string, archivo: string) {
   const lineas = cuerpo
     .split(/[;\n]/)
@@ -43,13 +57,15 @@ function devuelveVariable(parametros: string, cuerpo: string, archivo: string) {
   if (!guarda || !parametros.split(",").some((p) => p.trim().split(/[:=]/, 1)[0]?.trim() === guarda[1])) return false
   const calculadas = new Set<string>()
   for (const l of lineas.slice(1)) {
-    if (/\b(?:assert|expect|def|class|function|lambda)\b|=>/.test(l)) return false
+    if (/\b(?:assert|expect|def|class|function|lambda)\b/.test(l)) return false
     const retorno = /^return\s+([A-Za-z_]\w*)$/.exec(l)
     if (retorno) return calculadas.has(retorno[1]!)
     const asignacion = /^(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*([+\-*/%]?=)(?!=)/.exec(l)
+    const cuenta = l.includes("=>") ? asignacion && !/\.py$/i.test(archivo) && sinArgumentos(l) : l
+    if (!cuenta) return false
     if (!asignacion) continue
     const nombre = asignacion[1]!
-    if (CambioLogica.nivel([l], archivo) === "calculo") calculadas.add(nombre)
+    if (CambioLogica.nivel([cuenta], archivo) === "calculo") calculadas.add(nombre)
     else if (asignacion[2] === "=") calculadas.delete(nombre)
   }
   return false

@@ -1,3 +1,4 @@
+import { EstadoGuion } from "./shell/estado-guion"
 import * as path from "path"
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
@@ -260,6 +261,7 @@ export const ApplyPatchTool = Tool.define(
       // La vista previa del permiso permanece intacta. Las huellas solo existen tras escribir.
       const aplicados: Array<
         (typeof files)[number] & {
+          selloGuion?: string
           creado?: string
           versiones?: ReturnType<typeof VerificadorEditado.versiones>
         }
@@ -327,6 +329,11 @@ export const ApplyPatchTool = Tool.define(
           }
           if (final !== undefined && creado && VerificadorEditado.esGuion(final)) {
             aplicados[i] = { ...files[i]!, creado: LecturasSesion.hash(final.replaceAll("\r\n", "\n")) }
+          }
+          if (final !== undefined && !change.renameOnly) {
+            const contenido = final
+            const selloGuion = yield* Effect.promise(() => EstadoGuion.trasEdicion(edited, contenido))
+            if (selloGuion) aplicados[i] = { ...aplicados[i]!, selloGuion }
           }
           yield* events.publish(FileSystem.Event.Edited, { file: edited })
         }

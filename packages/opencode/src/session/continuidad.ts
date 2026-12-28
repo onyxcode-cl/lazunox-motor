@@ -121,12 +121,42 @@ export function referencias(ms: SessionV1.WithParts[]) {
   return { ...ultima, texto: propias.map((r) => r.texto).join("\n\n") }
 }
 
+/**
+ * De los pedidos que el modelo ya no ve como mensajes, los que se pueden citar. Los de otro proveedor o agente no se mezclan: tampoco se cita
+ * lo anterior a uno de ellos, que pudo corregirlo.
+ */
+export function citables(ms: SessionV1.WithParts[], actual: SessionV1.User) {
+  const refs = ms.flatMap((m) => {
+    const r = referencia(m)
+    return r ? [{ m, propia: m.info.sessionID === actual.sessionID && r.provider === actual.model.providerID && r.agent === actual.agent && !!r.texto }] : []
+  })
+  return refs.slice(refs.findLastIndex((r) => !r.propia) + 1).map((r) => r.m)
+}
+
+/** Solo se pueden retomar pedidos completos. Uno a medias podría ocultar una restricción
+ * o anular otro anterior. Se mide cada cadena ya escapada y se conserva el sufijo que cabe. */
+export function citar(ms: SessionV1.WithParts[], ventana: number) {
+  const textos: string[] = []
+  let libre = topeLiteral(ventana) - 2
+  for (let i = ms.length - 1; i >= 0; i--) {
+    if (ms[i].parts.some((p) => p.type !== "text")) break
+    const texto = referencia(ms[i])?.texto
+    if (!texto || texto.length > libre) break
+    const cita = JSON.stringify(texto).replaceAll("<", "\\u003c")
+    const costo = cita.length + (textos.length ? 1 : 0)
+    if (costo > libre) break
+    textos.push(cita)
+    libre -= costo
+  }
+  return { texto: "[" + textos.reverse().join(",") + "]", desde: ms.length - textos.length }
+}
+
 function recortar(s: string, max: number) {
   return s.length <= max ? s : s.slice(0, Math.floor(max / 2)) + " […] " + s.slice(-Math.ceil(max / 2))
 }
 
-/** Tope del pedido que `recordar` cita literal al final del turno sintético. */
-const topeLiteral = (ventana: number) => Math.min(12_000, Math.floor((ventana || 32_000) / 2))
+/** Tope de los pedidos que se citan literales (`recordar`, `citar`). */
+export const topeLiteral = (ventana: number) => Math.min(12_000, Math.floor((ventana || 32_000) / 2))
 
 /** ¿Llegan enteros estos pedidos con la cita literal? Los adjuntos no se citan. */
 export function cabeLiteral(ms: SessionV1.WithParts[], ventana: number) {
@@ -193,6 +223,19 @@ export function recordar(
         : p,
     ),
   }
+}
+
+/**
+ * Lo hecho entre una compactación automática y la siguiente, en orden. No avanza si se repite igual, ni si van dos seguidas sin una sola
+ * acción nueva: con parte del trabajo a la vista tras cada resumen, el modelo puede ir rehaciendo por turnos pasos ya dados. Una sola no
+ * basta: volver a pasar las pruebas después de un cambio es avanzar.
+ */
+export function estancado(vueltas: readonly (readonly string[])[]) {
+  const [antes, ultima] = vueltas.slice(-2)
+  if (!antes || !ultima) return false
+  if (antes.length === ultima.length && antes.every((a, i) => a === ultima[i])) return true
+  const vistas = new Set(vueltas.slice(0, -2).flat())
+  return [...antes, ...ultima].every((a) => vistas.has(a))
 }
 
 /** Vista local para permisos y progreso. Resumir no consume un intento. El historial guardado no cambia. */

@@ -198,8 +198,34 @@ describe("session.system", () => {
         { name: "visible.txt", type: "file" },
       ]),
     ).toBe(
-      '  Working directory (showing 1 of 2 entries; INCOMPLETE — list the directory before acting on its files):\n  ["visible.txt"]',
+      '  Working directory (showing 1 of 2 entries; INCOMPLETE — only hidden entries omitted. Read known files directly in parallel without listing first. List including hidden entries for discovery, absence checks or folder-wide changes):\n  ["visible.txt"]',
     )
+  })
+
+  test("a Git directory alone does not require discovery before reading known files", () => {
+    const git = { name: ".git", type: "directory" as const }
+    const files = ["code.py", "app.py"].map((name) => ({ name, type: "file" as const }))
+    const preview = SystemPrompt.directoryPreview([git, ...files])
+    expect(preview).toContain("Read known files directly in parallel")
+    expect(preview).toContain("List including hidden entries for discovery, absence checks or folder-wide changes")
+    expect(preview).not.toContain(".git")
+    expect(JSON.parse(preview.split("\n")[1]!)).toEqual(["app.py", "code.py"])
+    for (const [total, width] of [
+      [31, 2],
+      [201, 2],
+      [28, 140],
+      [1, 1300],
+      [30, 30],
+    ] as const) {
+      const entries = Array.from({ length: total }, (_, i) => ({
+        name: String(i).padStart(width, "x"),
+        type: "file" as const,
+      }))
+      const limited = SystemPrompt.directoryPreview([git, ...entries])
+      expect(limited).toContain("list the directory before acting on its files")
+      expect(limited).not.toContain("only hidden entries omitted")
+      expect(limited.length).toBeLessThanOrEqual(1200)
+    }
   })
 
   test("preview construction: JSON escaping and Unicode truncation obey the block budget", () => {
@@ -409,7 +435,7 @@ Here is some useful information about the environment you are running in:
       expect(output).toContain(`Working directory: ${dir.directory}`)
       expect(output).toContain(`Today's date: ${SystemPrompt.stableDate()}`)
       expect(output).toContain(
-        'Working directory (showing 3 of 4 entries; INCOMPLETE — list the directory before acting on its files):\n  ["LEEME.txt","carpeta/","carta.txt"]',
+        'Working directory (showing 3 of 4 entries; INCOMPLETE — only hidden entries omitted. Read known files directly in parallel without listing first. List including hidden entries for discovery, absence checks or folder-wide changes):\n  ["LEEME.txt","carpeta/","carta.txt"]',
       )
       expect(output).not.toContain("CONTENIDO-QUE-NO-DEBE-ENTRAR")
       expect(output).not.toContain(".oculto")

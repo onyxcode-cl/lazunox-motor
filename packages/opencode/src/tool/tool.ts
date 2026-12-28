@@ -7,6 +7,7 @@ import type { Permission } from "../permission"
 import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
 import { Agent } from "@/agent/agent"
+import { EffectBridge } from "@/effect/bridge"
 
 interface Metadata {
   [key: string]: any
@@ -39,7 +40,11 @@ export type Context<M extends Metadata = Metadata> = {
   agent: string
   abort: AbortSignal
   callID?: string
+  /** Si la salida pasa por el procesador, avisa una vez al guardarla o descartarla. */
+  alGuardarSalida?: (confirmar: (guardada: boolean) => void) => void
   extra?: { [key: string]: unknown }
+  /** Comprobación sin diálogos. No sustituye a ask en el uso de herramientas. */
+  lecturaPermitida?: (patron: string) => boolean
   messages: SessionV1.WithParts[]
   metadata(input: { title?: string; metadata?: M }): Effect.Effect<void>
   ask(input: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">): Effect.Effect<void>
@@ -127,7 +132,11 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
                 }),
             ),
           )
-          const result = yield* execute(decoded as Schema.Schema.Type<Parameters>, ctx)
+          const tarea = execute(decoded as Schema.Schema.Type<Parameters>, ctx)
+          // Solo el cuerpo de las lecturas nativas. Una herramienta de proyecto con el mismo nombre tiene
+          // efectos propios. El recorte y tool.execute.after quedan fuera del corte.
+          const lectura = id === "read" || id === "glob" || id === "grep"
+          const result = yield* (lectura ? EffectBridge.conSenal(tarea, ctx.abort) : tarea)
           if (result.metadata.truncated !== undefined) {
             return result
           }

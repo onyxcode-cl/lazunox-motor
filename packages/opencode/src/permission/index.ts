@@ -1,6 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { InstanceState } from "@/effect/instance-state"
+import { EffectBridge } from "@/effect/bridge"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
 import { Deferred, Effect, Layer, Context } from "effect"
 import os from "os"
@@ -19,7 +20,7 @@ export const Event = PermissionV1.Event
 export type AskInput = PermissionV1.AskInput & { readonly efectivo?: Capas.Efectivo }
 
 export interface Interface {
-  readonly ask: (input: AskInput) => Effect.Effect<void, PermissionV1.Error>
+  readonly ask: (input: AskInput, abort?: AbortSignal) => Effect.Effect<void, PermissionV1.Error>
   readonly reply: (
     input: PermissionV1.ReplyInput,
   ) => Effect.Effect<void, PermissionV1.NotFoundError | PermissionV1.InvalidRulesError>
@@ -33,6 +34,7 @@ export interface Interface {
 }
 
 interface PendingEntry {
+  abort?: AbortSignal
   info: PermissionV1.Request
   deferred: Deferred.Deferred<void, PermissionV1.RejectedError | PermissionV1.CorrectedError>
 }
@@ -113,7 +115,7 @@ const layer = Layer.effect(
       }),
     )
 
-    const ask = Effect.fn("Permission.ask")(function* (input: AskInput) {
+    const solicitar = Effect.fn("Permission.ask")(function* (input: AskInput, abort?: AbortSignal) {
       const current = yield* InstanceState.get(state)
       const { approved, pending, worktree, baseRutas } = current
       for (const rule of SiempreDisco.cargar(current.directory)) {
@@ -255,21 +257,30 @@ const layer = Layer.effect(
       yield* Effect.logInfo("asking", { id, permission: info.permission, patterns: info.patterns })
 
       const deferred = yield* Deferred.make<void, PermissionV1.RejectedError | PermissionV1.CorrectedError>()
-      pending.set(id, { info, deferred })
-      yield* events.publish(Event.Asked, info)
-      return yield* Effect.ensuring(
-        Deferred.await(deferred),
-        Effect.sync(() => {
-          pending.delete(id)
-        }),
+      const entrada = { info, deferred, abort }
+      // Cubrir también el envío de Asked. Si reply ya retiró la solicitud, solo él publica el cierre.
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() => pending.set(id, entrada)),
+        () => events.publish(Event.Asked, info).pipe(Effect.andThen(Deferred.await(deferred))),
+        () =>
+          Effect.gen(function* () {
+            if (pending.get(id) !== entrada) return
+            pending.delete(id)
+            yield* events.publish(Event.Replied, { sessionID: info.sessionID, requestID: id, reply: "reject" })
+          }),
       )
     })
+
+    // Cortar la espera de esta llamada incluso si la herramienta no es interrumpible. El permiso y la señal no
+    // se comparten con otra llamada ni se exponen en los eventos de la interfaz.
+    const ask: Interface["ask"] = (input, abort) => EffectBridge.conSenal(solicitar(input, abort), abort)
 
     const reply = Effect.fn("Permission.reply")(function* (input: PermissionV1.ReplyInput) {
       const state_ = yield* InstanceState.get(state)
       const { approved, pending } = state_
       const existing = pending.get(input.requestID)
-      if (!existing) return yield* new PermissionV1.NotFoundError({ requestID: input.requestID })
+      if (!existing || existing.abort?.aborted)
+        return yield* new PermissionV1.NotFoundError({ requestID: input.requestID })
 
       if (
         input.reply === "always" &&
@@ -300,6 +311,8 @@ const layer = Layer.effect(
         return
       }
 
+      // Un oyente de Replied pudo detener el turno mientras se publicaba la respuesta.
+      if (existing.abort?.aborted) return
       yield* Deferred.succeed(existing.deferred, undefined)
       if (input.reply === "once") return
 
@@ -320,7 +333,7 @@ const layer = Layer.effect(
       )
 
       for (const [id, item] of pending.entries()) {
-        if (item.info.sessionID !== existing.info.sessionID) continue
+        if (item.abort?.aborted || item.info.sessionID !== existing.info.sessionID) continue
         if (item.info.metadata?.lazunoxProtegido || item.info.metadata?.unparsed === true) continue
         if (
           item.info.permission === "bash" &&

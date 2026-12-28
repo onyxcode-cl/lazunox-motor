@@ -2,7 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import path from "path"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Effect, Layer, Context, Semaphore } from "effect"
+import { Cause, Context, Effect, Exit, Fiber, Layer, Scope, Semaphore } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
@@ -14,6 +14,7 @@ import { Global } from "@opencode-ai/core/global"
 import type { MessageV2 } from "./message-v2"
 import type { MessageID } from "./schema"
 import fsp from "fs/promises"
+import { activo } from "./paralelismo"
 import * as ReglasRuta from "./reglas-ruta"
 import * as Imports from "./imports"
 import * as TopeInstrucciones from "./tope-instrucciones"
@@ -89,6 +90,13 @@ interface ReglaEnDisco {
   real: string
   patrones: string[]
   cuerpo: string
+}
+
+/** Un recorrido de las carpetas de reglas que comparten las herramientas simultáneas de un mismo paso. */
+interface Recorrido {
+  /** Llamadas que aún esperan el resultado. Sin ninguna, el recorrido se detiene. */
+  consumidores: number
+  fibra: Fiber.Fiber<ReglaEnDisco[]>
 }
 
 /** Lee un archivo de regla si es un archivo normal dentro del proyecto (tras realpath); `undefined` si no. */
@@ -189,14 +197,17 @@ const layer: Layer.Layer<
     ]
 
     const state = yield* InstanceState.make(
-      Effect.fn("Instruction.state")(() =>
-        Effect.succeed({
+      Effect.fn("Instruction.state")(function* () {
+        return {
           // Track which instruction files have already been attached for a given assistant message.
           claims: new Map<MessageID, Set<string>>(),
           // Lazunox (4D): bytes y cantidad de reglas por ruta entregadas en cada mensaje del asistente.
           reglas: new Map<MessageID, { bytes: number; n: number }>(),
-        }),
-      ),
+          // Recorridos de reglas en curso y el ámbito de la instancia donde corren: al cerrarla se interrumpen.
+          recorridos: new Map<string, Recorrido>(),
+          ambito: yield* Scope.Scope,
+        }
+      }),
     )
 
     const relative = Effect.fnUntraced(function* (instruction: string) {
@@ -343,12 +354,8 @@ const layer: Layer.Layer<
     // de las carpetas y el listado, nunca según cuál de los archivos se leyó antes.
     const limite = 4
     const lecturas = yield* Semaphore.make(limite)
-    const recorrerReglas = Effect.fnUntraced(function* (
-      raiz: string,
-      carpetas: string[],
-      visitar?: (regla: ReglaEnDisco) => void,
-    ) {
-      const vistas = new Set<string>()
+    const leerReglas = Effect.fnUntraced(function* (raiz: string, carpetas: string[]) {
+      const vistas = new Map<string, ReglaEnDisco>()
       for (const carpeta of carpetas) {
         const archivos = yield* Effect.promise(() => listarArchivosRegla(raiz, path.join(raiz, carpeta)))
         for (let i = 0; i < archivos.length; i += limite) {
@@ -357,14 +364,59 @@ const layer: Layer.Layer<
             (archivo) => lecturas.withPermits(1)(Effect.promise(() => leerRegla(raiz, archivo))),
             { concurrency: limite },
           )
-          for (const regla of lote) {
-            if (!regla || vistas.has(regla.real)) continue
-            vistas.add(regla.real)
-            visitar?.(regla)
-          }
+          for (const regla of lote) if (regla && !vistas.has(regla.real)) vistas.set(regla.real, regla)
         }
       }
-      return vistas.size
+      return [...vistas.values()]
+    })
+
+    // Las herramientas simultáneas de un mismo paso (`grupo` = mensaje del asistente) comparten UN recorrido: antes cada
+    // lectura volvía a listar y leer todas las reglas y entre todas se repartían los cuatro turnos. No es una caché: al
+    // terminar se olvida y la llamada siguiente vuelve a leer el disco. Dentro de un paso ninguna escritura de la sesión
+    // corre mientras hay lecturas en curso (session/paralelismo.ts), así que una regla recién escrita siempre se relee.
+    // El recorrido corre en el ámbito de la instancia, no en la llamada que lo inició: cancelar esa llamada no deja sin
+    // resultado a las demás. Cuando ya no espera ninguna se interrumpe, sin lanzar más lotes, y la entrada se libera.
+    // Cada llamada espera a la fibra misma y la entrada se borra con un observador de la fibra: ambas cosas valen
+    // aunque la fibra se corte antes de arrancar (instancia cerrándose), así que nadie queda esperando para siempre.
+    const recorrerReglas = Effect.fnUntraced(function* (grupo: string, raiz: string, carpetas: string[]) {
+      // Sin el candado una escritura puede haber terminado después del listado de otra herramienta.
+      if (!activo()) return yield* leerReglas(raiz, carpetas)
+      const s = yield* InstanceState.get(state)
+      const clave = [grupo, raiz, ...carpetas].join("\0")
+      return yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          let vuelo = s.recorridos.get(clave)
+          if (!vuelo) {
+            const nuevo: Recorrido = {
+              consumidores: 0,
+              // Arranque inmediato: el listado empieza en esta misma llamada, sin esperar un turno del planificador.
+              fibra: yield* leerReglas(raiz, carpetas).pipe(Effect.forkIn(s.ambito, { startImmediately: true })),
+            }
+            s.recorridos.set(clave, nuevo)
+            nuevo.fibra.addObserver(() => {
+              if (s.recorridos.get(clave) === nuevo) s.recorridos.delete(clave)
+            })
+            vuelo = nuevo
+          }
+          const mio = vuelo
+          mio.consumidores++
+          const salida = yield* restore(Fiber.await(mio.fibra)).pipe(
+            Effect.ensuring(
+              Effect.suspend(() => {
+                mio.consumidores--
+                if (mio.consumidores > 0) return Effect.void
+                if (s.recorridos.get(clave) === mio) s.recorridos.delete(clave)
+                return Fiber.interrupt(mio.fibra)
+              }),
+            ),
+          )
+          if (Exit.isSuccess(salida)) return salida.value
+          // El recorrido compartido se cortó sin que esta llamada se cancelara (la instancia se está cerrando): esta
+          // llamada lo hace por su cuenta, como antes de compartirlo.
+          if (Cause.hasInterruptsOnly(salida.cause)) return yield* restore(leerReglas(raiz, carpetas))
+          return yield* Effect.failCause(salida.cause)
+        }),
+      )
     })
 
     const reglas = Effect.fn("Instruction.reglas")(function* (
@@ -383,10 +435,9 @@ const layer: Layer.Layer<
       if (!destino || !dentro(raiz, destino) || destino === raiz) return vacio
       const rel = path.relative(raiz, destino).split(path.sep).join("/")
 
-      const candidatas: ReglaEnDisco[] = []
-      yield* recorrerReglas(raiz, carpetas, (regla) => {
-        if (regla.real !== destino && ReglasRuta.coincide(rel, regla.patrones)) candidatas.push(regla)
-      })
+      const candidatas = (yield* recorrerReglas(messageID, raiz, carpetas)).filter(
+        (regla) => regla.real !== destino && ReglasRuta.coincide(rel, regla.patrones),
+      )
       if (candidatas.length === 0) return vacio
 
       const sys = rutas ?? (yield* systemPaths().pipe(Effect.orElseSucceed(() => new Set<string>())))
@@ -445,7 +496,7 @@ const layer: Layer.Layer<
       if (!ReglasRuta.activo()) return 0
       const raiz = yield* raizReal()
       const carpetas = yield* carpetasDeReglas()
-      return yield* recorrerReglas(raiz, carpetas)
+      return (yield* recorrerReglas("", raiz, carpetas)).length
     })
 
     const resolve = Effect.fn("Instruction.resolve")(function* (

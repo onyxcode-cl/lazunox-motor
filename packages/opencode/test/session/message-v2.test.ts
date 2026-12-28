@@ -405,6 +405,19 @@ describe("presupuesto conjunto de imágenes", () => {
     expect(peticion).toContain("El límite de imágenes de esta petición dejó fuera 1 del resultado")
   })
 
+  test("el proveedor de respaldo recibe el historial sin confirmaciones privadas y con el cierre del paso", async () => {
+    const info = userInfo("u1")
+    const history = [{ info, parts: [{ ...basePart("u1", "p1"), type: "text" as const, text: "Pregunta original" }] }]
+    const cierre = { role: "user" as const, content: "Continúa" }
+    const mensajes = [{ role: "assistant" as const, content: "PAR-PRIVADO" }, cierre]
+    const fuente = { messages: history, convertedLength: 1, model, conPares: true }
+    const otro = { ...model, providerID: ProviderV2.ID.make("distinto") }
+    expect(await Effect.runPromise(MessageV2.mensajesConRespaldo(model, mensajes, fuente))).toBe(mensajes)
+    const salida = await Effect.runPromise(MessageV2.mensajesConRespaldo(otro, mensajes, fuente))
+    expect(salida).toEqual([...(await MessageV2.toModelMessages(history, model)), cierre])
+    expect(JSON.stringify(salida)).not.toContain("PAR-PRIVADO")
+  })
+
   test("un respaldo más estricto recorta la cola antigua y conserva el cierre; uno más amplio no la repone", async () => {
     const history = [
       usuario("dXN1YXJpbw=="),

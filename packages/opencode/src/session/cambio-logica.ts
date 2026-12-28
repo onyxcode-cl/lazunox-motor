@@ -1,5 +1,7 @@
 /** Qué cambió de verdad en el código, a partir del parche. Solo sintaxis: ni nombres del proyecto ni el idioma de la persona. */
 
+import { FormulaRepartida } from "./formula-repartida"
+
 /** `calculo`: multiplica, divide, reduce o redondea; falla solo con algunos valores. `decision`: condiciones, recorridos y transformaciones. */
 export type Nivel = "calculo" | "decision"
 
@@ -12,13 +14,14 @@ const PRUEBA =
   /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\/|[._-](?:test|spec|e2e)\.[^./]+$|(?:^|\/)test_[^/]*$|_(?:test|spec)\.\w+$|Tests?\.(?:java|kt|cs|swift|scala)$/
 
 const barras = (archivo: string) => archivo.replaceAll("\\", "/")
-export const esCodigo = (archivo: string) => CODIGO.test(archivo) && !APARTE.test(barras(archivo))
+export const extensionDeCodigo = (archivo: string) => CODIGO.test(archivo)
+export const esCodigo = (archivo: string) => extensionDeCodigo(archivo) && !APARTE.test(barras(archivo))
 export const esPrueba = (archivo: string) => PRUEBA.test(barras(archivo))
 
 const ALMOHADILLA = /\.(?:py|rb|php|r|jl|exs?)$/i
 const TEXTOS = String.raw`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'`
 const JS = new RegExp(
-  String.raw`\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|\`(?:\\.|[^\`\\])*\`|${TEXTOS}|(?<=(?:^|[(,=:[!&|?{};\n])\s*)\/(?![*/\s])(?:\\.|\[(?:\\.|[^\]\n])*\]|[^/\\\n[])+\/[dgimsuvy]*`,
+  String.raw`\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|\`(?:\\.|[^\`\\])*\`|${TEXTOS}|(?=\/)(?<=(?:^|[(,=:[!&|?{};\n])\s*)\/(?![*/\s])(?:\\.|\[(?:\\.|[^\]\n])*\]|[^/\\\n[])+\/[dgimsuvy]*`,
   "g",
 )
 const PY = new RegExp(String.raw`"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|#[^\n]*|${TEXTOS}`, "g")
@@ -40,6 +43,12 @@ export function limpiar(codigo: string, archivo = "") {
     .filter((l) => !/^\s*\*(?:\s|\/|$)/.test(l))
     .join("\n")
 }
+
+/** Tapa comentarios, textos y expresiones regulares sin mover nada de sitio: cada posición sigue siendo la del código original. */
+export const enmascarar = (codigo: string, archivo = "") =>
+  codigo.replace(ALMOHADILLA.test(archivo) ? PY : JS, (m) =>
+    /^(?:#|\/[/*])/.test(m) || m.length < 2 ? m.replace(/[^\n]/g, " ") : `"${m.slice(1, -1).replace(/[^\n]/g, " ")}"`,
+  )
 
 /** Los paréntesis quedan: cambian la precedencia. En Python la sangría también es lógica. */
 const compacta = (s: string, archivo: string) =>
@@ -111,6 +120,8 @@ const forma = (s: string) =>
       llama ? (/([\w$]+)\s*\($/.exec(m)?.[1] ?? "v").toLowerCase() + "(" : "v",
     )
     .replace(/[\s;]/g, "")
+    // Un producto entre paréntesis al principio de la cuenta vale lo mismo sin ellos.
+    .replace(/(?<![\w/%*-])\(([v\d.]+(?:\*[v\d.]+)+)\)/g, "$1")
 
 /** En la comprobación, una variable del código puede ir con su valor escrito. */
 const conNumeros = (expresion: string) =>
@@ -126,17 +137,42 @@ const escala = (expresion: string) =>
   )
 const resultado = (l: string) => /(?:\breturn\b|=>|(?<![=!<>])=(?!=))\s*(.+)$/.exec(l)?.[1] ?? l
 
+/**
+ * Una fórmula corta, como `a * b // 3`, solo cuenta como repetida si es un valor completo de la comprobación, no el dato de otra
+ * función. Sin ninguna cifra, su forma es demasiado común y además deben coincidir los nombres.
+ */
+function repiteCorta(formula: string, expresion: string, comprobacion: string) {
+  if ((expresion.replace(/\/\/|\*\*/g, "/").match(/[*/%+-]/g)?.length ?? 0) < 2) return false
+  const junta = (s: string) => s.replace(/[\s;]/g, "")
+  const [lee, buscada] = /\d/.test(expresion)
+    ? [forma, conNumeros(expresion)]
+    : [junta, junta(formula).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")]
+  const valor = new RegExp(`(?:^|[=,:>[{?]|(?<!\\w)\\(|(?:assert\\w*|equal)\\()${buscada}(?:$|[=!<),:\\]}?])`)
+  return comprobacion
+    .split(/[;\n]/)
+    .some((l) => valor.test(lee(l.replace(/\b(?:return|assert|if|else|and|or)\b/g, ","))))
+}
+
 /** Cálculo cambiado cuya misma forma aparece en `comprobacion`: repetir la fórmula no es otra vía. */
 export function copiada(cambiadas: readonly string[], comprobacion: string, archivo: string) {
-  const otra = forma(limpiar(comprobacion, archivo))
+  const limpia = limpiar(comprobacion, archivo)
+  const otra = forma(limpia)
   const cuentas = cambiadas.filter((l) => calcula(l, archivo) && !DECLARA.test(l))
   const formulas = cuentas.filter((l) => !escala(resultado(l)))
-  return (formulas.length ? formulas : cuentas).find((l) => {
-    const expresion = forma(resultado(l))
+  const buscadas = formulas.length ? formulas : cuentas
+  const entera = buscadas.find((l) => {
+    const formula = resultado(l)
+    const expresion = forma(formula)
     // Sin una cifra ni dos operaciones, casi cualquier cálculo tiene la misma forma.
     const operaciones = expresion.match(/[*/%+-]|[a-z]\w*\(/g)?.length ?? 0
-    return operaciones >= 2 && expresion.length >= 7 && new RegExp(conNumeros(expresion)).test(otra)
+    if (operaciones < 2) return false
+    return expresion.length >= 7
+      ? new RegExp(conNumeros(expresion)).test(otra)
+      : repiteCorta(formula, expresion, limpia)
   })
+  if (entera !== undefined || !archivo.endsWith(".py")) return entera
+  const repartida = FormulaRepartida.buscar(buscadas.map(resultado), comprobacion)
+  return repartida === undefined ? undefined : buscadas.find((l) => resultado(l) === repartida)
 }
 
 export const copia = (cambiadas: readonly string[], comprobacion: string, archivo: string) =>

@@ -1,14 +1,14 @@
 Create and maintain a structured task list for the current coding session. Tracks progress, organizes multi-step work, and surfaces status to the user.
 
 ## When to use
-Use it for 3+ independent milestones or an explicit request for a todo list. Reading, changing and checking one result count as one step. After compaction or a correction, reuse the current plan if relevant. Verify the result even without a list.
+Use it for 3+ independent milestones, an explicit request for a todo list, or a plan requiring approval. Reading, changing and checking one result count as one step. A test script and its execution belong to the result they verify. When execution is authorized, group the plan with independent first reads. Wait for required approvals. After compaction or a correction, reuse the current plan if relevant. Verify the result even without a list.
 
 For an active plan:
 - You start a task - mark it `in_progress` (only one at a time) before working
 - You finish a task - mark it `completed` immediately and add any follow-ups discovered during the work
 
 ## When NOT to use
-Unless explicitly requested, skip when:
+Unless requested or needed for approval, skip when:
 - The work has fewer than three independent milestones
 - The request is purely informational or conversational
 - Tracking adds no organizational value
@@ -26,7 +26,7 @@ Unless explicitly requested, skip when:
 - Several `in_progress` are reduced to the first one.
 
 ## Rules
-- Keep the list visible for multi-step work. Mark each task `completed` as soon as its work and its own verification are done (never on intent), in the same response as the tool call that starts the next task; mark that next task `in_progress` there too.
+- For an active plan, keep the list visible. Mark each task `completed` as soon as its work and its own verification are done (never on intent), in the same response as the tool call that starts the next task; mark that next task `in_progress` there too.
 - Never leave a finished task unmarked while doing another. Add a separate final check only when it covers multiple milestones.
 - Keep exactly one `in_progress` while work remains
 - If blocked or partial, keep it `in_progress` and add a follow-up todo describing the blocker

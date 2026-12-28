@@ -12,8 +12,24 @@ import { ShellBackground } from "./shell/background"
 import { TrabajosDisco } from "./shell/trabajos-disco"
 import { neutralizar } from "./neutralizar"
 import { Agent } from "../agent/agent"
+import { marcarParcial } from "../agent/parcial"
 import { Config } from "@/config/config"
-import { CABECERA_AYUDANTE, acotarResultado, limiteSubagentes, permisoDeHija, resultadoMaximo, topeAlcanzado } from "./task"
+import {
+  CABECERA_AYUDANTE,
+  acotarResultado,
+  arranqueDeHija,
+  avisoAnteriorRecogido,
+  avisoEnEntrega,
+  entregaUnica,
+  falloDeAyudante,
+  leyendoFinal,
+  limiteSubagentes,
+  permisoDeHija,
+  resultadoMaximo,
+  suscribirAviso,
+  textoInforme,
+  topeAlcanzado,
+} from "./task"
 
 // Lazunox (2B del plan maestro de paridad, P13 + P14): esperar y gestionar los ayudantes de fondo.
 //   task_wait   - espera a varios ayudantes de fondo con UNA llamada y devuelve sus informes ya acotados.
@@ -98,6 +114,30 @@ const textoPerdido = (id: string) =>
   `El motor se reinició y el ayudante ${id} se perdió (lo que ya había hecho no se deshizo). ` +
   `La persona puede reanudarlo con «Reanudar» en Trabajos en segundo plano, o puedes continuarlo tú con task y task_id=${id}.`
 
+/** El archivo de disco puede falsificarse. Solo la sesión confirma quién puede leer el informe. */
+const hijaDe = Effect.fnUntraced(function* (sessions: Session.Interface, sessionID: string, id: string) {
+  const child = yield* sessions.get(SessionID.make(id)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+  return child?.parentID === sessionID ? child : undefined
+})
+
+const informeGuardado = Effect.fnUntraced(function* (
+  sessions: Session.Interface,
+  sessionID: SessionID,
+  trunc: Truncate.Interface,
+  fin: TrabajosDisco.Fin,
+) {
+  const ultimo = (yield* sessions.messages({ sessionID }).pipe(Effect.orDie)).findLast((m) => m.info.role === "assistant")
+  const texto = textoInforme(ultimo?.parts.filter((part) => part.type === "text") ?? [])
+  const fallo = fin.estado === "error" && ultimo ? falloDeAyudante(ultimo) : undefined
+  const contenido = fallo && !texto.includes(fallo) ? [fallo, texto].filter(Boolean).join("\n") : texto
+  const informe = yield* acotarResultado(contenido, resultadoMaximo(), trunc.write)
+  if (fin.estado === "error") return informe
+  const tope = TrabajosDisco.topeParcial(fin)
+  if (tope === null) return informe
+  if (tope === undefined) return `[Informe recuperado: no consta si el ayudante alcanzó su límite de turnos.]\n${informe}`
+  return marcarParcial(informe, tope, sessionID)
+})
+
 const IdsParam = Schema.Array(Schema.String).annotate({
   description: `Ids of background subagents started from this session (the id shown in <task id="..."> when you launched them). At most ${IDS_MAX}.`,
 })
@@ -143,6 +183,7 @@ export const TaskWaitTool = Tool.define(
   Effect.gen(function* () {
     const jobs = yield* BackgroundJob.Service
     const trunc = yield* Truncate.Service
+    const sessions = yield* Session.Service
     const init: Tool.DefWithoutID<typeof WaitParameters, Record<string, unknown>> = {
       description: recorteActivo("task") ? WAIT_DESCRIPTION_CORTA : WAIT_DESCRIPTION,
       parameters: WaitParameters,
@@ -154,6 +195,7 @@ export const TaskWaitTool = Tool.define(
           if (ids.length > IDS_MAX) throw new Error(`Demasiados ids (${ids.length}); el máximo es ${IDS_MAX}.`)
           const segundos = esperaSegundos(params.timeout)
           const max = resultadoMaximo()
+          const recuperados = new Map<string, number>()
 
           const uno = (id: string) =>
             Effect.gen(function* () {
@@ -161,7 +203,20 @@ export const TaskWaitTool = Tool.define(
               if (!TrabajosDisco.idValido(id)) return { id: "desconocido", estado: "desconocido" as const, texto: ID_INVALIDO }
               const h = yield* buscar(jobs, ctx.sessionID, id)
               if (h.kind === "nada") return { id, estado: "desconocido" as const, texto: NO_EXISTE(id) }
-              if (h.kind === "perdido") return { id, estado: "perdido" as const, texto: textoPerdido(id) }
+              if (h.kind === "perdido") {
+                const fin = h.lapida.fin
+                if (!TrabajosDisco.finValido(fin)) return { id, estado: "perdido" as const, texto: textoPerdido(id) }
+                return yield* Effect.gen(function* () {
+                  const child = yield* hijaDe(sessions, ctx.sessionID, id)
+                  if (!child || TrabajosDisco.tombstoneFor(id, ctx.sessionID)?.fin?.hora !== fin.hora)
+                    return { id, estado: "desconocido" as const, texto: NO_EXISTE(id) }
+                  if (avisoEnEntrega(id))
+                    return { id, estado: fin.estado, texto: "El informe ya está en marcha hacia esta sesión." }
+                  const texto = yield* informeGuardado(sessions, child.id, trunc, fin)
+                  recuperados.set(id, fin.hora)
+                  return { id, estado: fin.estado, texto }
+                }).pipe(arranqueDeHija.withLock(id))
+              }
               const esperado = yield* jobs.wait({ id, timeout: segundos * 1000 })
               const info = esperado.info ?? h.job
               if (info.status === "running") {
@@ -180,7 +235,27 @@ export const TaskWaitTool = Tool.define(
               return { id, estado: "completed" as const, texto }
             })
 
-          const filas = yield* Effect.forEach(ids, uno, { concurrency: "unbounded" })
+          // Cuando cierra el turno, el procesador descarta una salida tardía. Dejar de esperar de inmediato
+          // libera los avisos de todo el lote, incluso si algún otro ayudante aún no terminó.
+          const corte = Effect.callback<never>((resume) => {
+            const cortar = () => resume(Effect.interrupt)
+            if (ctx.abort.aborted) return cortar()
+            ctx.abort.addEventListener("abort", cortar, { once: true })
+            return Effect.sync(() => ctx.abort.removeEventListener("abort", cortar))
+          })
+          const filas = yield* leyendoFinal(
+            ctx.sessionID,
+            ids,
+            (leidas: readonly { id: string; estado: Estado }[]) => {
+              if (!ctx.alGuardarSalida && ctx.abort.aborted) return []
+              // Si se corta la espera de otro id del lote, «Reanudar» debe poder recuperar también estos informes.
+              for (const [id, hora] of recuperados)
+                if (TrabajosDisco.tombstoneFor(id, ctx.sessionID)?.fin?.hora === hora) TrabajosDisco.removeTombstone(id)
+              return leidas.filter((f) => f.estado === "completed" || f.estado === "error").map((f) => f.id)
+            },
+            Effect.raceFirst(Effect.forEach(ids, uno, { concurrency: "unbounded" }), corte),
+            ctx.alGuardarSalida,
+          )
           const listos = filas.filter((f) => f.estado !== "running").length
           const output = [
             `${listos} de ${filas.length} ayudantes con respuesta.`,
@@ -201,6 +276,7 @@ export const TaskListTool = Tool.define(
   TASK_LIST_TOOL,
   Effect.gen(function* () {
     const jobs = yield* BackgroundJob.Service
+    const sessions = yield* Session.Service
     const init: Tool.DefWithoutID<typeof ListParameters, Record<string, unknown>> = {
       description: LIST_DESCRIPTION,
       parameters: ListParameters,
@@ -209,8 +285,11 @@ export const TaskListTool = Tool.define(
           yield* barrer
           const vivos = (yield* jobs.list()).filter((j) => esDeLaSesion(j, ctx.sessionID))
           const conocidos = new Set(vivos.map((j) => j.id))
-          const perdidos = TrabajosDisco.tombstonesOf(ctx.sessionID).filter(
-            (l) => l.tipo === "ayudante" && !conocidos.has(l.id),
+          const perdidos = yield* Effect.filter(
+            TrabajosDisco.tombstonesOf(ctx.sessionID).filter((l) => l.tipo === "ayudante" && !conocidos.has(l.id)),
+            (l) => TrabajosDisco.finValido(l.fin)
+              ? hijaDe(sessions, ctx.sessionID, l.id).pipe(Effect.map(Boolean))
+              : Effect.succeed(true),
           )
           const filas = [
             ...vivos.map((j) => ({
@@ -219,7 +298,7 @@ export const TaskListTool = Tool.define(
             })),
             ...perdidos.map((l) => ({
               inicio: l.inicio,
-              linea: `${l.id} | lost | ${neutralizar(l.titulo.slice(0, 120))} | ${edad(l.inicio, l.hora)}`,
+              linea: `${l.id} | ${TrabajosDisco.finValido(l.fin) ? l.fin.estado : "lost"} | ${neutralizar(l.titulo.slice(0, 120))} | ${edad(l.inicio, l.hora)}`,
             })),
           ]
             .toSorted((a, b) => b.inicio - a.inicio)
@@ -315,14 +394,71 @@ export const reanudarAyudante = Effect.fn("TaskGestion.reanudar")(function* (inp
   const lapida = TrabajosDisco.tombstoneFor(id, sessionID)
   if (!lapida || lapida.tipo !== "ayudante") return { ok: false, motivo: "no_existe" } as ReanudarResultado
   // La lápida es un archivo en disco (forjable por algo con escritura en esa carpeta): la sesión hija tiene que existir y colgar de ESTA sesión.
-  const child = yield* sessions.get(SessionID.make(id)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-  if (!child || child.parentID !== sessionID) return { ok: false, motivo: "no_existe" } as ReanudarResultado
-
-  const vivos = (yield* jobs.list()).filter((j) => j.type === "task" && j.status === "running").length
-  if (topeAlcanzado(vivos, limiteSubagentes())) return { ok: false, motivo: "tope" } as ReanudarResultado
+  const child = yield* hijaDe(sessions, sessionID, id)
+  if (!child) return { ok: false, motivo: "no_existe" } as ReanudarResultado
 
   const parent = yield* sessions.get(SessionID.make(sessionID)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
   if (!parent) return { ok: false, motivo: "no_existe" } as ReanudarResultado
+  const titulo = child.title || lapida.titulo
+  const freeOnly = (yield* SoloGratis.enSesion(sessions, child.id)) || (yield* SoloGratis.enSesion(sessions, parent.id))
+  const aviso = (estado: "completed" | "error", resumen: string, texto: string) =>
+    input.prompt.prompt({
+      sessionID: parent.id,
+      agent: parent.agent,
+      parts: [
+        {
+          type: "text",
+          synthetic: true,
+          ...(freeOnly ? { metadata: SoloGratis.marca } : {}),
+          text: [
+            `<task id="${id}" state="${estado}">`,
+            `<summary>${resumen}: ${neutralizar(titulo)}</summary>`,
+            ...(estado === "completed" ? [CABECERA_AYUDANTE] : []),
+            `<${estado === "completed" ? "task_result" : "task_error"}>`,
+            neutralizar(texto),
+            `</${estado === "completed" ? "task_result" : "task_error"}>`,
+            "</task>",
+          ].join("\n"),
+        },
+      ],
+    })
+
+  // Terminó antes de perderse y su aviso no consta guardado: se entrega lo que dejó escrito en su sesión, sin otro turno suyo.
+  const fin = lapida.fin
+  if (TrabajosDisco.finValido(fin))
+    return yield* Effect.gen(function* () {
+      if (avisoEnEntrega(id)) return { ok: false, motivo: "ya_en_curso" } as ReanudarResultado
+      if (!TrabajosDisco.tombstoneFor(id, sessionID)) return { ok: false, motivo: "no_existe" } as ReanudarResultado
+      // El corte pudo llegar con el aviso ya guardado: entonces no falta nada por entregar.
+      const guardado = (yield* sessions.messages({ sessionID: parent.id }).pipe(Effect.orDie)).some(
+        (m) =>
+          m.info.role === "user" &&
+          m.info.time.created >= fin.hora &&
+          m.parts.some((part) => part.type === "text" && part.synthetic === true && part.text.startsWith(`<task id="${id}" `)),
+      )
+      if (guardado) {
+        TrabajosDisco.removeTombstone(id)
+        return { ok: false, motivo: "no_existe" } as ReanudarResultado
+      }
+      const texto = yield* informeGuardado(sessions, child.id, trunc, fin)
+      yield* entregaUnica(
+        id,
+        aviso(
+          fin.estado,
+          fin.estado === "completed"
+            ? "Background task had completed before the engine restarted"
+            : "Background task had failed before the engine restarted",
+          texto,
+        ).pipe(Effect.tap(() => Effect.sync(() => TrabajosDisco.removeTombstone(id)))),
+      ).pipe(
+        Effect.catchCause(() => Effect.void),
+        Effect.forkIn(input.scope, { startImmediately: true }),
+      )
+      return { ok: true } as ReanudarResultado
+    }).pipe(arranqueDeHija.withLock(id))
+
+  const vivos = (yield* jobs.list()).filter((j) => j.type === "task" && j.status === "running").length
+  if (topeAlcanzado(vivos, limiteSubagentes())) return { ok: false, motivo: "tope" } as ReanudarResultado
 
   // Sin permisos «heredados» del pasado: la hija recibe el tope ACTUAL del padre (p. ej. ya entró en modo plan), igual que con `task`.
   const agents = yield* Agent.Service
@@ -335,9 +471,7 @@ export const reanudarAyudante = Effect.fn("TaskGestion.reanudar")(function* (inp
     permission: permisoDeHija({ cfg, parent, parentAgent, next }),
   })
 
-  const titulo = child.title || lapida.titulo
   const metadata = { parentSessionId: sessionID, sessionId: id, background: true, reanudado: true }
-  const freeOnly = (yield* SoloGratis.enSesion(sessions, child.id)) || (yield* SoloGratis.enSesion(sessions, parent.id))
   const run = Effect.gen(function* () {
     const result = yield* input.prompt.prompt({
       sessionID: child.id,
@@ -354,46 +488,34 @@ export const reanudarAyudante = Effect.fn("TaskGestion.reanudar")(function* (inp
       return yield* Effect.fail(new Error(`Subagent failed (task_id: ${id}): ${failed.state.error}`))
     }
     return yield* acotarResultado(
-      result.parts.findLast((p) => p.type === "text")?.text ?? "",
+      textoInforme(result.parts.filter((p) => p.type === "text")),
       resultadoMaximo(),
       trunc.write,
     )
   }).pipe(Effect.orDie, Effect.onInterrupt(() => input.prompt.cancel(child.id)))
 
-  TrabajosDisco.removeTombstone(id)
-  yield* jobs.start({ id, type: "task", title: titulo, metadata, run })
-
-  // Aviso al padre al terminar, como hace `task` con un ayudante de fondo (mensaje sintético; si falla, se ignora).
-  yield* jobs.wait({ id }).pipe(
-    Effect.flatMap((fin) => {
-      const info = fin.info
-      if (info?.status !== "completed" && info?.status !== "error") return Effect.void
-      const ok = info.status === "completed"
-      return input.prompt
-        .prompt({
-          sessionID: parent.id,
-          agent: parent.agent,
-          parts: [
-            {
-              type: "text",
-              synthetic: true,
-              ...(freeOnly ? { metadata: SoloGratis.marca } : {}),
-              text: [
-                `<task id="${id}" state="${info.status}">`,
-                `<summary>${ok ? "Background task resumed and completed" : "Background task resumed and failed"}: ${neutralizar(titulo)}</summary>`,
-                ...(ok ? [CABECERA_AYUDANTE] : []),
-                `<${ok ? "task_result" : "task_error"}>`,
-                neutralizar((ok ? info.output : info.error) ?? ""),
-                `</${ok ? "task_result" : "task_error"}>`,
-                "</task>",
-              ].join("\n"),
-            },
-          ],
-        })
-        .pipe(Effect.ignore)
+  // Reclamo por id: de dos solicitudes a la vez solo una arranca y avisa. La lápida la retira `jobs.start` con el marcador nuevo ya en
+  // disco: si el arranque falla o se interrumpe, queda y «Reanudar» se puede repetir. Arrancar y suscribir el aviso va de una vez.
+  const reclamado = yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      if ((yield* jobs.get(id))?.status === "running" || !TrabajosDisco.tombstoneFor(id, sessionID)) return false
+      yield* restore(avisoAnteriorRecogido(jobs, id))
+      yield* jobs.start({ id, type: "task", title: titulo, metadata, run })
+      // Aviso al padre al terminar, como hace `task` con un ayudante de fondo (mensaje sintético; si falla, se ignora).
+      yield* suscribirAviso({
+        jobs,
+        id,
+        sessionID,
+        scope: input.scope,
+        entregar: (info) =>
+          info.status === "completed"
+            ? aviso("completed", "Background task resumed and completed", info.output ?? "")
+            : aviso("error", "Background task resumed and failed", info.error ?? ""),
+      })
+      return true
     }),
-    Effect.forkIn(input.scope, { startImmediately: true }),
-  )
+  ).pipe(arranqueDeHija.withLock(id))
+  if (!reclamado) return { ok: false, motivo: "ya_en_curso" } as ReanudarResultado
   return { ok: true } as ReanudarResultado
 })
 

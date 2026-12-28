@@ -23,6 +23,29 @@ export type Marcador = {
   cmdline: string
   titulo: string
   inicio: number
+  /** Ayudante que ya terminó y cuyo resultado aún no consta entregado al coordinador. */
+  fin?: Fin
+}
+
+export type Fin = {
+  estado: "completed" | "error"
+  hora: number
+  /** Límite que produjo la advertencia. null si no correspondía marcar. Ausente en versiones anteriores. */
+  topeParcial?: number | null
+}
+
+/** Un dato opcional mal formado deja el límite sin confirmar, pero conserva el final conocido. */
+export function topeParcial(fin: Fin) {
+  const tope = fin.topeParcial
+  if (tope === null) return null
+  if (typeof tope === "number" && Number.isSafeInteger(tope) && tope > 0) return tope
+}
+
+/** `fin` viene del disco: solo vale con la forma esperada. */
+export const finValido = (fin: unknown): fin is Fin => {
+  if (!fin || typeof fin !== "object") return false
+  const x = fin as Record<string, unknown>
+  return (x.estado === "completed" || x.estado === "error") && typeof x.hora === "number" && Number.isFinite(x.hora)
 }
 
 export type Lapida = {
@@ -33,6 +56,7 @@ export type Lapida = {
   titulo: string
   inicio: number
   hora: number
+  fin?: Fin
 }
 
 export const LAPIDA_TTL_MS = 60 * 60 * 1000
@@ -154,9 +178,21 @@ export const puedeMatarse = (m: Pick<Marcador, "pid" | "enginePid" | "cmdline">)
 /** Tipo de trabajo de las celdas de Code Mode en `BackgroundJob`. Vive aquí (módulo liviano) para que `trabajos.ts` no importe `code-mode.ts`: ese import formaba un ciclo con permisos y complementos. */
 export const CELL_JOB_TYPE = "code-mode"
 
-export const writeTombstone = (m: Pick<Marcador, "id" | "tipo" | "sessionID" | "directory" | "titulo" | "inicio">, now = Date.now()) => {
+export const writeTombstone = (
+  m: Pick<Marcador, "id" | "tipo" | "sessionID" | "directory" | "titulo" | "inicio" | "fin">,
+  now = Date.now(),
+) => {
   if (!idValido(m.id)) return
-  const l: Lapida = { id: m.id, tipo: m.tipo, sessionID: m.sessionID, directory: m.directory, titulo: m.titulo, inicio: m.inicio, hora: now }
+  const l: Lapida = {
+    id: m.id,
+    tipo: m.tipo,
+    sessionID: m.sessionID,
+    directory: m.directory,
+    titulo: m.titulo,
+    inicio: m.inicio,
+    hora: now,
+    ...(finValido(m.fin) ? { fin: m.fin } : {}),
+  }
   writeAtomic(lapidaPath(m.id), l)
 }
 

@@ -6,7 +6,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
 import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Schedule, Stream } from "effect"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
@@ -21,7 +21,8 @@ import { SessionStatus } from "../../src/session/status"
 import { SessionSummary } from "../../src/session/summary"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { provideTmpdirInstance, provideTmpdirServer } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { pollWithTimeout, testEffect } from "../lib/effect"
+import { plazoDelCierre } from "../lib/plazo-cierre"
 import { raw, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -1256,6 +1257,67 @@ itCorrection.live("V29 permission feedback continues even with continue_loop_on_
   }), { config: { ...cfg, experimental: { continue_loop_on_deny: false } } }),
 )
 
+const duplicateIDLLM = Layer.mock(LLM.Service, {
+  stream: () =>
+    Stream.make(
+      LLMEvent.stepStart({ index: 0 }),
+      LLMEvent.toolCall({ id: "x", name: "bash", input: { command: "git status" } }),
+      LLMEvent.toolCall({ id: "w", name: "write", input: { filePath: "archivo.ts" } }),
+      LLMEvent.toolCall({ id: "x", name: "bash", input: { command: "bun test" } }),
+      LLMEvent.toolResult({ id: "w", name: "write", result: { type: "text", value: "ok" } }),
+    ).pipe(Stream.concat(Stream.never)),
+})
+const itDuplicateID = testEffect(LayerNode.compile(root, [...replacements, [LLM.node, duplicateIDLLM]]))
+itDuplicateID.live("un id repetido antes del candado conserva la primera entrada y marca la salida ambigua", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "Comprueba el cambio")
+        const msg = yield* assistant(chat.id, parent.id, dir)
+        const model = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model })
+        const run = yield* handle
+          .process({
+            user: parent,
+            sessionID: chat.id,
+            model,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "Comprueba el cambio" }],
+            tools: {},
+          })
+          .pipe(Effect.forkScoped)
+        // El resultado de write confirma que ya se procesaron las dos llamadas con id x.
+        yield* waitFor(
+          MessageV2.parts(msg.id).pipe(
+            Effect.map((parts) =>
+              parts.find((p) => p.type === "tool" && p.callID === "w" && p.state.status === "completed"),
+            ),
+            Effect.provideService(Database.Service, database),
+          ),
+          "faltó la escritura intermedia",
+        )
+        expect(handle.alEjecutar?.("x", "bash")).toBeUndefined()
+        yield* handle.completeToolCall("x", { title: "bash", output: "limpio", metadata: { exit: 0 } })
+        yield* Fiber.interrupt(run)
+        const parts = (yield* MessageV2.parts(msg.id)).filter((part) => part.type === "tool")
+        expect(parts.find((part) => part.callID === "x")?.state).toMatchObject({
+          status: "completed",
+          input: { command: "git status" },
+          output: "limpio",
+          metadata: { exit: 0, lazunox_id_repetido: true },
+        })
+        const write = parts.find((part) => part.callID === "w")?.state
+        expect(write?.status).toBe("completed")
+        if (write?.status === "completed") expect(write.metadata?.lazunox_id_repetido).toBeUndefined()
+      }),
+    { config: cfg },
+  ),
+)
+
 const repeatedToolsLLM = Layer.mock(LLM.Service, {
   stream: () =>
     Stream.fromIterable([
@@ -1314,3 +1376,228 @@ itRepeatedTools.live("V29 R2 rejecting the repeated-tool doom_loop stops the res
     { config: { ...cfg, permission: { doom_loop: "ask" }, experimental: { continue_loop_on_deny: true } } },
   ),
 )
+
+// Una llamada en marcha y lo que el proveedor manda después.
+const llamadaCon = (despues: Stream.Stream<LLMEvent, unknown>) =>
+  testEffect(
+    LayerNode.compile(root, [
+      ...replacements,
+      [
+        LLM.node,
+        Layer.succeed(
+          LLM.Service,
+          LLM.Service.of({
+            stream: () =>
+              Stream.make(
+                LLMEvent.stepStart({ index: 0 }),
+                LLMEvent.toolInputStart({ id: "call-1", name: "lookup" }),
+                LLMEvent.toolInputEnd({ id: "call-1", name: "lookup" }),
+                LLMEvent.toolCall({ id: "call-1", name: "lookup", input: { n: 1 } }),
+              ).pipe(Stream.concat(despues)),
+          }),
+        ),
+      ],
+    ]),
+  )
+
+// El proveedor sigue abierto. `resultado` da la llamada por terminada dentro de la propia respuesta.
+const llamadaAbierta = (resultado: boolean) =>
+  llamadaCon(
+    resultado
+      ? Stream.make(
+          LLMEvent.toolResult({ id: "call-1", name: "lookup", result: { type: "text", value: "hecho" } }),
+        ).pipe(Stream.concat(Stream.never))
+      : Stream.never,
+  )
+
+const arrancarLlamada = Effect.fn("test.arrancarLlamada")(function* (dir: string) {
+  const { processors, session, provider } = yield* boot()
+  const plazo = yield* plazoDelCierre
+  const chat = yield* session.create({})
+  const parent = yield* user(chat.id, "detener")
+  const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+  const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+  const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+  const estados: string[] = []
+  const eventos = yield* EventV2Bridge.Service
+  const quitar = yield* eventos.listen((event) =>
+    Effect.sync(() => {
+      if (event.type !== SessionV1.Event.PartUpdated.type) return
+      const { part } = event.data as { part: SessionV1.Part }
+      if (part.messageID === msg.id && part.type === "tool") estados.push(part.state.status)
+    }),
+  )
+  yield* Effect.addFinalizer(() => quitar)
+  const run = yield* handle
+    .process({
+      user: {
+        id: parent.id,
+        sessionID: chat.id,
+        role: "user",
+        time: parent.time,
+        agent: parent.agent,
+        model: { providerID: ref.providerID, modelID: ref.modelID },
+      } satisfies SessionV1.User,
+      sessionID: chat.id,
+      model: mdl,
+      agent: agent(),
+      system: [],
+      messages: [{ role: "user", content: "detener" }],
+      tools: {},
+    })
+    .pipe(plazo.con, Effect.forkScoped)
+  const parte = MessageV2.parts(msg.id).pipe(
+    Effect.map((parts) => parts.find((part): part is SessionV1.ToolPart => part.type === "tool")),
+  )
+  yield* pollWithTimeout(
+    Effect.sync(() => (estados.includes("running") ? true : undefined)),
+    "la llamada no llegó a ejecutarse",
+    "10 seconds",
+  )
+  return { session, eventos, plazo, handle, run, estados, parte }
+})
+
+// Retiene el siguiente guardado entre leer la parte y escribirla.
+const retenerGuardado = Effect.fn("test.retenerGuardado")(function* (session: Session.Interface) {
+  const leida = yield* Deferred.make<void>()
+  const seguir = yield* Deferred.make<void>()
+  const original = session.getPart
+  let primera = true
+  const mutable = session as { getPart: Session.Interface["getPart"] }
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      mutable.getPart = (input) =>
+        Effect.suspend(() => {
+          if (!primera) return original(input)
+          primera = false
+          return original(input).pipe(
+            Effect.tap(() => Deferred.succeed(leida, undefined).pipe(Effect.andThen(Deferred.await(seguir)))),
+          )
+        }) as ReturnType<Session.Interface["getPart"]>
+    }),
+    () => Effect.sync(() => void (mutable.getPart = original)),
+  )
+  return { leida, seguir }
+})
+
+const llamadaEnMarcha = llamadaAbierta(false)
+const terminales = (estados: string[]) => estados.filter((estado) => estado !== "pending" && estado !== "running")
+
+for (const caso of ["resultado", "avance"] as const)
+  llamadaEnMarcha.live(`Detener: un ${caso} que ya se estaba guardando no reescribe el cierre`, () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const { session, plazo, handle, run, estados, parte } = yield* arrancarLlamada(dir)
+          const { leida, seguir } = yield* retenerGuardado(session)
+          const tardio = yield* (
+            caso === "resultado"
+              ? handle.completeToolCall("call-1", { title: "tarde", metadata: {}, output: "tarde" })
+              : handle.updateToolCall("call-1", (part) => ({
+                  ...part,
+                  state: { status: "running", input: { n: 1 }, title: "tarde", time: { start: 1 } },
+                }))
+          ).pipe(Effect.forkScoped)
+          yield* Deferred.await(leida)
+          const parada = yield* Fiber.interrupt(run).pipe(Effect.forkScoped)
+          yield* pollWithTimeout(
+            Effect.sync(() => (plazo.abiertos() === 1 ? true : undefined)),
+            "el cierre no esperó a la llamada",
+          )
+          plazo.vencer()
+          // Quien cierra decide antes o espera a que acabe esa escritura; nunca las dos cosas.
+          yield* Fiber.await(parada).pipe(Effect.timeoutOption("200 millis"))
+          yield* Deferred.succeed(seguir, undefined)
+          yield* Fiber.await(tardio)
+          yield* Fiber.await(parada)
+          expect(terminales(estados)).toHaveLength(1)
+          expect(estados.at(-1)).toBe((yield* parte)!.state.status)
+          expect(["completed", "error"]).toContain(estados.at(-1)!)
+        }),
+      { config: providerCfg("http://127.0.0.1:1/v1") },
+    ),
+  )
+
+llamadaAbierta(true).live("Detener: un resultado ya guardado no se marca como interrumpido", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const eventos = yield* EventV2Bridge.Service
+        const guardado = yield* Deferred.make<void>()
+        // El resultado está en disco y su aviso todavía se está repartiendo cuando llega Detener.
+        const quitar = yield* eventos.listen((event) => {
+          if (event.type !== SessionV1.Event.PartUpdated.type) return Effect.void
+          const { part } = event.data as { part: SessionV1.Part }
+          if (part.type !== "tool" || part.state.status !== "completed") return Effect.void
+          return Deferred.succeed(guardado, undefined).pipe(Effect.andThen(Effect.never))
+        })
+        yield* Effect.addFinalizer(() => quitar)
+        const { run, parte } = yield* arrancarLlamada(dir)
+        yield* Deferred.await(guardado)
+        yield* Fiber.interrupt(run)
+        expect((yield* parte)!.state).toMatchObject({ status: "completed", output: "hecho" })
+      }),
+    { config: providerCfg("http://127.0.0.1:1/v1") },
+  ),
+)
+
+for (const caso of ["error de la herramienta", "corte del proveedor"] as const) {
+  const herramienta = caso === "error de la herramienta"
+  const puerta = Deferred.makeUnsafe<void>()
+  const fallo = herramienta
+    ? Stream.make(
+        LLMEvent.toolError({
+          id: "call-1",
+          name: "lookup",
+          message: "fallo original",
+          error: new Error("fallo original"),
+        }),
+        LLMEvent.stepFinish({ index: 0, reason: "tool-calls" }),
+        LLMEvent.finish({ reason: "tool-calls" }),
+      )
+    : Stream.fail(new Error("proveedor caído"))
+  llamadaCon(Stream.fromEffect(Deferred.await(puerta)).pipe(Stream.flatMap(() => fallo))).live(
+    `Un avance que ya se estaba guardando no reescribe el ${caso}`,
+    () =>
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const { session, plazo, handle, run, estados, parte } = yield* arrancarLlamada(dir)
+            const { leida, seguir } = yield* retenerGuardado(session)
+            const avance = yield* handle
+              .updateToolCall("call-1", (part) => ({
+                ...part,
+                state: { status: "running", input: { n: 1 }, title: "avance", time: { start: 1 } },
+              }))
+              .pipe(Effect.forkScoped)
+            yield* Deferred.await(leida)
+            yield* Deferred.succeed(puerta, undefined)
+            if (!herramienta) {
+              yield* pollWithTimeout(
+                Effect.sync(() => (plazo.abiertos() === 1 ? true : undefined)),
+                "el cierre no esperó a la llamada",
+              )
+              plazo.vencer()
+            }
+            // El fallo se guarda antes o espera a que acabe esa escritura; nunca las dos cosas.
+            yield* Effect.sync(() => terminales(estados).length > 0).pipe(
+              Effect.repeat({ until: (listo) => listo, schedule: Schedule.spaced("5 millis") }),
+              Effect.timeoutOption("200 millis"),
+            )
+            yield* Deferred.succeed(seguir, undefined)
+            yield* Fiber.await(avance)
+            yield* Fiber.join(run)
+            const state = (yield* parte)!.state
+            expect(state).toMatchObject({
+              status: "error",
+              error: herramienta ? "fallo original" : "Tool execution aborted",
+            })
+            if (herramienta) expect(state).not.toHaveProperty("metadata.interrupted")
+            expect(terminales(estados)).toEqual(["error"])
+            expect(estados.at(-1)).toBe("error")
+            expect(handle.message.error === undefined).toBe(herramienta)
+          }),
+        { config: providerCfg("http://127.0.0.1:1/v1") },
+      ),
+  )
+}

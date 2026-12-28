@@ -24,6 +24,25 @@ describe("las guardas de entrada no acreditan el resultado", () => {
     ).toBe(false)
     expect(GuionPendiente.calculaResultado("ayuda.mjs", js.replace("p > 0", "dato > 0"))).toBe(false)
   })
+  test("solo cuenta el cálculo de la función exportada, no el de la flecha que entrega o pasa", () => {
+    const reconoce = (expresion: string, despues = "") =>
+      GuionPendiente.calculaResultado(
+        "promedio.mjs",
+        `export const ponderar = (datos, n) => { assert.ok(n > 0); let r = ${expresion}; ${despues} return r }`,
+      )
+    expect(reconoce("datos.reduce((s, x) => s + x, 0) / n")).toBe(true)
+    expect(reconoce("n * contar(datos, x => x > 0)")).toBe(true)
+    expect(reconoce("x => x / n")).toBe(false)
+    expect(reconoce("datos.map(x => x / n)")).toBe(false)
+    expect(reconoce("datos.slice(0, n * 2).filter(x => x > 0)")).toBe(false)
+    expect(reconoce("datos.map(x => x), otro = n * 2")).toBe(false)
+    expect(reconoce("datos.reduce((s, x) => s + x / n, 0)")).toBe(false)
+    expect(reconoce("contar(datos, x => x / n) / n", "r = n;")).toBe(false)
+    expect(reconoce("contar(datos, x => x > 0) / n", "assert.equal(r, 1);")).toBe(false)
+    expect(reconoce("contar(datos, x => assert.ok(x)) / n")).toBe(false)
+    expect(reconoce("datos.map(x => y => y / x) / n")).toBe(false)
+    expect(reconoce("contar(datos, x => x > 0) / n || otro")).toBe(false)
+  })
   test("funciones y consolas que devuelven su propio cálculo", () => {
     expect(GuionPendiente.calculaResultado("operar.py", "def total(x):\n    assert x > 0\n    return x * 3")).toBe(true)
     expect(GuionPendiente.calculaResultado("cli.py", "if n < 0: sys.exit(1)\nprint(n // 4)")).toBe(true)

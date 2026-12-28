@@ -1,9 +1,14 @@
+import { guionPrincipal } from "./guion-principal"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import path from "node:path"
+import { AsercionesActivas } from "./aserciones-activas"
 import { CambioLogica } from "./cambio-logica"
 import { Continuidad } from "./continuidad"
 import { EntornoPrueba } from "./entorno-prueba"
 import { GuionPendiente } from "./guion-pendiente"
+import { VIGENCIA } from "./vigencia-edicion"
+import { writtenFiles } from "./todo-files"
+import { EstadoGuion } from "@/tool/shell/estado-guion"
 import { OrdenShell } from "./orden-shell"
 import { ProgramaAmpliado } from "./programa-ampliado"
 import { ProgramaComprobacion } from "./programa-comprobacion"
@@ -11,6 +16,7 @@ import { PruebasElegidas } from "./pruebas-elegidas"
 import { ValorEsperado } from "./valor-esperado"
 import { VariedadCasos } from "./variedad-casos"
 import { VerificadorEditado } from "./verificador-editado"
+import { VerificadorNuevo } from "./verificador-nuevo"
 
 /** Marca del aviso. Queda en el historial guardado: reiniciar o compactar no da otra oportunidad. */
 export const MARCA = "lazunox_comprobacion"
@@ -40,7 +46,7 @@ export interface Resultado {
   /** La última comprobación que se ejecutó encontró una diferencia, aunque después se editara. */
   fallo: boolean
   /** Por qué no basta la comprobación hecha. */
-  motivo?: "copia" | "casos" | "contraste" | "salida" | "arranque" | "sueltas"
+  motivo?: "copia" | "casos" | "contraste" | "salida" | "arranque" | "sueltas" | "inactiva" | "version"
   /** La comprobación vale, pero no se puede asegurar que combine bien las entradas. No retiene el cierre. */
   corta?: boolean
   /** Funciones que llamaba la comprobación que sigue fallando. */
@@ -65,6 +71,8 @@ export interface Resultado {
   posterior?: "proyecto" | "mirada" | "junto"
   /** Archivos que cambiaron después de la última comprobación. */
   editados?: string[]
+  /** Criterio de todo el grupo pendiente si algún archivo necesita su primera prueba. Solo orienta el aviso. */
+  primeraPrueba?: CambioLogica.Nivel
   /** Otros cálculos aún sin comprobar cuando hay una discrepancia pendiente. */
   sinCubrir?: string[]
   /** Línea del código que la comprobación repite. */
@@ -133,15 +141,21 @@ const RECORRE =
   /\bfor\b|\bwhile\b|\.(?:forEach|map|every|some|flatMap|each|times|upto|step)\b|\brange\s*\(|\bArray\.from\b|\b(?:it|test|describe)\.each\b|parametrize|\bfc\.(?:assert|property)\b|@given\b|\bquick\w*check\b/i
 /** Los casos escritos uno a uno bastan cuando son bastantes. */
 const CASOS = 8
-const LEE = /^(?:git\s+(?:diff|status|log|show)|ls|cat|head|tail|echo|printf|pwd|wc|grep|rg|find|stat|sed\s+-n)\b/
 const ESCRIBE =
   />|\btee\b|\bsed\s+(?:-\S+\s+)*-i|\b(?:mv|cp|rm|patch|install)\b|--(?:write|fix)\b|\bgit\s+(?:apply|checkout|restore|stash|reset|revert)\b|write|open\(/i
 
+/** Conserva las redirecciones después del delimitador. Un texto entre comillas no aporta operadores.
+ * Para comprobar destinos, guarda cada literal aparte, sin unirlo a las palabras que lo rodean. */
+const cabecera = (texto: string, literales?: string[]) =>
+  texto
+    .replace(/(<<-?\s*["']?[\w.-]+[^\n]*)\n[\s\S]*$/, "$1")
+    .replace(/"(?:\\[\s\S]|[^"\\])*"|'[^']*'/g, (valor) =>
+      literales ? `"${literales.push(valor.slice(1, -1)) - 1}"` : '""',
+    )
+
 /** Una flecha o una comparación dentro del programa no es una redirección, salvo que el programa sea otra orden de shell. */
 const escribe = (texto: string) => {
-  const orden = /^(?:\S*\/)?(?:sh|bash|zsh|dash|ksh|eval)(?=\s|$)/.test(texto)
-    ? texto
-    : texto.replace(/(<<-?\s*["']?[\w.-]+[^\n]*)\n[\s\S]*$/, "$1").replace(/"(?:\\[\s\S]|[^"\\])*"|'[^']*'/g, '""')
+  const orden = /^(?:\S*\/)?(?:sh|bash|zsh|dash|ksh|eval)(?=\s|$)/.test(texto) ? texto : cabecera(texto)
   return (
     ESCRIBE.test(texto.replaceAll(">", "")) || />/.test(orden.replace(/(?:\d|&)?>&\d|(?:\d|&)?>>?\s*\/dev\/null/g, ""))
   )
@@ -149,18 +163,73 @@ const escribe = (texto: string) => {
 
 const soloLee = (orden: string) =>
   OrdenShell.segmentos(orden).every(
-    (s) => LEE.test(s.texto) && !/>/.test(s.texto.replace(/\d?>&\d|\d?>>?\s*\/dev\/null/g, "")),
+    (s) => OrdenShell.LEE.test(s.texto) && !/>/.test(s.texto.replace(/\d?>&\d|\d?>>?\s*\/dev\/null/g, "")),
   )
+/** Puede dejar otro archivo donde estaba el que se probó, o esperar a que otro lo haga. */
+const repone = (texto: string) =>
+  OrdenShell.lanzaOtro(texto) ||
+  /^(?:cp|mv|rm|tee|sleep|wait)(?=\s|$)/.test(texto) ||
+  />\s*[^&\s]/.test(cabecera(texto))
 /** Se cargan solos y pueden cambiar qué módulo importa una prueba de Python. */
 const PREPARA = /^(?:conftest\.py|(?:site|user)customize\.py|pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml)$/
 /** La propia prueba puede poner otra cosa en lugar del módulo. */
 const SUPLE = /\bsys\s*\.\s*(?:modules|path)\b|\bimportlib\b|\bmonkeypatch\b|\bpatch\b|\bmock\b/
+const palabrasDe = (texto: string) =>
+  [...texto.replace(/<<[\s\S]*$/, "").matchAll(/"([^"]*)"|'([^']*)'|([^\s"']+)/g)].map((m) => m[1] ?? m[2] ?? m[3]!)
+
+const SALIDA_INICIAL = /^(?:\d*|&)>/
+
+/** Solo para identificar el programa. El segmento original sigue indicando la escritura, el entorno y si se vio el fallo. */
+function programaDelSegmento(texto: string, cwd: string, tocados: readonly string[]) {
+  const inicial = SALIDA_INICIAL.test(texto)
+  const salida =
+    inicial && /^[12]?>>?[ \t]*(?:[\p{L}\p{N}_./+,-]+|"[^"\n]+"|'[^'\n]+')[ \t]+(?=[\w./+-]+(?:[ \t]|$))/u.exec(texto)
+  if (inicial && !salida) return
+  const programa = normal(salida ? texto.slice(salida[0].length) : texto)
+  if (inicial && (!INTERPRETE.test(programa) || CORREDOR.test(programa) || escribe(programa))) return
+  if (!texto.includes(">")) return { texto: programa, redirigido: false }
+  // La shell abre cada destino antes de ejecutar. Un cero con el guion o sus datos vacíos no demuestra nada.
+  // Solo un 2 separado del argumento designa stderr. En «caso2>log» el 2 es parte de la palabra.
+  const literales: string[] = []
+  const destinos = [...cabecera(texto, literales).matchAll(/((?:^|\s)2)?>>?[ \t]*([^\s<>]*)/g)]
+  if (!destinos.length) return { texto: programa, redirigido: false }
+  // Una sustitución puede escribir en otro archivo al expandir los argumentos.
+  if (/\$\(|`|\\["']/.test(texto.split("\n", 1)[0]!)) return
+  const guion = guionPrincipal(palabrasDe(programa), false)
+  const salidas = new Set<string>()
+  for (const [, , rutaSalida] of destinos) {
+    if (/^&\d+$/.test(rutaSalida!)) continue
+    const cita = /^"(\d+)"$/.exec(rutaSalida!)
+    const destino = cita ? literales[Number(cita[1])] : rutaSalida
+    if (!destino || !/^[\p{L}\p{N}_./+, -]+$/u.test(destino) || CambioLogica.extensionDeCodigo(destino)) return
+    if (guion && path.basename(guion).toLowerCase() === path.basename(destino).toLowerCase()) return
+    const ruta = path.resolve(cwd, destino).toLowerCase()
+    if (tocados.some((archivo) => archivo.toLowerCase() === ruta)) return
+    salidas.add(ruta)
+  }
+  if (
+    salidas.size &&
+    OrdenShell.archivos(texto)
+      .palabras.slice(1)
+      .some((p) => p.length <= 4096 && salidas.has(path.resolve(cwd, p).toLowerCase()))
+  )
+    return
+  // Aun al redirigir solo errores hay que validar los archivos. Si se combinan descriptores
+  // con destinos de archivo, no atribuir al programa la salida que pueda provenir de otra orden.
+  const redirigido = salidas.size > 0 && destinos.some((m) => !m[1])
+  return { texto: programa, redirigido, salidas }
+}
+
 const escapar = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 const nombra = (texto: string, nombre: string) =>
   new RegExp(`(?<![\\p{L}\\p{N}_])${escapar(nombre)}(?![\\p{L}\\p{N}_])`, "u").test(texto)
 interface Edicion {
   archivo: string
   parche: string
+  /** Parte que detectó otra versión. El parche de origen no describe su texto. */
+  observacion?: string
+  /** Solo las herramientas de edición directa dan el intervalo de ese cambio. */
+  inicio?: number
   fin: number
   /** `write` deja el archivo entero: lo que hubiera antes ya no está. */
   completo?: string
@@ -176,7 +245,7 @@ function deHerramienta(part: SessionV1.ToolPart, cwd: string, messageID: string,
   const { input, metadata, time } = part.state
   const edicion = (archivo: unknown, parche: unknown, completo?: string) =>
     typeof archivo === "string" && typeof parche === "string"
-      ? [{ archivo: path.resolve(cwd, archivo), parche, fin: time.end, completo }]
+      ? [{ archivo: path.resolve(cwd, archivo), parche, inicio: time.start, fin: time.end, completo }]
       : []
   if (part.tool === "apply_patch" && Array.isArray(metadata?.files))
     return metadata.files.flatMap((f: Record<string, unknown>) =>
@@ -262,6 +331,8 @@ export function extremos(messages: readonly SessionV1.WithParts[]) {
   }
 }
 
+type Observada = { orden: string } & Pick<EstadoGuion.Version, "version" | "datos" | "vacios">
+
 /**
  * Compara lo que cambió en el pedido con lo que se ejecutó DESPUÉS del último cambio. Solo hechos: lo que diga la respuesta no cuenta.
  * `revertidos` son archivos que quedaron como estaban antes del pedido.
@@ -274,20 +345,162 @@ export function resumir(
 ): Resultado {
   const pasos = turno(messages)
   const ajenos = new Set<string>()
-  const ediciones = pasos.flatMap(({ info, parts }) => {
+  const intactos = new Map<string, Set<string>>()
+  let visibles = new Map<string, number>()
+  const sinCambioVisible = new Map<string, (ruta: string) => boolean>()
+  /** Archivos editados de los que consta, por orden, si alguien los volvió a escribir mientras corría. */
+  const durante = new Map<string, Map<string, Pick<EstadoGuion.Version, "igual" | "inicio" | "citados">>>()
+  const medir = (orden: string, archivo: string, igual: boolean, mas: { inicio?: false; citados?: false } = {}) => {
+    const ruta = path.normalize(archivo).toLowerCase()
+    const suyas = durante.get(orden) ?? new Map()
+    const previa = suyas.get(ruta)
+    durante.set(orden, suyas.set(ruta, { ...previa, ...mas, igual: igual && previa?.igual !== false }))
+  }
+  /** Lo visto de cada edición orden por orden, para saber si lo que se probó es lo que quedó. */
+  const lineas = new Map<string, Observada[]>()
+  const conInstantanea = pasos.some(({ parts }) => parts.some((p) => p.type === "step-start" && p.snapshot))
+  const otraVersion = (orden: string, ruta: string, previa: { opaca: boolean; visible: boolean }, repuesta: boolean) =>
+    [...lineas].some(([clave, linea]) => {
+      if (!clave.startsWith(ruta.toLowerCase() + "\0")) return false
+      const i = linea.findIndex((o) => o.orden === orden)
+      if (i < 0) return false
+      const [suya, ultima, lado] = [linea[i]!, linea.at(-1)!, previa.opaca ? 1 : 0] as const
+      // Si la misma orden escribió el archivo a la vista antes de la prueba, se probó lo que dejó.
+      const probada = suya.version[previa.visible ? 1 : lado]
+      // Con instantáneas, un cambio posterior que no vuelve atrás ya consta en su parche.
+      const vuelve = linea.slice(0, i + 1).some((o) => o.version.includes(ultima.version[1]))
+      if (probada !== ultima.version[1] && (vuelve || !conInstantanea)) return true
+      // Lo que la propia prueba escribe mientras corre no es un dato de entrada, si nada más pudo escribirlo.
+      const sola = !previa.opaca && !repuesta
+      if (suya.vacios?.[lado] && (!sola || suya.vacios[1])) return true
+      return (suya.datos ?? []).some(([archivo, inicio, fin]) => {
+        const usado = lado ? fin : inicio
+        if (usado === EstadoGuion.AUSENTE || (sola && inicio !== fin)) return false
+        const de = (o: Observada) => (o.datos ?? []).filter((d) => d[0] === archivo)
+        // Quitar los datos al terminar no cambia con qué se probó.
+        const queda = linea.flatMap(de).findLast((d) => d[2] !== EstadoGuion.AUSENTE)?.[2]
+        if (queda === undefined || queda === usado) return false
+        // El final de esta orden no cuenta como visto antes: pudo dejarlo la propia prueba.
+        return (
+          inicio === queda ||
+          linea
+            .slice(0, i)
+            .flatMap(de)
+            .some((d) => d[1] === queda || d[2] === queda)
+        )
+      })
+    })
+  const escritos = new Map<string, string[]>()
+  for (const { info, parts } of pasos)
+    for (const p of parts) {
+      if (p.type !== "tool" || p.metadata?.providerExecuted || p.state.status !== "completed") continue
+      escritos.set(
+        p.id,
+        writtenFiles(p.tool, p.state.input, p.state.metadata).map((f) => path.resolve(info.path.cwd, f)),
+      )
+      const marcas: unknown = /^(?:bash|shell)$/.test(p.tool) ? p.state.metadata?.[EstadoGuion.VERSIONES] : undefined
+      for (const m of Array.isArray(marcas) ? marcas : []) {
+        const archivo = Number.isSafeInteger(m?.indice) ? escritos.get(m.id)?.[m.indice] : undefined
+        if (!archivo) continue
+        if (Array.isArray(m.version) && typeof m.serie === "string") {
+          const clave = [path.normalize(archivo).toLowerCase(), m.id, m.indice, m.serie].join("\0")
+          const linea = lineas.get(clave) ?? []
+          lineas.set(clave, linea)
+          linea.push({
+            orden: p.id,
+            version: m.version,
+            datos: Array.isArray(m.datos) ? m.datos.filter(Array.isArray) : [],
+            vacios: Array.isArray(m.vacios) ? m.vacios : undefined,
+          })
+        }
+        medir(p.id, archivo, m.igual === true, {
+          ...(m.inicio === false ? { inicio: false } : {}),
+          ...(m.citados === false ? { citados: false } : {}),
+        })
+      }
+    }
+  const ediciones = pasos.flatMap(({ info, parts }, indicePaso) => {
     const directas = parts.flatMap((p) => (p.type === "tool" ? deHerramienta(p, info.path.cwd, info.id, parches) : []))
+    // Atribuir cada observación a la edición de origen, solo en este mensaje. No inferir
+    // cambios de contenido por el nombre de un programa o por una fecha de modificación.
+    const observadas: Edicion[] = []
+    if (directas.length) {
+      const origenes = new Map<string, string[]>()
+      for (const part of parts) {
+        if (part.type !== "tool" || part.metadata?.providerExecuted) continue
+        if (part.state.status !== "completed" && part.state.status !== "error") continue
+        const { metadata, time } = part.state
+        if (metadata?.lazunox_id_repetido) continue
+        if (part.state.status === "completed") {
+          const archivos = writtenFiles(part.tool, part.state.input, part.state.metadata)
+          if (archivos.length) origenes.set(part.callID, archivos)
+        }
+        const marcas = metadata?.[VIGENCIA]
+        if (!Array.isArray(marcas)) continue
+        for (const m of marcas) {
+          if (typeof m?.id !== "string" || !Number.isSafeInteger(m.indice)) continue
+          const original = origenes.get(m.id)?.[m.indice]
+          if (!original) continue
+          const archivo = path.resolve(info.path.cwd, original)
+          const hora = Number.isFinite(m.hora) && m.hora > 0 ? m.hora : undefined
+          const directa = directas.findLast((e) => path.normalize(e.archivo) === archivo && e.fin <= (hora ?? time.end))
+          if (!directa) continue
+          if (part.state.status === "completed") medir(part.id, archivo, m.estado === "igual" && !m.tocado)
+          if (part.state.status === "completed" && (m.estado === "igual" || m.estado === "antes")) {
+            const rutas = intactos.get(part.id) ?? new Set<string>()
+            rutas.add(archivo.toLowerCase())
+            intactos.set(part.id, rutas)
+          }
+          if (!["antes", "despues", "perdida"].includes(m.estado)) continue
+          ajenos.add(archivo)
+          observadas.push({
+            archivo,
+            parche: directa.parche,
+            observacion: part.id,
+            fin: hora ?? (m.estado === "antes" ? time.start : time.end),
+            // Una marca de cierre se guarda en la edición original, fuera de la orden que hizo el cambio.
+            parte:
+              m.estado === "despues" && m.id !== part.callID && part.state.status === "completed" ? part.id : undefined,
+          })
+        }
+      }
+    }
     const vistas = new Set(directas.map((e) => path.normalize(e.archivo)))
-    const ajenas = parts
-      .flatMap((p) => (p.type === "patch" ? p.files : []))
-      .filter((f) => !vistas.has(path.normalize(f)))
+    const enParche = parts.flatMap((p) => (p.type === "patch" ? p.files : []))
+    // Una modificación de exclusiones rompe la continuidad de las instantáneas. Conservar
+    // el mapa de cada periodo para que un paso posterior no altere la evidencia del anterior.
+    const exclusiones = (f: string) => path.basename(f).toLowerCase() === ".gitignore"
+    if (enParche.some(exclusiones) || directas.some((e) => exclusiones(e.archivo))) {
+      visibles = new Map()
+    } else {
+      for (const archivo of enParche) {
+        const ruta = path.resolve(info.path.cwd, archivo).toLowerCase()
+        if (!visibles.has(ruta)) visibles.set(ruta, indicePaso)
+      }
+    }
+    const ajenas = enParche.filter((f) => !vistas.has(path.normalize(f)))
     for (const archivo of ajenas) ajenos.add(path.normalize(archivo))
     const terminadas = parts.flatMap((p) =>
       p.type === "tool" && p.state.status === "completed"
         ? [{ part: p, ...p.state.time, orden: p.state.input?.command }]
         : [],
     )
+    if (
+      parts.find((p) => p.type === "step-start")?.snapshot &&
+      parts.findLast((p) => p.type === "step-finish")?.snapshot
+    ) {
+      // La ausencia de una ruta ignorada o fuera de la instantánea no demuestra que se restauró.
+      // Exigir evidencia previa de esa misma ruta, nunca de un paso futuro.
+      const cambios = new Set([...vistas, ...ajenas].map((f) => path.resolve(info.path.cwd, f).toLowerCase()))
+      const primerParche = visibles
+      const sinCambio = (ruta: string) => (primerParche.get(ruta) ?? Infinity) < indicePaso && !cambios.has(ruta)
+      for (const { part, orden } of terminadas)
+        if (typeof orden === "string" && part.state.status === "completed" && !part.state.metadata?.running)
+          sinCambioVisible.set(part.id, sinCambio)
+    }
     return [
       ...directas,
+      ...observadas,
       ...ajenas.flatMap((archivo): Edicion[] => {
         const parche = parches.get(clave(info.id, archivo))
         if (parche === undefined) return []
@@ -303,14 +516,21 @@ export function resumir(
     ]
   })
   const nombres = new Set(ediciones.map((e) => ProgramaComprobacion.modulo(e.archivo)))
+  /** Guiones nuevos que calculan el valor esperado en una función propia y ya contrastaron el cambio. */
+  const conReferencia = new Set<string>()
   // Un archivo nuevo que contrasta otro módulo del pedido es la comprobación, no el cambio.
   const deComprobar = (e: Edicion) =>
     CambioLogica.esPrueba(e.archivo) ||
     (/\bassert\w*\b|\bexpect\s*\(|\bexit(?:Code)?\b/.test(e.parche) &&
       !/^[- ]/m.test(e.parche.replace(/^(?:---|\+\+\+|@@|diff |index |new file|===|Index:|\\).*$/gm, "")) &&
       [...nombres].some((n) => n !== ProgramaComprobacion.modulo(e.archivo) && nombra(e.parche, n)) &&
-      !(e.escritura && GuionPendiente.calculaResultado(e.archivo, e.escritura.codigo)))
-  const ejecuciones = corridas(pasos)
+      (conReferencia.has(path.normalize(e.archivo)) ||
+        !(e.escritura && GuionPendiente.calculaResultado(e.archivo, e.escritura.codigo))))
+  const reescrituras = new Map<string, number>()
+  const ejecuciones = ediciones.length
+    ? conEscrituras(corridas(pasos), ediciones, reescrituras, intactos, sinCambioVisible)
+    : []
+  for (const ruta of contrastados(ediciones, ajenos, ejecuciones, deComprobar)) conReferencia.add(ruta)
   // Solo cambia el papel del archivo si se puede reconstruir TODA su historia en este pedido.
   // Una edición incompleta, un script mixto o una última versión sin ejecutar conservan el tratamiento normal.
   const verificadores = new Set<string>()
@@ -394,6 +614,16 @@ export function resumir(
     ultima = e.fin
     autora = e.parte
   }
+  // Un solo parche al final del paso puede agrupar una edición directa y otra por shell.
+  // Un destino detectado invalida pruebas anteriores, nunca prueba por sí solo el contenido nuevo.
+  for (const [ruta, fin] of reescrituras) {
+    const cambio = logica.get(ruta)
+    if (!cambio?.nivel || fin <= cambio.fin) continue
+    cambio.fin = fin
+    if (fin <= ultima) continue
+    ultima = fin
+    autora = undefined
+  }
   const cambiados = [...logica].filter(([, c]) => c.nivel)
   // Escribir un guion y lanzarlo en el paso siguiente es normal. Buscar omisiones solo en el cierre.
   const comprobados: (ProgramaComprobacion.Programa & { inicio: number })[] = []
@@ -427,16 +657,26 @@ export function resumir(
     return pendienteDeEjecucion("ninguna") ?? { estado: "no_aplica", archivos, rutas, fallo: false }
   const nivel: CambioLogica.Nivel = cambiados.some(([, c]) => c.nivel === "calculo") ? "calculo" : "decision"
   const auxiliares = ediciones.filter((e) => !logica.get(path.normalize(e.archivo))?.nivel)
+  if (auxiliares.some((e) => e.observacion)) auxiliares.sort((a, b) => a.fin - b.fin)
   const objetivos = cambiados.map(([ruta, c]) => ({
     ruta,
     nombres: [...new Set([ProgramaComprobacion.modulo(ruta), ...CambioLogica.simbolos(c.parches.join("\n"))])].filter(
       (n) => n.length > 1,
     ),
   }))
+  // Un retoque parcial no permite reconstruir el guion después de una sustitución opaca.
+  const conocidos = (archivo: string, hasta: number) => {
+    const cambios = auxiliares.filter((e) => path.normalize(e.archivo) === archivo && e.fin <= hasta)
+    const perdida = cambios.findLastIndex((e) => e.observacion)
+    if (perdida < 0) return cambios
+    const desde = cambios.findIndex((e, i) => i > perdida && e.escritura && e.escritura.inicio >= cambios[perdida]!.fin)
+    if (desde < 0) return []
+    const inicial = cambios[desde]!
+    return [{ ...inicial, completo: inicial.escritura!.codigo }, ...cambios.slice(desde + 1)]
+  }
   /** Lo añadido en el pedido a un archivo de prueba, tal como estaba al arrancar la orden. */
   const escrito = (archivo: string, hasta: number) =>
-    auxiliares
-      .filter((e) => path.normalize(e.archivo) === archivo && e.fin <= hasta)
+    conocidos(archivo, hasta)
       .reduce<string[]>((lineas, e) => {
         if (e.completo !== undefined) return e.completo.split("\n")
         const lado = (signo: string) =>
@@ -450,12 +690,7 @@ export function resumir(
 
   /** Si `escrito` tiene el archivo completo, y no solo las líneas añadidas a uno que ya existía. */
   const entero = (archivo: string, hasta: number) =>
-    auxiliares.some(
-      (e) =>
-        path.normalize(e.archivo) === archivo &&
-        e.fin <= hasta &&
-        (e.completo !== undefined || /^@@ -0,0 /m.test(e.parche)),
-    )
+    conocidos(archivo, hasta).some((e) => e.completo !== undefined || /^@@ -0,0 /m.test(e.parche))
 
   const tocados = [
     ...new Set(
@@ -483,14 +718,35 @@ export function resumir(
       })
     })
 
+  /** El pedido dejó en un archivo cambiado una instrucción que termina el proceso al cargarlo. */
+  const seCorta = (archivo: string, hasta: number) =>
+    ediciones
+      .filter((e) => path.normalize(e.archivo) === archivo && e.fin <= hasta)
+      .reduce<string[]>((quedan, e) => {
+        const python = archivo.endsWith(".py")
+        if (e.completo !== undefined) {
+          const sale = AsercionesActivas.salidas(e.completo, python)
+          return e.completo.split("\n").filter((_, i) => sale[i])
+        }
+        // El contexto del parche dice si la línea añadida está dentro de un bloque o de un texto.
+        const parche = e.parche.split("\n")
+        const menos = new Set(parche.flatMap((l) => (l.startsWith("-") ? [l.slice(1)] : [])))
+        const nuevas = parche.filter((l) => /^[+ ]/.test(l))
+        const sale = AsercionesActivas.salidas(nuevas.map((l) => l.slice(1)).join("\n"), python)
+        return [
+          ...quedan.filter((l) => !menos.has(l)),
+          ...nuevas.flatMap((l, i) => (sale[i] && l.startsWith("+") ? [l.slice(1)] : [])),
+        ]
+      }, []).length > 0
+
   const reconstruidos = new Set<ProgramaComprobacion.Programa>()
-  const evaluar = (segmento: OrdenShell.Segmento, previos: string[], c: Corrida) => {
-    const texto = normal(segmento.texto)
+  const evaluar = (segmento: OrdenShell.Segmento, previos: string[], c: Ejecucion) => {
     const cwd = ProgramaComprobacion.carpetaEfectiva(c.carpeta, previos)
     if (cwd === undefined) return
-    const palabras = [...texto.replace(/<<[\s\S]*$/, "").matchAll(/"([^"]*)"|'([^']*)'|([^\s"']+)/g)].map(
-      (m) => m[1] ?? m[2] ?? m[3]!,
-    )
+    const programaIdentificado = programaDelSegmento(segmento.texto, cwd, tocados)
+    if (!programaIdentificado) return
+    const { texto, redirigido } = programaIdentificado
+    const palabras = palabrasDe(texto)
     // Un guion propio también se puede llamar directamente.
     const directo = ediciones.some((e) => path.basename(e.archivo) === palabras[0])
     if (!(INTERPRETE.test(texto) || directo) || NO_EJERCE.test(texto)) return
@@ -519,6 +775,7 @@ export function resumir(
       /^(?:py|python[\d.]*|pytest|\$\{?\w*PYTHON\w*\}?)(?=\s|$)/.test(texto) || elegidos.some((a) => a.endsWith(".py"))
     // Con optimización se omiten los assert, incluso si el intérprete devuelve cero.
     if (python && c.exit === 0 && EntornoPrueba.sinAssert(texto, c.orden, previos.length)) return
+    const unittest = /^\S+\s+-m\s+unittest(?=\s|$)/.test(texto)
     const nombradas = corredor ? PruebasElegidas.filtros(palabras, python) : []
     // Con un filtro por nombre, terminar bien no dice que corriera lo escrito en el pedido. Si falla, algo corrió.
     const usados = elegidos.filter(
@@ -531,7 +788,7 @@ export function resumir(
           archivo: a,
           cwd,
           python,
-          unittest: /^\S+\s+-m\s+unittest(?=\s|$)/.test(texto),
+          unittest,
         }),
     )
     const desde =
@@ -547,6 +804,13 @@ export function resumir(
     const enOrden = usados.length || corredor ? undefined : ProgramaComprobacion.enLinea(texto)
     // El guion puede haberse escrito en la misma orden, con un documento en línea.
     const guion = principal && /\.\w+$/.test(principal) ? principal : undefined
+    const rutaDirecta = guion && path.resolve(cwd, guion)
+    const ultimaEscritura = rutaDirecta ? c.reemplazo(previos.length, rutaDirecta) : undefined
+    // Una coincidencia posible por comodín impide recuperar una versión vieja, pero no prueba que
+    // el cuerpo de esa orden sea el contenido literal del guion.
+    const fuente =
+      ultimaEscritura?.orden.id === c.id && !("patron" in ultimaEscritura) ? previos[ultimaEscritura.indice] : undefined
+    const generado = fuente && /^cat\s/.test(fuente) ? ProgramaComprobacion.enLinea(fuente) : undefined
     const programas = [
       ...usados.map((a) => {
         const p = programa(escrito(a, c.inicio), path.dirname(a))
@@ -554,15 +818,12 @@ export function resumir(
         return p
       }),
       ...(enOrden === undefined ? [] : [programa(enOrden, cwd)]),
-      ...(usados.length || corredor || enOrden !== undefined || !guion
+      ...(usados.length || corredor || enOrden !== undefined || !rutaDirecta || !generado
         ? []
-        : previos
-            .filter((t) => t.split("\n", 1)[0]!.includes(guion))
-            .flatMap((t) => ProgramaComprobacion.enLinea(t) ?? [])
-            .map((codigo) => programa(codigo, path.dirname(path.resolve(cwd, guion))))),
+        : [programa(generado, path.dirname(rutaDirecta))]),
     ]
-    const callado = !c.salida.trim() || c.salida.trim() === "(no output)"
-    const rutaDirecta = guion && path.resolve(cwd, guion)
+    // Con una salida redirigida, lo que imprimió otra parte de la orden no acredita este programa.
+    const callado = redirigido || !c.salida.trim() || c.salida.trim() === "(no output)"
     const lanzador =
       callado &&
       python &&
@@ -590,17 +851,81 @@ export function resumir(
               .replace(/\.\w+$/, "")
               .replaceAll("\\", "/")),
     )
+    const pytest = /^(?:pytest|\S+\s+-m\s+pytest)(?=\s|$)/.test(texto)
+    const lanzamiento: AsercionesActivas.Lanzamiento = {
+      corredor: corredor ? (pytest ? "pytest" : unittest ? "unittest" : "otro") : undefined,
+      argumentos: !guion || palabras.length > palabras.indexOf(guion) + 1,
+      importado: pytest || unittest,
+      // Estos cargan variables por su cuenta, de `.env` o de los guiones del proyecto.
+      entorno:
+        /--env-file|\.env\b|(?:^|[;&|\n(])\s*(?:\.|source|eval)\s+\S/.test(c.orden) ||
+        /^(?:bunx?|deno|npm|npx|pnpm|yarn|make)(?=\s|$)/.test(texto)
+          ? undefined
+          : new Set([...c.orden.matchAll(/\b([A-Za-z_]\w*)=/g)].map((m) => m[1]!)),
+    }
     const vistos = programas.map((p) => {
       const codigo = ProgramaComprobacion.limpio(p)
+      const temas = ProgramaComprobacion.ejerce(p, objetivos, proyecto, codigo)
+      // Lo que no puede fallar no contrasta. Si falló, algo comparaba.
+      const contrasta = CONTRASTA.test(c.exit === 0 ? ProgramaComprobacion.exigible(p, codigo) : codigo)
+      const ejecutable =
+        c.exit === 0 && contrasta ? AsercionesActivas.ejecutable(p.codigo, python, lanzamiento) : p.codigo
+      if (ejecutable === p.codigo) return { p, corre: p, codigo, contrasta, compara: contrasta, temas, activos: temas }
+      const corre = { ...p, codigo: ejecutable }
+      const limpio = ProgramaComprobacion.limpio(corre)
       return {
         p,
-        codigo,
-        // Lo que no puede fallar no contrasta. Si falló, algo comparaba.
-        contrasta: CONTRASTA.test(c.exit === 0 ? ProgramaComprobacion.exigible(p, codigo) : codigo),
-        temas: ProgramaComprobacion.ejerce(p, objetivos, proyecto, codigo),
+        corre,
+        codigo: limpio,
+        contrasta,
+        temas,
+        /** Lo mismo, contando solo lo que se ejecutó. */
+        compara: CONTRASTA.test(ProgramaComprobacion.exigible(corre, limpio)),
+        activos: ProgramaComprobacion.ejerce(corre, objetivos, proyecto, limpio),
       }
     })
     const temas = [...new Set([...vistos.flatMap((v) => v.temas), ...lanzado.map((o) => o.ruta)])]
+    /** Una condición sobre los archivos de los que depende lo que se comprobó: la prueba, el producto y los datos que nombra. */
+    const depende = (cambia: (ruta: string) => boolean, dato = cambia) => {
+      if (usados.some(cambia) || temas.some(cambia)) return true
+      if (principal && palabras.slice(palabras.indexOf(principal) + 1).some((p) => cambia(path.resolve(cwd, p))))
+        return true
+      // Los datos nombrados pueden ser relativos al proceso o al propio guion.
+      return programas.some((p) =>
+        [...p.codigo.matchAll(/(["'`])([^"'\n`]{1,4096})\1/g)].some((m) => {
+          // Una salida que el guion crea no es un dato de entrada. Si también la lee, la otra mención se comprueba.
+          const antes = p.codigo.slice(Math.max(0, m.index - 50), m.index)
+          if (/\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?)\s*\(\s*$/.test(antes)) return false
+          // Una importación nativa no abre una ruta del proyecto.
+          if (!p.python && m[2]!.startsWith("node:") && /\b(?:from|import)\s+$/.test(antes)) return false
+          return dato(path.resolve(cwd, m[2]!)) || dato(path.resolve(p.base, m[2]!))
+        }),
+      )
+    }
+    if (c.exit === 0 && (c.hayEscrituras || programaIdentificado.salidas?.size)) {
+      const alterado = (ruta: string) => !!c.reemplazo(previos.length, ruta, temas.includes(ruta))
+      // Una salida ajena al programa no quita valor a una comprobación posterior.
+      const afectado = (ruta: string) => alterado(ruta) || !!programaIdentificado.salidas?.has(ruta.toLowerCase())
+      if (depende(alterado, afectado)) return
+    }
+    // Otro programa pudo cambiar estos archivos antes de la prueba y algo de la misma orden reponerlos o quitarlos después.
+    // Al terminar todo coincide: solo vale si consta que nadie los tocó mientras corría.
+    const siguen = c.partes.slice(previos.length + 1).map((s) => s.texto)
+    const [antes, detras] = [previos.some(OrdenShell.opaca), siguen.some(OrdenShell.opaca)]
+    const incierta =
+      c.exit === 0 &&
+      depende((ruta) => {
+        if (antes && c.rehecho(previos.length, ruta)) return true
+        if (!usados.includes(ruta) && !temas.includes(ruta)) return false
+        const visto = durante.get(c.id)?.get(ruta.toLowerCase())
+        if (antes && detras && visto?.igual !== true) return true
+        const previa = { opaca: previos.some(OrdenShell.lanzaOtro), visible: c.escrito(previos.length, ruta) }
+        if (otraVersion(c.id, ruta, previa, siguen.some(repone))) return true
+        if (!visto || !siguen.some(repone)) return false
+        return previos.some(OrdenShell.lanzaOtro)
+          ? !visto.igual || visto.citados === false
+          : !visto.igual && visto.inicio === false
+      })
     // Un tiempo agotado o una señal no demuestran ninguna diferencia.
     const parado =
       Number.isSafeInteger(c.exit) && c.exit !== 0 && (antesDelContraste.has(c.id) || noArranca(c.exit!, c.salida))
@@ -609,7 +934,7 @@ export function resumir(
     const datos = {
       id: JSON.stringify([cwd, texto]),
       cwd,
-      pytest: python && /^(?:pytest|\S+\s+-m\s+pytest)(?=\s|$)/.test(texto),
+      pytest: python && pytest,
       temas,
       corredor: corredor !== null,
       alcance: filtros,
@@ -624,20 +949,43 @@ export function resumir(
     }
     if (!temas.length) return
     if (fallo) return vistos.some((v) => v.contrasta) ? { ...datos, resultado: "fallo" as const } : undefined
-    const tapado = parado ? "arranque" : !termino || c.exit !== 0 || c.truncada ? "salida" : undefined
+    const tapado = parado
+      ? "arranque"
+      : !termino || c.exit !== 0 || c.truncada
+        ? "salida"
+        : incierta && segmento.acredita
+          ? "version"
+          : undefined
     /** Cada objetivo responde por sí mismo: una buena prueba de otro archivo no dice nada de este. */
     const demuestra = (tema: string): Prueba => {
       if (tapado) return { motivo: tapado }
       const suyos = vistos.filter((v) => v.temas.includes(tema))
-      const contrastan = suyos.filter((v) => v.contrasta)
+      const contrastan = suyos.filter((v) => v.compara && v.activos.includes(tema))
       const cambio = logica.get(tema)!
+      const inactiva =
+        !contrastan.length &&
+        suyos.some((v) => v.contrasta) &&
+        (cambio.nivel === "calculo" || !suyos.some((v) => v.activos.includes(tema)))
+      const cortada =
+        rutaDirecta !== tema &&
+        suyos.length > 0 &&
+        seCorta(tema, c.inicio) &&
+        suyos.every((v) => !AsercionesActivas.resisteSalida(v.codigo, python))
+      const vacia =
+        corredor !== null &&
+        !redirigido &&
+        suyos.length > 0 &&
+        AsercionesActivas.ningunaCorrio(c.salida, suyos.map((v) => v.p.codigo).join("\n"))
+      if (inactiva || cortada || vacia) return { motivo: "inactiva" }
       if (cambio.nivel !== "calculo") {
         // Ver correr lo que cambió basta, si se ve algo y el fallo no quedó tapado.
         if (!contrastan.length && callado && tema !== lanzador) return { motivo: "contraste" }
         return !segmento.acredita &&
-          (contrastan.length || /\b(?:\w*Error|Traceback|Exception|panic(?:ked)?)\b/.test(c.salida))
+          (suyos.some((v) => v.contrasta) || /\b(?:\w*Error|Traceback|Exception|panic(?:ked)?)\b/.test(c.salida))
           ? { motivo: "salida" }
-          : { casos: [] }
+          : incierta
+            ? { motivo: "version" }
+            : { casos: [] }
       }
       if (!contrastan.length) return { motivo: "contraste" }
       const propios = contrastan.filter((v) => !CambioLogica.copia(cambio.lineas, v.p.codigo, tema))
@@ -649,7 +997,7 @@ export function resumir(
       if (!segmento.acredita) return { motivo: "salida" }
       const objetivo = objetivos.find((o) => o.ruta === tema)!
       const casos = propios.flatMap((v) => {
-        const visto = ProgramaComprobacion.observar(v.p, objetivo, objetivos, proyecto)
+        const visto = ProgramaComprobacion.observar(v.corre, objetivo, objetivos, proyecto)
         if (visto?.ignorada) return []
         const asertos = v.codigo.match(/\bassert\w*(?:\.\w+)?!?\s*\(?|\bexpect\s*\(/g)?.length ?? 0
         return [
@@ -663,7 +1011,7 @@ export function resumir(
       resultado: "visto" as const,
       archivo: usados.length === 1 ? usados[0] : undefined,
       /** Terminó bien y nada tapa su resultado: lo que contiene, pasó. */
-      limpia: !tapado && segmento.acredita,
+      limpia: !tapado && segmento.acredita && !vistos.some((v) => v.contrasta && !v.compara),
       parada: parado,
       pruebas: temas.map((tema) => ({ tema, prueba: demuestra(tema) })),
     }
@@ -789,11 +1137,11 @@ export function resumir(
       ref.estado = "cambio"
   }
   let contraste: string | undefined
-  let anterior = false
+  const anteriores = new Set<string>()
   let posterior: Resultado["posterior"]
   let ultimaPrueba = 0
   for (const c of ejecuciones) {
-    const partes = OrdenShell.segmentos(c.orden, false, c.exit === 0 && !c.truncada ? c.salida : undefined)
+    const partes = c.partes
     for (const [i, segmento] of partes.entries()) {
       const r = evaluar(
         segmento,
@@ -843,7 +1191,7 @@ export function resumir(
       const bien = new Set<string>()
       for (const { tema, prueba } of r.resultado === "visto" ? r.pruebas : []) {
         const alDia = propia || c.inicio >= logica.get(tema)!.fin
-        if (!vigente) anterior = true
+        if (!vigente) anteriores.add(tema)
         if (prueba.motivo) {
           // Mirar valores o no llegar a arrancar no cambia lo que ya se sabía de la comprobación anterior.
           const sabido = motivos.has(tema) && /^(?:contraste|arranque)$/.test(prueba.motivo)
@@ -1024,7 +1372,114 @@ export function resumir(
       formula,
     }
   if (motivo) return { ...base, estado: "insuficiente", motivo, formula }
-  return { ...base, estado: anterior ? "anterior" : "ninguna" }
+  if (!anteriores.size) return { ...base, estado: "ninguna" }
+  // Una prueba de otro archivo no permite afirmar que ya se comprobó el recién editado.
+  const recientes = cambiados.filter(([, l]) => l.fin > ultimaPrueba)
+  if (posterior === "junto" || recientes.every(([ruta]) => anteriores.has(ruta))) return { ...base, estado: "anterior" }
+  return {
+    ...base,
+    estado: "anterior",
+    primeraPrueba: recientes.some(([, l]) => l.nivel === "calculo") ? "calculo" : "decision",
+  }
+}
+
+/**
+ * Guiones creados en el pedido que parecían producto por tener una función con guarda que calcula, y de los que consta lo contrario: esa
+ * función solo da el valor esperado, y todas sus comparaciones con el cambio se ejecutaron y pasaron. Ante la duda no se devuelven.
+ */
+function contrastados(
+  ediciones: readonly Edicion[],
+  ajenos: ReadonlySet<string>,
+  ejecuciones: readonly Ejecucion[],
+  deComprobar: (e: Edicion) => boolean,
+) {
+  const nuevos = ediciones.filter(
+    (e) =>
+      e.archivo.endsWith(".py") &&
+      e.creado !== undefined &&
+      e.creado === e.escritura?.codigo &&
+      !CambioLogica.esPrueba(e.archivo) &&
+      GuionPendiente.calculaResultado(e.archivo, e.creado),
+  )
+  if (!nuevos.length || !ejecuciones.length) return []
+  const porRuta = Map.groupBy(ediciones, (e) => path.normalize(e.archivo))
+  const rutas = [...new Set([...porRuta.keys(), ...ajenos])]
+  // Otra configuración puede cambiar qué se carga o qué pruebas corren. De un archivo sin leer no se sabe si usa el guion.
+  if (rutas.some((r) => PREPARA.test(path.basename(r)) || (CambioLogica.esCodigo(r) && !porRuta.has(r)))) return []
+  return nuevos.flatMap((e) => {
+    const ruta = path.normalize(e.archivo)
+    if (ajenos.has(ruta) || porRuta.get(ruta)!.length !== 1) return []
+    const modulo = path.basename(ruta, ".py")
+    // Importarlo desde una orden también es usar su cálculo fuera de la comparación.
+    if (ejecuciones.some((c) => nombra(c.orden.replaceAll(path.basename(ruta), ""), modulo))) return []
+    const demas = [...porRuta].filter(([r]) => r !== ruta && !/\.(?:md|txt|rst)$/i.test(r))
+    const producto = demas.filter(([r, historial]) => CambioLogica.esCodigo(r) && !deComprobar(historial[0]!))
+    if (producto.some(([, historial]) => reune(e.creado!, ruta, historial))) return []
+    const modos = VerificadorNuevo.modos({
+      archivo: ruta,
+      codigo: e.creado!,
+      objetivos: producto.map(([r]) => ({ ruta: r, nombres: [ProgramaComprobacion.modulo(r)] })),
+      otros: demas.flatMap(([, historial]) => historial.map((x) => x.completo ?? x.escritura?.codigo ?? x.parche)),
+      nombra,
+    })
+    return modos && ejecuciones.some((c) => c.inicio >= e.fin && lanzaEntero(c, ruta, modos, rutas)) ? [ruta] : []
+  })
+}
+
+/** Operaciones de un cálculo. La división entera y la exacta cuentan igual: cambiar una por otra no es otro método. */
+const operaciones = (texto: string) =>
+  (texto.replace(/->/g, "").match(/\*\*|\/\/|[*/%]/g) ?? []).map((o) => (o === "//" ? "/" : o))
+/**
+ * El guion reúne todas las operaciones de alguna función cambiada. Puede ser la misma fórmula con otros nombres o repartida en variables,
+ * así que no consta que el valor esperado sea independiente.
+ */
+function reune(codigo: string, ruta: string, cambios: readonly Edicion[]) {
+  const suyas = Map.groupBy(operaciones(CambioLogica.limpiar(codigo, ruta)), (o) => o)
+  const funciones = cambios.flatMap((e) => {
+    const puestas = e.parche.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"))
+    const texto = e.escritura?.codigo ?? puestas.map((l) => l.slice(1)).join("\n")
+    return CambioLogica.limpiar(texto, e.archivo)
+      .split(/^\s*(?:async\s+)?def\b.*$/m)
+      .map(operaciones)
+      .filter((o) => o.length > 0)
+  })
+  return (
+    !funciones.length ||
+    funciones.some((f) => [...Map.groupBy(f, (o) => o)].every(([o, v]) => v.length <= (suyas.get(o)?.length ?? 0)))
+  )
+}
+
+const PYTEST = /^(?:pytest|(?:py|python[\d.]*)\s+-m\s+pytest)(?=\s|$)/
+/** Opciones que no eligen, omiten ni sustituyen pruebas. */
+const PYTEST_NEUTRA = /^(?:-[qvsx]+|--tb=\w+|--no-header)$/
+/** La orden ejecutó ese guion con todas sus aserciones, terminó bien y un fallo se habría visto. */
+function lanzaEntero(c: Ejecucion, ruta: string, modos: VerificadorNuevo.Modos, tocados: readonly string[]) {
+  if (c.exit !== 0 || c.truncada || c.orden.includes("PYTEST_ADDOPTS")) return false
+  const partes = c.partes
+  return partes.some((segmento, i) => {
+    const cwd = ProgramaComprobacion.carpetaEfectiva(
+      c.carpeta,
+      partes.slice(0, i).map((s) => s.texto),
+    )
+    if (!segmento.acredita || cwd === undefined || c.reemplazo(i, ruta)) return false
+    const texto = programaDelSegmento(segmento.texto, cwd, tocados)?.texto
+    if (!texto || EntornoPrueba.sinAssert(texto, c.orden, i)) return false
+    const corredor = PYTEST.exec(texto)
+    if (!corredor) {
+      const principal = /^(?:py|python[\d.]*)\s/.test(texto) ? guionPrincipal(palabrasDe(texto), false) : undefined
+      return modos.directo && principal !== undefined && path.resolve(cwd, principal) === ruta
+    }
+    // pytest solo recoge un archivo con otro nombre si se le pide por su ruta.
+    const archivos = palabrasDe(texto.slice(corredor[0].length).replace(/\d?>&?\s*\S+/g, "")).filter(
+      (w) => !PYTEST_NEUTRA.test(w),
+    )
+    return (
+      modos.pytest &&
+      archivos.every((w) => /^[^-].*\.py$/.test(w)) &&
+      archivos.some((w) => path.resolve(cwd, w) === ruta) &&
+      !/\b(?:skipped|deselected|xfailed|xpassed|no tests ran)\b/.test(c.salida)
+    )
+  })
 }
 
 /** Lo que una orden deja ver de un objetivo: por qué no vale, o con qué casos lo recorrió cada programa. */
@@ -1050,33 +1505,6 @@ interface Pendiente {
 }
 type Prueba = { motivo: NonNullable<Resultado["motivo"]>; formula?: string } | { motivo?: undefined; casos: Caso[] }
 
-/** Solo el primer archivo ejecutable del intérprete. Una opción desconocida no acredita otro guion. */
-function guionPrincipal(palabras: string[], directo: boolean) {
-  if (directo) return palabras[0]
-  const binario = palabras[0]!
-  let i = /^(?:bun|deno|go|dart|dotnet)$/.test(binario) && palabras[1] === "run" ? 2 : 1
-  for (; i < palabras.length; i++) {
-    const arg = palabras[i]!
-    if (arg === "--") return palabras[i + 1]
-    if (!arg.startsWith("-")) return arg
-    if (/^(?:py|python[\d.]*)$/.test(binario)) {
-      if (/^-(?:[bBdEIOPqRsSuvx]+|[23][\d.]*)$/.test(arg)) continue
-      if (/^-(?:W|X|-check-hash-based-pycs)$/.test(arg)) {
-        i++
-        continue
-      }
-    }
-    if (/^(?:node|nodejs|bun|tsx|ts-node)$/.test(binario)) {
-      if (/^--(?:no-warnings|enable-source-maps|experimental-strip-types|trace-warnings)$/.test(arg)) continue
-      if (/^(?:-r|--require|--import|--loader)$/.test(arg)) {
-        i++
-        continue
-      }
-    }
-    return
-  }
-}
-
 /** Opciones cuyo valor va detrás, para no tomarlo por un archivo. */
 const CON_VALOR =
   /^-(?:t|k|g|n|c|p|run|-(?:grep|testNamePattern|test-name-pattern|filter|config|timeout|reporter|project|workspace))$/
@@ -1096,6 +1524,116 @@ function elige(filtro: string, cwd: string, archivo: string) {
   return relativo.includes(nombre.replace(/^\.\//, ""))
 }
 
+/** Sigue el orden de las escrituras sin consultar el disco. Una escritura completa posterior de la herramienta
+ * vuelve a dar una versión conocida. Al principio y al final de una orden pueden regir carpetas distintas. */
+function conEscrituras(
+  corridas: Corrida[],
+  ediciones: Edicion[],
+  reescrituras: Map<string, number>,
+  intactos: Map<string, Set<string>>,
+  sinCambioVisible: Map<string, (ruta: string) => boolean>,
+) {
+  const clave = (ruta: string) => path.normalize(ruta).toLowerCase()
+  const porRuta = Map.groupBy(ediciones, (e) => clave(e.archivo))
+  const registrar = (ruta: string, c: Corrida) => {
+    const historial = porRuta.get(ruta)
+    if (!historial || intactos.get(c.id)?.has(ruta) || sinCambioVisible.get(c.id)?.(ruta)) return
+    // Si se observó el cambio, el fin del evento de shell no sustituye la hora de la marca.
+    if (historial.some((e) => e.observacion === c.id)) return
+    for (const e of historial) {
+      if (e.inicio === undefined || c.fin <= e.fin) continue
+      const archivo = path.normalize(e.archivo)
+      reescrituras.set(archivo, Math.max(reescrituras.get(archivo) ?? 0, c.fin))
+    }
+  }
+  type Cambio = { orden: Corrida; indice: number; incierto?: boolean }
+  const cambios = new Map<string, Cambio[]>()
+  const patrones: (Cambio & { patron: string })[] = []
+  return corridas.map((c) => {
+    const partes = OrdenShell.segmentos(c.orden, false, c.exit === 0 && !c.truncada ? c.salida : undefined)
+    const variables = new Map<string, string>()
+    const pila: string[] = []
+    let cwd = c.carpeta
+    for (const [indice, parte] of partes.entries()) {
+      const fija = /^(\w+)=(["']?)([\w./+-]+)\2$/.exec(parte.texto)
+      const asignada = /^(?:for\s+|read\s+)(\w+)\b|^(\w+)=/.exec(parte.texto)
+      if (asignada) variables.delete(asignada[1] ?? asignada[2]!)
+      if (fija && fija[3]!.length <= 4096) variables.set(fija[1]!, fija[3]!)
+      const expandir = (s: string) => {
+        // Una orden anterior puede haber expandido la carpeta. Acotar referencias repetidas a PWD.
+        if (s.length > 4096 || (s.match(/\$/g)?.length ?? 0) > 8 || cwd.length > 4096) return "*"
+        return s.replace(/\$\{?(\w+)\}?/g, (_, nombre) => (nombre === "PWD" ? cwd : (variables.get(nombre) ?? "*")))
+      }
+      const { destinos, sinDestino } = OrdenShell.archivos(parte.texto, partes[indice - 1]?.texto)
+      for (const destino of destinos) {
+        const expandido = expandir(destino)
+        const ruta = clave(path.resolve(cwd, expandido))
+        if (/[*?{\[]/.test(ruta)) {
+          // Distinguir una ruta desconocida de un patrón real como tar*.mjs.
+          const incierto =
+            (sinDestino && destinos.length === 1) || (expandido === "*" && /^\$(?:\w+|\{\w+\})$/.test(destino))
+          patrones.push({ orden: c, indice, patron: ruta, incierto })
+          continue
+        }
+        registrar(ruta, c)
+        const lista = cambios.get(ruta) ?? []
+        lista.push({ orden: c, indice })
+        cambios.set(ruta, lista)
+      }
+      const salto = /^(cd|pushd)\s+(?:--\s+)?(?:"([^"]+)"|'([^']+)'|([^\s<>]+))/.exec(parte.texto)
+      if (salto) {
+        if (salto[1] === "pushd") pila.push(cwd)
+        cwd = path.resolve(cwd, expandir(salto[2] ?? salto[3] ?? salto[4]!))
+      }
+      if (/^popd\b/.test(parte.texto)) cwd = pila.pop() ?? c.carpeta
+    }
+
+    const reemplazo = (indice: number, archivo: string, producto = false) => {
+      const ruta = clave(archivo)
+      const historial = porRuta.get(ruta)
+      const afecta = (m: Cambio) => {
+        if (m.orden === c ? m.indice >= indice : m.orden.inicio > c.inicio) return false
+        if (producto && m.orden !== c && intactos.get(m.orden.id)?.has(ruta)) return false
+        if (producto && historial?.some((e) => e.parte === m.orden.id)) return false
+        // La primera edición del producto establece el cambio que se debe probar. Una orden imprecisa
+        // anterior no pudo deshacerlo. Un retoque posterior no recupera un guion, sus datos ni una versión perdida.
+        const primera = historial?.[0]
+        if (
+          producto &&
+          m.incierto &&
+          primera?.inicio !== undefined &&
+          primera.inicio >= m.orden.fin &&
+          primera.fin <= c.inicio
+        )
+          return false
+        return !historial?.some((e) => e.escritura && e.escritura.inicio >= m.orden.fin && e.fin <= c.inicio)
+      }
+      return patrones.findLast((m) => afecta(m) && coincideRuta(ruta, m.patron)) ?? cambios.get(ruta)?.findLast(afecta)
+    }
+    /** La misma orden sustituyó, borró o apartó el archivo después de esa parte. Darle formato no lo repone. */
+    const rehecho = (indice: number, archivo: string) =>
+      !!cambios.get(clave(archivo))?.some((m) => {
+        if (m.orden !== c || m.indice <= indice) return false
+        return /^(?:cp|mv|rm|unlink|install|rsync|tee)\b|^git\s+(?:checkout|restore|stash|reset)\b|>/.test(
+          partes[m.indice]!.texto,
+        )
+      })
+    /** La misma orden escribió el archivo a la vista antes de esa parte. */
+    const escrito = (indice: number, archivo: string) =>
+      !!cambios.get(clave(archivo))?.some((m) => m.orden === c && m.indice < indice)
+    return { ...c, partes, reemplazo, rehecho, escrito, hayEscrituras: cambios.size > 0 || patrones.length > 0 }
+  })
+}
+
+function coincideRuta(ruta: string, patron: string) {
+  // No expandir productos de alternativas ni rangos construidos por la shell.
+  if (patron.length > 4096 || (patron.match(/[*?{\[]/g)?.length ?? 0) > 8) return true
+  const simple = patron.replace(/\{[^{}]*\}/g, "*")
+  return simple.includes("{") || path.matchesGlob(ruta, simple)
+}
+
+type Ejecucion = ReturnType<typeof conEscrituras>[number]
+
 interface Corrida {
   id: string
   paso: string
@@ -1104,6 +1642,7 @@ interface Corrida {
   /** Carpeta del proyecto. Lo que corre fuera puede ser otra copia. */
   raiz: string
   inicio: number
+  fin: number
   exit: number | null | undefined
   truncada: boolean
   salida: string
@@ -1111,12 +1650,17 @@ interface Corrida {
 
 /** Órdenes terminadas, en orden. Una en segundo plano cuenta con el resultado de `shell_wait` y la hora en que arrancó. */
 function corridas(pasos: ReturnType<typeof turno>): Corrida[] {
-  const enMarcha = new Map<string, Omit<Corrida, "exit" | "truncada" | "salida"> | null>()
+  const enMarcha = new Map<string, Omit<Corrida, "exit" | "truncada" | "salida" | "fin"> | null>()
   return pasos.flatMap(({ info, parts }) =>
     parts.flatMap((part): Corrida[] => {
       if (part.type !== "tool" || part.metadata?.providerExecuted || part.state.status !== "completed") return []
       const { input, metadata, time, output } = part.state
-      const fin = { exit: metadata?.exit, truncada: metadata?.truncated === true, salida: output }
+      // Se conserva el código real en la herramienta. Aquí solo sirve como evidencia de la versión editada.
+      const exit =
+        metadata?.lazunox_id_repetido === true || (metadata?.exit === 0 && metadata?.guionSinConfirmar)
+          ? undefined
+          : metadata?.exit
+      const fin = { fin: time.end, exit, truncada: metadata?.truncated === true, salida: output }
       const shell = metadata?.shellId
       if (part.tool === "shell_wait") {
         const corrida = typeof shell === "string" && input?.shell_id === shell ? enMarcha.get(shell) : undefined
@@ -1322,7 +1866,16 @@ export function nota(visto: Resultado, dadas: Dadas): { tipo: Nota; texto: strin
         "Si ambas pasan en la versión final, cierra sin repetirlas. Informa del cambio, las pruebas y sus límites.",
       ].join(" "),
     }
-  if (r.estado === "anterior" && !dadas.has("repetir"))
+  if (r.estado === "anterior" && !dadas.has("repetir")) {
+    if (r.primeraPrueba)
+      return {
+        tipo: "repetir",
+        texto: [
+          `Aún falta comprobar la versión actual de ${lista(editados(r))}. Hazlo antes de responder e incluye las pruebas del proyecto relacionadas.`,
+          como({ ...r, nivel: r.primeraPrueba }),
+          UNA_ORDEN,
+        ].join(" "),
+      }
     return {
       tipo: "repetir",
       texto: `${
@@ -1331,6 +1884,7 @@ export function nota(visto: Resultado, dadas: Dadas): { tipo: Nota; texto: strin
           : `Volviste a editar ${lista(editados(r))} después de comprobarlo.`
       } Antes de responder, repite sobre esta versión la comprobación completa y las pruebas del proyecto relacionadas.`,
     }
+  }
   if (r.fallo && r.otra === "esperado" && !dadas.has("precisar"))
     return {
       tipo: "precisar",
@@ -1393,6 +1947,10 @@ const POR_QUE: Record<NonNullable<Resultado["motivo"]>, string> = {
   sueltas:
     "La comprobación que hiciste no mueve las entradas de forma independiente: cada una cambia con las demás fijas o atada a otra, y así no se ven los fallos que solo aparecen al combinarlas.",
   contraste: "Imprimiste resultados, pero nada los comparó con un valor esperado.",
+  inactiva:
+    "La orden terminó con código 0, pero no consta que corrieran sus comparaciones: están en una función que nadie llama, en una prueba omitida o después de una salida del programa. Llámalas o lánzalas con el corredor del proyecto.",
+  version:
+    "La orden terminó con código 0, pero antes de la prueba corrió otro programa y después se volvieron a escribir los archivos, así que no consta qué versión se comprobó. Repite solo la comprobación en una llamada separada.",
   salida:
     "La orden no permite ver si falló la prueba. Repite solo la comprobación pendiente en una llamada separada. El motor ya recibe el código de salida.",
   arranque:
@@ -1514,6 +2072,8 @@ export function limite(r: Resultado) {
   }
   if (r.motivo === "arranque")
     return `Aviso de Lazunox: la comprobación de ${de} no llegó a arrancar, así que el cambio quedó sin comprobar.`
+  if (r.motivo === "inactiva" || r.motivo === "version")
+    return `Aviso de Lazunox: la orden que comprobaba ${de} terminó con código 0, pero no se pudo confirmar qué casos se ejecutaron.`
   if (r.estado === "insuficiente")
     return `Aviso de Lazunox: la comprobación de ${de} no basta para confirmar que el cambio sea correcto en todos los casos.`
   return `Aviso de Lazunox: el cambio en ${de} quedó sin una comprobación independiente.`

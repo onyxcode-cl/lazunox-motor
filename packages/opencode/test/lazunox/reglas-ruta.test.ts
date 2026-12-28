@@ -1,9 +1,9 @@
 // Lazunox 4D (P23): reglas por ruta (`.opencode/rules`, `.claude/rules` con `paths:`). Archivos reales en una carpeta temporal.
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import fs from "fs/promises"
 import path from "path"
-import { Effect, Layer } from "effect"
+import { Effect, Fiber, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { Global } from "@opencode-ai/core/global"
 import { Config } from "@/config/config"
@@ -29,6 +29,7 @@ import { Truncate } from "@/tool/truncate"
 import { Tool } from "@/tool/tool"
 import { ReadTool } from "../../src/tool/read"
 import { disposeAllInstances, provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
+import { disposeInstance } from "../../src/effect/instance-registry"
 
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([CrossSpawnSpawner.node, LayerNodePlatform.filesystem, InstanceStore.node]), [
@@ -59,6 +60,33 @@ const conArchivos = <A, E, R>(files: Record<string, string>, self: (dir: string)
       return yield* self(dir).pipe(Effect.provide(instructionLayer({ home: dir, config: dir })))
     }),
   )
+
+// Retener solo la primera apertura de una regla concreta. Las demás siguen leyendo archivos reales.
+const detenerApertura = Effect.fnUntraced(function* (archivo: string) {
+  const ruta = yield* Effect.promise(() => fs.realpath(archivo))
+  const abierta = Promise.withResolvers<void>()
+  const soltar = Promise.withResolvers<void>()
+  const abrir = fs.open
+  let veces = 0
+  const espia = spyOn(fs, "open").mockImplementation(async (...args) => {
+    if (args[0] === ruta && ++veces === 1) {
+      abierta.resolve()
+      await soltar.promise
+    }
+    return abrir(...args)
+  })
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      soltar.resolve()
+      espia.mockRestore()
+    }),
+  )
+  return {
+    esperar: Effect.promise(() => abierta.promise).pipe(Effect.timeout("5 seconds")),
+    soltar: () => soltar.resolve(),
+    veces: () => veces,
+  }
+})
 
 let n = 0
 const nuevoMensaje = () => MessageID.make(`msg_reglas-${++n}`)
@@ -228,6 +256,262 @@ describe("reglas por ruta: con archivos reales", () => {
           yield* escribir(path.join(dir, ".opencode/rules/b0.md"), regla("src/**", "texto actualizado"))
           const siguiente = yield* svc.resolve([], path.join(dir, "src/a.ts"), nuevoMensaje())
           expect(siguiente[0]?.content).toContain("texto actualizado")
+        }),
+    ),
+  )
+
+  it.live("las lecturas de un paso comparten el recorrido: cada una recibe lo suyo, cancelar una no afecta al resto y después se relee el disco", () =>
+    conArchivos(
+      {
+        ...Object.fromEntries(
+          Array.from({ length: 40 }, (_, i) => [
+            `.opencode/rules/r${String(i).padStart(2, "0")}.md`,
+            regla(`m${i}/**`, `regla del módulo ${i}`),
+          ]),
+        ),
+        ...Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`m${i}/a.ts`, "x"])),
+        "otro/x.ts": "x",
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const id = nuevoMensaje()
+          const apertura = yield* detenerApertura(path.join(dir, ".opencode/rules/r00.md"))
+          const fibras = yield* Effect.forEach(
+            Array.from({ length: 6 }, (_, i) => i),
+            (i) => svc.resolve([], path.join(dir, `m${i}/a.ts`), id).pipe(Effect.forkScoped),
+          )
+          yield* apertura.esperar
+          yield* Fiber.interrupt(fibras[0]!)
+          apertura.soltar()
+          const resto = yield* Effect.forEach(fibras.slice(1), (fibra) => Fiber.join(fibra))
+          expect(apertura.veces()).toBe(1)
+          expect(resto.map((r) => r.map((x) => path.basename(x.filepath)))).toEqual(
+            Array.from({ length: 5 }, (_, i) => [`r0${i + 1}.md`]),
+          )
+          expect(resto.map((r) => r[0]!.content)).toEqual(
+            Array.from({ length: 5 }, (_, i) => expect.stringContaining(`regla del módulo ${i + 1}`)),
+          )
+
+          // Nada queda guardado al terminar: una regla creada después se ve en la llamada siguiente del mismo mensaje.
+          yield* escribir(path.join(dir, ".opencode/rules/nueva.md"), regla("otro/**", "regla recién escrita"))
+          const despues = yield* svc.resolve([], path.join(dir, "otro/x.ts"), id)
+          expect(despues.map((r) => path.basename(r.filepath))).toEqual(["nueva.md"])
+          expect(despues[0]!.content).toContain("regla recién escrita")
+          expect(yield* svc.contarReglas()).toBe(41)
+          // Una regla editada se entrega con el texto nuevo y una borrada deja de contarse.
+          yield* escribir(path.join(dir, ".opencode/rules/r05.md"), regla("m5/**", "texto editado después"))
+          const editada = yield* svc.resolve([], path.join(dir, "m5/a.ts"), nuevoMensaje())
+          expect(editada.map((r) => path.basename(r.filepath))).toEqual(["r05.md"])
+          expect(editada[0]!.content).toContain("texto editado después")
+          yield* Effect.promise(() => fs.rm(path.join(dir, ".opencode/rules/r39.md")))
+          expect(yield* svc.contarReglas()).toBe(40)
+        }),
+    ),
+  )
+
+  it.live("si se cancelan todas las lecturas, la siguiente empieza un recorrido nuevo con el disco actual", () =>
+    conArchivos(
+      {
+        ...Object.fromEntries(
+          Array.from({ length: 100 }, (_, i) => [
+            `.opencode/rules/r${String(i).padStart(3, "0")}.md`,
+            regla(`m${i}/**`, `regla del módulo ${i}`),
+          ]),
+        ),
+        ...Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`m${i}/a.ts`, "x"])),
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const id = nuevoMensaje()
+          const archivos = Array.from({ length: 4 }, (_, i) => path.join(dir, `m${i}/a.ts`))
+          const apertura = yield* detenerApertura(path.join(dir, ".opencode/rules/r000.md"))
+          const fibras = yield* Effect.forEach(archivos, (archivo) =>
+            svc.resolve([], archivo, id).pipe(Effect.forkScoped),
+          )
+          yield* apertura.esperar
+          yield* Effect.forEach(fibras, (fibra) => Fiber.interrupt(fibra), { concurrency: "unbounded" })
+
+          apertura.soltar()
+          yield* escribir(path.join(dir, ".opencode/rules/r000.md"), regla("m0/**", "texto posterior a la cancelación"))
+          const otra = yield* svc.resolve([], archivos[0]!, nuevoMensaje())
+          expect(otra.map((r) => path.basename(r.filepath))).toEqual(["r000.md"])
+          expect(otra[0]!.content).toContain("texto posterior a la cancelación")
+
+          // El mismo mensaje puede reintentar: las canceladas no reclamaron nada y cada regla sale una vez.
+          const reintento = yield* Effect.forEach(archivos, (archivo) => svc.resolve([], archivo, id), {
+            concurrency: "unbounded",
+          })
+          expect(reintento.map((r) => r.map((x) => path.basename(x.filepath)))).toEqual([
+            ["r000.md"],
+            ["r001.md"],
+            ["r002.md"],
+            ["r003.md"],
+          ])
+          expect(reintento[0]![0]!.content).toContain("texto posterior a la cancelación")
+        }),
+    ),
+  )
+
+  it.live("sin candado una regla recién escrita se ve aunque otro listado siga abierto", () =>
+    conArchivos(
+      {
+        ".opencode/rules/primera.md": regla("uno/**", "inicial"),
+        "uno/x.ts": "x",
+        "dos/y.ts": "y",
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const valor = process.env.LAZUNOX_PARALELISMO_SEGURO
+          process.env.LAZUNOX_PARALELISMO_SEGURO = "0"
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (valor === undefined) delete process.env.LAZUNOX_PARALELISMO_SEGURO
+              else process.env.LAZUNOX_PARALELISMO_SEGURO = valor
+            }),
+          )
+          const svc = yield* Instruction.Service
+          const id = nuevoMensaje()
+          const apertura = yield* detenerApertura(path.join(dir, ".opencode/rules/primera.md"))
+          const anterior = yield* svc.resolve([], path.join(dir, "uno/x.ts"), id).pipe(Effect.forkScoped)
+          yield* apertura.esperar
+          yield* escribir(path.join(dir, ".opencode/rules/nueva.md"), regla("dos/**", "recién escrita"))
+          const otra = yield* svc.resolve([], path.join(dir, "dos/y.ts"), id).pipe(Effect.timeout("2 seconds"))
+          apertura.soltar()
+          yield* Fiber.join(anterior)
+          expect(otra[0]?.content).toContain("recién escrita")
+          expect(apertura.veces()).toBe(2)
+        }),
+    ),
+  )
+
+  it.live("cerrar la instancia con lecturas en curso no deja a ninguna esperando: todas terminan con sus reglas", () =>
+    conArchivos(
+      {
+        ...Object.fromEntries(
+          Array.from({ length: 100 }, (_, i) => [
+            `.opencode/rules/r${String(i).padStart(3, "0")}.md`,
+            regla(`m${i}/**`, `regla del módulo ${i}`),
+          ]),
+        ),
+        ...Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`m${i}/a.ts`, "x"])),
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const archivos = Array.from({ length: 4 }, (_, i) => path.join(dir, `m${i}/a.ts`))
+          const esperado = [["r000.md"], ["r001.md"], ["r002.md"], ["r003.md"]]
+          // Varias veces y cerrando en momentos distintos: antes de arrancar el recorrido, al arrancar y ya en marcha.
+          for (const espera of [0, 0, 1, 1, 2, 3, 5]) {
+            const id = nuevoMensaje()
+            const fibras = yield* Effect.forEach(archivos, (archivo) =>
+              svc.resolve([], archivo, id).pipe(Effect.forkScoped),
+            )
+            if (espera) yield* Effect.sleep(`${espera} millis`)
+            else yield* Effect.yieldNow
+            // Lo mismo que hace el motor al descargar la carpeta: cierra el estado de esta instancia y su ámbito.
+            yield* Effect.promise(() => disposeInstance(dir))
+            const salidas = yield* Effect.forEach(fibras, (fibra) =>
+              Fiber.join(fibra).pipe(
+                Effect.exit,
+                Effect.timeoutOption("5 seconds"),
+                Effect.map((o) =>
+                  o._tag === "None"
+                    ? "sin respuesta"
+                    : o.value._tag === "Success"
+                      ? o.value.value.map((r) => path.basename(r.filepath))
+                      : "cortada",
+                ),
+              ),
+            )
+            expect(salidas).toEqual(esperado)
+          }
+          // Y la instancia siguiente trabaja con normalidad.
+          const despues = yield* Effect.forEach(archivos, (archivo) => svc.resolve([], archivo, nuevoMensaje()), {
+            concurrency: "unbounded",
+          })
+          expect(despues.map((r) => r.map((x) => path.basename(x.filepath)))).toEqual(esperado)
+        }),
+    ),
+  )
+
+  it.live("dos mensajes y dos proyectos a la vez: cada uno recibe sus reglas y lleva su propia cuenta", () =>
+    conArchivos(
+      {
+        ".opencode/rules/a.md": regla("src/**", "regla del proyecto A"),
+        "src/x.ts": "x",
+        "src/y.ts": "y",
+      },
+      (dirA) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const dirB = yield* tmpdirScoped()
+          yield* escribir(path.join(dirB, ".opencode/rules/b.md"), regla("src/**", "regla del proyecto B"))
+          yield* escribir(path.join(dirB, "src/x.ts"), "x")
+          const uno = nuevoMensaje()
+          const [x, y, otroMensaje, otroProyecto] = yield* Effect.all(
+            [
+              svc.resolve([], path.join(dirA, "src/x.ts"), uno),
+              svc.resolve([], path.join(dirA, "src/y.ts"), uno),
+              svc.resolve([], path.join(dirA, "src/x.ts"), nuevoMensaje()),
+              // El mismo identificador de mensaje en otra instancia no comparte ni el recorrido ni la cuenta.
+              svc.resolve([], path.join(dirB, "src/x.ts"), uno).pipe(provideInstance(dirB)),
+            ],
+            { concurrency: "unbounded" },
+          )
+          // En un mismo mensaje la regla se entrega una sola vez entre las dos lecturas.
+          expect([...x, ...y].map((r) => path.basename(r.filepath))).toEqual(["a.md"])
+          expect(otroMensaje.map((r) => path.basename(r.filepath))).toEqual(["a.md"])
+          expect(otroProyecto.map((r) => path.basename(r.filepath))).toEqual(["b.md"])
+          expect(otroProyecto[0]!.content).toContain("regla del proyecto B")
+          expect(otroProyecto[0]!.content).not.toContain("regla del proyecto A")
+        }),
+    ),
+  )
+
+  const soloConPermisos = process.platform === "win32" || process.getuid?.() === 0 ? it.live.skip : it.live
+  soloConPermisos("una regla que no se puede abrir no rompe ni queda recordada: al reintentar ya legible, se entrega", () =>
+    conArchivos(
+      {
+        ".opencode/rules/a.md": regla("src/**", "regla recuperada"),
+        "src/x.ts": "x",
+        "src/y.ts": "y",
+      },
+      (dir) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const id = nuevoMensaje()
+          yield* Effect.promise(() => fs.chmod(path.join(dir, ".opencode/rules/a.md"), 0o000))
+          const fallidas = yield* Effect.forEach(
+            ["x.ts", "y.ts"],
+            (file) => svc.resolve([], path.join(dir, "src", file), id),
+            { concurrency: "unbounded" },
+          )
+          expect(fallidas).toEqual([[], []])
+          expect(yield* svc.contarReglas()).toBe(0)
+          yield* Effect.promise(() => fs.chmod(path.join(dir, ".opencode/rules/a.md"), 0o644))
+          const reintento = yield* svc.resolve([], path.join(dir, "src/x.ts"), id)
+          expect(reintento.map((r) => path.basename(r.filepath))).toEqual(["a.md"])
+          expect(reintento[0]!.content).toContain("regla recuperada")
+        }),
+    ),
+  )
+
+  it.live("sin carpetas de reglas, varias lecturas a la vez no adjuntan nada", () =>
+    conArchivos(
+      Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`src/f${i}.ts`, "x"])),
+      (dir) =>
+        Effect.gen(function* () {
+          const svc = yield* Instruction.Service
+          const id = nuevoMensaje()
+          const entregas = yield* Effect.forEach(
+            Array.from({ length: 8 }, (_, i) => path.join(dir, `src/f${i}.ts`)),
+            (archivo) => svc.resolve([], archivo, id),
+            { concurrency: "unbounded" },
+          )
+          expect(entregas).toEqual(Array.from({ length: 8 }, () => []))
+          expect(yield* svc.contarReglas()).toBe(0)
         }),
     ),
   )

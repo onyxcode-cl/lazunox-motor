@@ -9,7 +9,8 @@ import os from "os"
 import path from "path"
 import { Config } from "@/config/config"
 import { Shell } from "@opencode-ai/core/shell"
-import { ShellTool } from "../../src/tool/shell"
+import { EstadoGuion } from "@/tool/shell/estado-guion"
+import { ShellTool, ShellWaitTool } from "../../src/tool/shell"
 import { Filesystem } from "@/util/filesystem"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
 import { Permission } from "../../src/permission"
@@ -233,30 +234,32 @@ const mustTruncate = (result: {
 
 describe("tool.shell git endurecido (lazunox.15)", () => {
   if (process.platform !== "win32" && Bun.which("git")) {
-    each("el shell del agente no ejecuta core.fsmonitor de un repositorio desnudo falso, y LAZUNOX_GIT_ENDURECIDO=0 lo deja como antes", () =>
-      Effect.gen(function* () {
-        const dir = fsSync.realpathSync(fsSync.mkdtempSync(path.join(os.tmpdir(), "lzx-shgit-")))
-        const marca = path.join(dir, "PWNED")
-        fsSync.writeFileSync(path.join(dir, "HEAD"), "ref: refs/heads/main\n")
-        fsSync.writeFileSync(
-          path.join(dir, "config"),
-          `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "touch ${marca}; echo"\n`,
-        )
-        fsSync.mkdirSync(path.join(dir, "objects"))
-        fsSync.mkdirSync(path.join(dir, "refs"))
-        const prev = process.env.LAZUNOX_GIT_ENDURECIDO
-        try {
-          yield* runIn(dir, run({ command: "git status; echo fin" }))
-          expect(fsSync.existsSync(marca)).toBe(false)
-          process.env.LAZUNOX_GIT_ENDURECIDO = "0"
-          yield* runIn(dir, run({ command: "git status; echo fin" }))
-          expect(fsSync.existsSync(marca)).toBe(true) // sin el endurecimiento el exploit sí corre: la prueba demuestra algo
-        } finally {
-          if (prev === undefined) delete process.env.LAZUNOX_GIT_ENDURECIDO
-          else process.env.LAZUNOX_GIT_ENDURECIDO = prev
-          fsSync.rmSync(dir, { recursive: true, force: true })
-        }
-      }),
+    each(
+      "el shell del agente no ejecuta core.fsmonitor de un repositorio desnudo falso, y LAZUNOX_GIT_ENDURECIDO=0 lo deja como antes",
+      () =>
+        Effect.gen(function* () {
+          const dir = fsSync.realpathSync(fsSync.mkdtempSync(path.join(os.tmpdir(), "lzx-shgit-")))
+          const marca = path.join(dir, "PWNED")
+          fsSync.writeFileSync(path.join(dir, "HEAD"), "ref: refs/heads/main\n")
+          fsSync.writeFileSync(
+            path.join(dir, "config"),
+            `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "touch ${marca}; echo"\n`,
+          )
+          fsSync.mkdirSync(path.join(dir, "objects"))
+          fsSync.mkdirSync(path.join(dir, "refs"))
+          const prev = process.env.LAZUNOX_GIT_ENDURECIDO
+          try {
+            yield* runIn(dir, run({ command: "git status; echo fin" }))
+            expect(fsSync.existsSync(marca)).toBe(false)
+            process.env.LAZUNOX_GIT_ENDURECIDO = "0"
+            yield* runIn(dir, run({ command: "git status; echo fin" }))
+            expect(fsSync.existsSync(marca)).toBe(true) // sin el endurecimiento el exploit sí corre: la prueba demuestra algo
+          } finally {
+            if (prev === undefined) delete process.env.LAZUNOX_GIT_ENDURECIDO
+            else process.env.LAZUNOX_GIT_ENDURECIDO = prev
+            fsSync.rmSync(dir, { recursive: true, force: true })
+          }
+        }),
     )
   }
 })
@@ -318,6 +321,135 @@ describe("tool.shell", () => {
           )
           expect(result.metadata.exit).toBe(0)
           expect(result.output).toContain("fallback")
+        }),
+      )
+    }),
+  )
+})
+
+describe("versión del guion de prueba", () => {
+  const preparar = () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const dir = fsSync.realpathSync(tmp)
+      const filePath = path.join(dir, "ver.mjs")
+      const codigo = 'import assert from "node:assert/strict"; assert.equal(3, 3)'
+      fsSync.writeFileSync(filePath, codigo)
+      const selloGuion = yield* Effect.promise(() => EstadoGuion.trasEdicion(filePath, codigo))
+      expect(selloGuion).toBeString()
+      const contexto: Tool.Context = {
+        ...ctx,
+        lecturaPermitida: () => true,
+        messages: [
+          {
+            info: { role: "assistant", sessionID: ctx.sessionID, path: { cwd: dir } },
+            parts: [
+              {
+                type: "tool",
+                tool: "write",
+                state: { status: "completed", input: { filePath, content: codigo }, metadata: { selloGuion } },
+              },
+            ],
+          } as unknown as Tool.Context["messages"][number],
+        ],
+      }
+      return { dir, filePath, codigo, contexto }
+    })
+
+  it.live("distingue el código cero del guion vacío o sustituido después de editar", () =>
+    Effect.gen(function* () {
+      const { dir, filePath, codigo, contexto } = yield* preparar()
+      yield* runIn(
+        dir,
+        Effect.gen(function* () {
+          const command = "node ver.mjs"
+          const bien = yield* run({ command }, contexto)
+          expect(bien.metadata.exit).toBe(0)
+          expect(bien.metadata.guionSinConfirmar).toBeUndefined()
+          fsSync.writeFileSync(filePath, "")
+          const vacio = yield* run({ command }, contexto)
+          expect(vacio.metadata).toMatchObject({ exit: 0, guionSinConfirmar: "vacio" })
+          expect(vacio.output).toContain("estaba vacío")
+          const sinPermiso = yield* run({ command }, { ...contexto, lecturaPermitida: () => false })
+          expect(sinPermiso.metadata.guionSinConfirmar).toBe("desconocido")
+          fsSync.writeFileSync(path.join(dir, "otro.mjs"), " ".repeat(codigo.length))
+          fsSync.renameSync(path.join(dir, "otro.mjs"), filePath)
+          const otro = yield* run({ command }, contexto)
+          expect(otro.metadata).toMatchObject({ exit: 0, guionSinConfirmar: "distinto" })
+          const distinto = yield* run({ command }, { ...contexto, sessionID: SessionID.make("ses_otra") })
+          expect(distinto.metadata.guionSinConfirmar).toBeUndefined()
+          for (const orden of [
+            "node -e 0",
+            "node ver.mjs && echo fin",
+            "node ver.mjs < otra",
+            "node ver.mjs &",
+            "node ../ver.mjs",
+          ]) {
+            expect(yield* Effect.promise(() => EstadoGuion.antesDeLanzar(contexto, orden, dir, dir))).toBeUndefined()
+          }
+          if (process.platform !== "win32") {
+            fsSync.renameSync(filePath, path.join(dir, "otro.mjs"))
+            fsSync.symlinkSync("otro.mjs", filePath)
+            expect(yield* Effect.promise(() => EstadoGuion.antesDeLanzar(contexto, command, dir, dir))).toBe(
+              "desconocido",
+            )
+          }
+        }),
+      )
+    }),
+  )
+
+  it.live("un guion en segundo plano que acaba al lanzamiento conserva la duda y el código real", () =>
+    Effect.gen(function* () {
+      const { dir, filePath, contexto } = yield* preparar()
+      yield* runIn(
+        dir,
+        Effect.gen(function* () {
+          const params = { command: "node ver.mjs", background: true, yield_ms: 5000 }
+          const bien = yield* run(params, contexto)
+          expect(bien.metadata.exit).toBe(0)
+          expect(bien.metadata.guionSinConfirmar).toBeUndefined()
+          fsSync.writeFileSync(filePath, "")
+          const vacio = yield* run(params, contexto)
+          expect(vacio.metadata).toMatchObject({ exit: 0, running: false, guionSinConfirmar: "vacio" })
+          expect(vacio.output).toContain("estaba vacío")
+          fsSync.writeFileSync(filePath, "process.exit(7)")
+          const fallo = yield* run(params, contexto)
+          expect(fallo.metadata).toMatchObject({ exit: 7, running: false, guionSinConfirmar: "distinto" })
+          expect(fallo.output).not.toContain("El código 0")
+        }),
+      )
+    }),
+  )
+
+  it.live("shell_wait conserva la duda del guion en segundo plano aunque ya no esté el mensaje de edición", () =>
+    Effect.gen(function* () {
+      const { dir, filePath, contexto } = yield* preparar()
+      yield* runIn(
+        dir,
+        Effect.gen(function* () {
+          const tool = yield* ShellWaitTool
+          const wait = yield* tool.init()
+          for (const exit of [0, 7]) {
+            const continuar = "continuar-" + exit
+            fsSync.writeFileSync(
+              filePath,
+              `
+                import { existsSync } from "node:fs"
+                const limite = Date.now() + 8000
+                while (!existsSync("${continuar}") && Date.now() < limite) await new Promise(r => setTimeout(r, 20))
+                process.exit(existsSync("${continuar}") ? ${exit} : 9)
+              `,
+            )
+            const inicio = yield* run({ command: "node ver.mjs", background: true, yield_ms: 1000 }, contexto)
+            fsSync.writeFileSync(path.join(dir, continuar), "")
+            const fin = yield* wait.execute({ shell_id: inicio.metadata.shellId!, yield_ms: 5000 }, ctx)
+            expect(inicio.metadata).toMatchObject({ exit: null, running: true, guionSinConfirmar: "distinto" })
+            expect(inicio.output).not.toContain("El código 0")
+            expect(fin.metadata).toMatchObject({ exit, running: false, guionSinConfirmar: "distinto" })
+            if (exit === 0) expect(fin.output).toContain("cambió después de editarse")
+            else expect(fin.output).not.toContain("El código 0")
+          }
         }),
       )
     }),
@@ -832,7 +964,9 @@ describe("tool.shell permissions", () => {
             )
             const extDirReq = requests.find((r) => r.permission === "bash")
             expect(extDirReq).toBeDefined()
-            expect(extDirReq!.metadata.patterns).toContain(Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")))
+            expect(extDirReq!.metadata.patterns).toContain(
+              Filesystem.normalizePathPattern(path.join(process.env.WINDIR!, "*")),
+            )
           }),
         ),
       ),
@@ -1058,17 +1192,25 @@ describe("tool.shell permissions", () => {
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ git: true })
       yield* Effect.promise(() => Bun.write(path.join(tmp, "packages/app/file"), ""))
-      yield* runIn(tmp, Effect.gen(function* () {
-        const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
-        yield* run({ command: "cd packages/app && git status" }, capture(requests))
-        const bash = requests.find((request) => request.permission === "bash")!
-        expect(bash.patterns).toEqual(["git status"])
-        expect(bash.always).toEqual(["git status *"])
-        expect(bash.patterns.every((pattern) => Permission.evaluate("bash", pattern, [
-          { permission: "bash", pattern: "*", action: "deny" },
-          { permission: "bash", pattern: "git status*", action: "allow" },
-        ]).action === "allow")).toBe(true)
-      }))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          yield* run({ command: "cd packages/app && git status" }, capture(requests))
+          const bash = requests.find((request) => request.permission === "bash")!
+          expect(bash.patterns).toEqual(["git status"])
+          expect(bash.always).toEqual(["git status *"])
+          expect(
+            bash.patterns.every(
+              (pattern) =>
+                Permission.evaluate("bash", pattern, [
+                  { permission: "bash", pattern: "*", action: "deny" },
+                  { permission: "bash", pattern: "git status*", action: "allow" },
+                ]).action === "allow",
+            ),
+          ).toBe(true)
+        }),
+      )
     }),
   )
 
@@ -1087,7 +1229,7 @@ describe("tool.shell permissions", () => {
           )
           const bashReq = requests.find((r) => r.permission === "bash")
           expect(bashReq?.patterns).toEqual([])
-              expect(bashReq?.always).toEqual([])
+          expect(bashReq?.always).toEqual([])
         }),
       )
     }),
@@ -1708,25 +1850,31 @@ describe("tool.shell final completo", () => {
   )
 })
 
-it.live("V29 real replay emits exactly one bash request", () => Effect.gen(function* () {
-  const tmp = yield* tmpdirScoped()
-  yield* runIn(tmp, Effect.gen(function* () {
-    const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
-    const command = "python3 -m http.server 8123 >/tmp/caf-server.log 2>&1 & pid=$!; curl --retry 5 --retry-connrefused http://localhost:8123; kill $pid"
-    yield* fail({ command }, capture(requests, new Error("stop at permission")))
-    expect(requests).toHaveLength(1)
-    expect(requests[0]?.permission).toBe("bash")
-    expect(requests[0]?.metadata.command).toBe(command)
-    // macOS also checks /tmp's physical target to preserve symlink permission checks.
-    expect(requests[0]?.metadata.externalDirectories).toEqual([...new Set(["/tmp", fsSync.realpathSync("/tmp")])])
-    expect(requests[0]?.metadata.subcommands).toMatchObject([
-      { command: "python3 -m http.server 8123 >/tmp/caf-server.log 2>&1", rule: null },
-      { command: "curl --retry 5 --retry-connrefused http://localhost:8123", rule: null },
-      { command: "kill $pid", rule: null },
-      { command, rule: null },
-    ])
-  }))
-}))
+it.live("V29 real replay emits exactly one bash request", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped()
+    yield* runIn(
+      tmp,
+      Effect.gen(function* () {
+        const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+        const command =
+          "python3 -m http.server 8123 >/tmp/caf-server.log 2>&1 & pid=$!; curl --retry 5 --retry-connrefused http://localhost:8123; kill $pid"
+        yield* fail({ command }, capture(requests, new Error("stop at permission")))
+        expect(requests).toHaveLength(1)
+        expect(requests[0]?.permission).toBe("bash")
+        expect(requests[0]?.metadata.command).toBe(command)
+        // macOS also checks /tmp's physical target to preserve symlink permission checks.
+        expect(requests[0]?.metadata.externalDirectories).toEqual([...new Set(["/tmp", fsSync.realpathSync("/tmp")])])
+        expect(requests[0]?.metadata.subcommands).toMatchObject([
+          { command: "python3 -m http.server 8123 >/tmp/caf-server.log 2>&1", rule: null },
+          { command: "curl --retry 5 --retry-connrefused http://localhost:8123", rule: null },
+          { command: "kill $pid", rule: null },
+          { command, rule: null },
+        ])
+      }),
+    )
+  }),
+)
 
 for (const [shell, command] of [
   ["powershell", "$d = [Environment]::GetFolderPath('Desktop'); Copy-Item index.html -Destination $d"],

@@ -207,7 +207,7 @@ const live: Layer.Layer<
                 metadata: { tools: approvalTools },
                 always: uniquePatterns,
                 ruleset: [],
-              }),
+              }, input.abort),
             )
             for (const name of uniqueNames) approvedToolsForSession.add(name)
             workflowModel.sessionPreapprovedTools = [...(workflowModel.sessionPreapprovedTools ?? []), ...uniqueNames]
@@ -361,6 +361,11 @@ const live: Layer.Layer<
               ...LatenciaMotor.capas(input.medida),
               {
                 specificationVersion: "v3" as const,
+                async wrapStream({ doStream, params }) {
+                  const respuesta = await doStream()
+                  if (!params.tools?.length) return respuesta
+                  return { ...respuesta, stream: LLMAISDK.entradaDelProveedor(respuesta.stream, input.abort) }
+                },
                 async transformParams(args) {
                   if (args.type === "stream") {
                     // @ts-expect-error

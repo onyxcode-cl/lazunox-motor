@@ -54,6 +54,12 @@ export const markCellConsumed = (id: string) => void consumedCells.add(id)
 export const cellConsumed = (id: string) => consumedCells.has(id)
 export const forgetCell = (id: string) => void consumedCells.delete(id)
 
+/**
+ * Metadato del aviso con el resultado de un ayudante de fondo. Su valor es el pedido que lanzó el trabajo: si el turno en curso ya no
+ * llega a leer el aviso, abre otro, salvo que la persona detenga ese pedido.
+ */
+export const PIDE_TURNO = "lazunoxPideTurno"
+
 /** Cualquier `<` de la salida se neutraliza: ninguna secuencia puede imitar una etiqueta de aviso. */
 export const escapeText = (text: string) => text.replaceAll("<", "&lt;")
 

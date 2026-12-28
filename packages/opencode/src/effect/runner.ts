@@ -40,6 +40,8 @@ export interface Target {
   readonly work: number
   /** Stopped along with the work. The rest of the pending requests keep their run. */
   readonly requests: readonly string[]
+  /** Requests that hang from the stopped ones, such as a result of work they started. Read in the step that stops: dropped with them, even if they arrived late. */
+  readonly dependents?: () => readonly string[]
   /** Runs in the same step that stops the work. It cannot fail, so nothing is left half stopped. */
   readonly onStop: () => void
 }
@@ -412,7 +414,7 @@ export const make = <A, E = never>(
             target.requests.some((id) => st.run.next?.requests.has(id) && !st.run.seen.has(id))
           )
             return false
-          for (const id of target.requests) {
+          for (const id of [...target.requests, ...(target.dependents?.() ?? [])]) {
             owed.delete(id)
             if (st._tag === "Running") st.run.next?.requests.delete(id)
           }

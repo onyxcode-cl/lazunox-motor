@@ -76,6 +76,126 @@ const contraste = (modulo = "tarifa") =>
   `node -e "import('./${modulo}.mjs').then(m => { for (let i = 0; i < 99; i++) assert.equal(m.${modulo}(i, 3), i) })"`
 const RANGO = "import { tarifa } from './tarifa.mjs'\nfor (let i = 0; i < 99; i++) assert.equal(tarifa(i, 3), i)\n"
 
+describe("vigencia de las versiones comprobadas", () => {
+  const marca = (estado: string, hora?: number, id = "c10", indice = 0) => ({
+    lazunox_vigencia_edicion: [{ id, indice, estado, hora }],
+  })
+  const cambio = editar()
+  const prueba = orden(contraste())
+
+  test("una sustitución opaca del guion invalida sus casos hasta otra escritura completa", () => {
+    const guion = escribir("test.mjs", RANGO)
+    const corre = orden("node test.mjs")
+    const genera = (tipo: string) => orden("node gen.mjs", marca(tipo, undefined, "c25"))
+    expect(estado([cambio, guion, genera("igual"), corre]).estado).toBe("suficiente")
+    for (const tipo of ["antes", "despues", "perdida"]) {
+      const inicio = [cambio, guion, genera(tipo)]
+      expect(estado([...inicio, corre]).estado).not.toBe("suficiente")
+      const retoque = { ...editar("test.mjs"), metadata: { diff: "+// otra versión" } }
+      expect(estado([...inicio, retoque, corre]).estado).not.toBe("suficiente")
+      expect(estado([...inicio, guion, corre]).estado).toBe("suficiente")
+    }
+  })
+
+  test("un error conserva las observaciones de cambios, sin acreditar las ediciones solicitadas", () => {
+    const resultado = (tool: string, tipo: string) => {
+      const mensajes = historia([cambio, prueba, { tool, input: {}, metadata: marca(tipo) }])
+      const parte = mensajes.at(-1)!.parts.at(-1)!
+      if (parte.type !== "tool" || parte.state.status !== "completed") throw new Error("falta el resultado")
+      parte.state = {
+        status: "error",
+        error: "falló el segundo archivo",
+        input: parte.state.input,
+        metadata: {
+          ...parte.state.metadata,
+          files: [{ filePath: "/p/otro.mjs", type: "update", patch: "+export const otro = x => x * 2" }],
+        },
+        time: parte.state.time,
+      }
+      return ComprobacionCambio.resumir(mensajes)
+    }
+    for (const tool of ["apply_patch", "mcp_editar"]) {
+      expect(resultado(tool, "igual").estado).toBe("suficiente")
+      for (const tipo of ["antes", "despues", "perdida"])
+        expect(resultado(tool, tipo)).toMatchObject({ estado: "anterior", archivos: ["tarifa.mjs"] })
+    }
+  })
+
+  test("manda la hora observada aunque la herramienta comunique el inicio o el fin a destiempo", () => {
+    const observar = (tipo: string, hora: number) => ({ tool: "execute", input: {}, metadata: marca(tipo, hora) })
+    // El primer cambio termina en 25. La prueba arranca en 35 o, si va detrás de execute, en 50.
+    expect(estado([cambio, observar("antes", 60), prueba]).estado).toBe("anterior")
+    for (const tipo of ["despues", "perdida"]) {
+      expect(estado([cambio, prueba, observar(tipo, 30)]).estado).toBe("suficiente")
+      expect(estado([cambio, prueba, observar(tipo, 0)]).estado).toBe("anterior")
+    }
+  })
+
+  test("un destino explícito de shell no retrasa una reescritura cuya hora ya se conoce", () => {
+    const reescribe = orden("sed -i 's/3/4/' tarifa.mjs", marca("despues", 40))
+    const mensajes = historia([cambio, reescribe, prueba])
+    const parte = mensajes.at(-1)!.parts[1]!
+    if (parte.type !== "tool" || parte.state.status !== "completed") throw new Error("falta la orden")
+    parte.state.time.end = 60
+    expect(ComprobacionCambio.resumir(mensajes).estado).toBe("suficiente")
+  })
+
+  test("la observación al cerrar el paso remite a la propia edición por identificador e índice", () => {
+    for (const origen of [cambio, escribir("tarifa.mjs", "export const tarifa = (a, b) => a * b / 3")]) {
+      const alCerrar = (id: string, indice: number) => ({
+        ...origen,
+        metadata: { ...origen.metadata, ...marca("despues", 60, id, indice) },
+      })
+      const tarea = { tool: "task", input: {} }
+      expect(estado([alCerrar("c10", 0), prueba, tarea]).estado).toBe("anterior")
+      expect(estado([alCerrar("c10", 1), prueba, tarea]).estado).toBe("suficiente")
+      expect(estado([alCerrar("otro", 0), prueba, tarea]).estado).toBe("suficiente")
+      expect(estado([alCerrar("c10", 0), prueba, tarea], [prueba]).estado).toBe("suficiente")
+    }
+  })
+
+  test("restaurar el producto en otro paso conserva la prueba solo si hay dos instantáneas y no cambió", () => {
+    const mutante = orden("cp tarifa.mjs c; sed -i 's/3/4/' tarifa.mjs; node test.mjs; cp c tarifa.mjs")
+    const mensajes = historia([cambio], [prueba], [mutante])
+    const paso = mensajes.at(-1)!
+    const parte = () => ({ id: PartID.ascending(), sessionID, messageID: paso.info.id })
+    const resultado = () => ComprobacionCambio.resumir(mensajes).estado
+    expect(resultado()).toBe("anterior")
+    paso.parts.unshift({ ...parte(), type: "step-start", snapshot: "inicio" })
+    expect(resultado()).toBe("anterior")
+    paso.parts.push({
+      ...parte(),
+      type: "step-finish",
+      snapshot: "fin",
+      reason: "stop",
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    })
+    // Un archivo ignorado, demasiado grande o externo puede faltar en ambos árboles.
+    expect(resultado()).toBe("anterior")
+    const inicial = mensajes[1]!
+    inicial.parts.push({ ...parte(), messageID: inicial.info.id, type: "patch", hash: "p", files: ["/p/otro.mjs"] })
+    expect(resultado()).toBe("anterior")
+    inicial.parts.push({ ...parte(), messageID: inicial.info.id, type: "patch", hash: "p", files: ["/p/tarifa.mjs"] })
+    expect(resultado()).toBe("suficiente")
+    paso.parts.push({ ...parte(), type: "patch", hash: "h", files: ["/p/c"] })
+    expect(resultado()).toBe("suficiente")
+    const intermedio = mensajes[2]!
+    intermedio.parts.push({
+      ...parte(),
+      messageID: intermedio.info.id,
+      type: "patch",
+      hash: "ignorar",
+      files: ["/p/.gitignore"],
+    })
+    expect(resultado()).toBe("anterior")
+    intermedio.parts.pop()
+    expect(resultado()).toBe("suficiente")
+    paso.parts.push({ ...parte(), type: "patch", hash: "h", files: ["/p/tarifa.mjs"] })
+    expect(resultado()).toBe("anterior")
+  })
+})
+
 describe("órdenes detrás de la comprobación", () => {
   const cambio: Hecho = {
     ...editar("tarifa.py"),
@@ -86,6 +206,38 @@ describe("órdenes detrás de la comprobación", () => {
   const BIEN = recorre("assert tarifa(a, b) == sum(a for _ in range(b)) // 3")
   const ESTADO = 'echo "exit=$?"'
   const correr = (orden_: string, salida: string, metadata = {}) => estado([cambio], [orden(orden_, metadata, salida)])
+
+  test("una reescritura en el mismo paso deja anterior el contraste del archivo editado", () => {
+    const verifica = orden(BIEN, {}, "todo bien\n")
+    const reescribe = orden("sed -i 's/3/4/' tarifa.py")
+    expect(estado([cambio, verifica, reescribe]).estado).toBe("anterior")
+    const marca = (estado: string) => ({ lazunox_vigencia_edicion: [{ id: "c10", indice: 0, estado }] })
+    const observada = orden("sed -i 's/3/4/' tarifa.py", marca("despues"))
+    expect(estado([cambio, observada, verifica]).estado).toBe("suficiente")
+    expect(estado([cambio, verifica, observada], [verifica]).estado).toBe("suficiente")
+    expect(estado([cambio, verifica, orden("sed -i 's/9/4/' tarifa.py", marca("igual"))]).estado).toBe("suficiente")
+    expect(estado([cambio, verifica, orden("node generar.mjs", marca("despues"))]).estado).toBe("anterior")
+    expect(estado([cambio, verifica, orden("node probar.mjs", marca("igual"))]).estado).toBe("suficiente")
+    expect(estado([cambio, verifica, orden("rm tarifa.py", marca("perdida"))]).estado).toBe("anterior")
+    expect(estado([cambio, verifica, { tool: "execute", input: {}, metadata: marca("despues") }]).estado).toBe(
+      "anterior",
+    )
+    expect(estado([cambio, verifica, orden("cat tarifa.py")]).estado).toBe("suficiente")
+    expect(estado([cambio, verifica, orden("sed -i 's/3/4/' copia/tarifa.py")]).estado).toBe("suficiente")
+  })
+
+  test("las rutas de escritura se resuelven con la carpeta y variables del comando", () => {
+    const verifica = orden(BIEN, {}, "todo bien\n")
+    expect(estado([cambio, verifica, orden("cd otra && cp nueva.py ../tarifa.py")]).estado).toBe("anterior")
+    expect(estado([cambio, verifica, orden('F=tarifa.py; echo 0 > "$F"')]).estado).toBe("anterior")
+    expect(estado([cambio, verifica, orden("cd otra && echo 0 > tarifa.py")]).estado).toBe("suficiente")
+  })
+
+  test("una salida con identificador ambiguo no acredita el comando", () => {
+    const ambigua = orden(BIEN, { lazunox_id_repetido: true }, "todo bien\n")
+    expect(estado([cambio, ambigua]).estado).not.toBe("suficiente")
+    expect(estado([cambio, ambigua], [orden(BIEN, {}, "todo bien\n")]).estado).toBe("suficiente")
+  })
 
   test("el estado impreso justo detrás basta, también con más órdenes", () => {
     expect(correr(BIEN + ESTADO, "todo bien\nexit=0\n").estado).toBe("suficiente")
@@ -100,6 +252,438 @@ describe("órdenes detrás de la comprobación", () => {
   ])("sigue sin verse si %s", (_, orden_, salida) =>
     expect(correr(orden_, salida)).toMatchObject({ estado: "insuficiente", motivo: "salida" }),
   )
+
+  // La orden acaba en 0 y la prueba está bien escrita, pero no corrió o su fallo se perdió.
+  test.each<[string, string]>([
+    ["una rama no tomada", `set -e\nif false; then\n${BIEN}fi`],
+    ["un bucle sin vueltas", `set -e\nfor x in; do\n${BIEN}done`],
+    ["una salida anterior", `[ -f nada ] || exit 0\n${BIEN}`],
+    ["otro programa en su lugar", `exec ls\n${BIEN}`],
+    ["una salida que lo cambia", `trap 'exit 0' EXIT\n${BIEN}`],
+    ["un set -e que no llegó a activarse", `[ -f nada ] && set -e\n${BIEN}echo fin`],
+    ["el segundo plano", BIEN.replace("<<'PY'", "<<'PY' &")],
+    ["un ! delante de su tubería", `! : | ${BIEN}`],
+  ])("no basta detrás de %s", (_, orden_) =>
+    expect(correr(orden_, "")).toMatchObject({ estado: "insuficiente", motivo: "salida" }),
+  )
+
+  test("un trap de limpieza o una guarda que sale con error no estorban", () => {
+    expect(correr(`trap 'rm -f a.tmp' EXIT\n[ -f tarifa.py ] || exit 1\n${BIEN}`, "").estado).toBe("suficiente")
+    expect(correr(`set -e\nif [ -f a ]; then echo a; fi\n${BIEN}echo fin`, "").estado).toBe("suficiente")
+  })
+
+  test("la redirección de salida puede ir delante o detrás del programa", () => {
+    expect(correr(`>a.log ${BIEN}`, "").estado).toBe("suficiente")
+    expect(correr(`1>> ./acumulado.txt ${BIEN}`, "").estado).toBe("suficiente")
+    expect(correr(BIEN.replace("<<'PY'", ">a.log <<'PY'"), "").estado).toBe("suficiente")
+  })
+
+  test("una redirección inicial no prueba que el programa se ejecutara con aserciones y estado visible", () => {
+    const prueba = `>a.log ${BIEN}`
+    for (const linea of [
+      `DATO=1 exit 0; ${prueba}`,
+      `DATO=1 exec true; ${prueba}`,
+      `true || ${prueba}`,
+      `${prueba}echo fin`,
+      prueba.replace("<<'PY'", "<<'PY' &"),
+      prueba.replace("python3", "python3 -O"),
+      `PYTHONOPTIMIZE=1 ${prueba}`,
+      `>$salida ${BIEN}`,
+      `>tarifa.py ${BIEN}`,
+    ])
+      expect(correr(linea, "").estado).not.toBe("suficiente")
+    expect(correr(prueba, "", { truncated: true }).estado).not.toBe("suficiente")
+    expect(correr(prueba, "AssertionError", { exit: 1 }).fallo).toBe(true)
+  })
+
+  test("una invocación cuyo guion ya no corresponde no acredita la escritura anterior aunque devuelva cero", () => {
+    for (const guionSinConfirmar of ["vacio", "distinto", "desconocido"]) {
+      const inicio = [[editar()], [escribir("revisar.mjs", RANGO)], [orden("sh preparar.sh")]]
+      const paso = orden("node revisar.mjs", { guionSinConfirmar })
+      expect(estado(...inicio, [orden("node revisar.mjs")]).estado).toBe("suficiente")
+      expect(estado(...inicio, [paso]).estado).not.toBe("suficiente")
+      expect(estado(...inicio, [paso], [escribir("revisar.mjs", RANGO)], [orden("node revisar.mjs")]).estado).toBe(
+        "suficiente",
+      )
+    }
+  })
+
+  test("el destino de la redirección no es el intérprete ni puede vaciar el guion de la prueba", () => {
+    const resultado = (linea: string) => estado([editar()], [escribir("revisar.mjs", RANGO)], [orden(linea)]).estado
+    expect(resultado(">a.log node revisar.mjs")).toBe("suficiente")
+    expect(resultado("node revisar.mjs >a.log")).toBe("suficiente")
+    expect(resultado(">a.log node revisar.mjs x () { pwd; }")).not.toBe("suficiente")
+    expect(resultado(">informes/node revisar.mjs")).not.toBe("suficiente")
+    expect(resultado(">revisar.mjs node revisar.mjs")).not.toBe("suficiente")
+    expect(resultado(">a.log node revisar.mjs >revisar.mjs")).not.toBe("suficiente")
+    expect(resultado(">a.log node revisar.mjs | cat")).not.toBe("suficiente")
+    expect(resultado(">a.log node revisar.mjs || true")).not.toBe("suficiente")
+    expect(resultado(">a.log node --test revisar.mjs")).not.toBe("suficiente")
+    expect(resultado(">a.log node --check revisar.mjs")).not.toBe("suficiente")
+  })
+
+  test.each([
+    "node revisar.mjs >revisar.mjs",
+    "node revisar.mjs 2>./REVISAR.MJS",
+    "node revisar.mjs >dist/otra.mjs",
+    "node revisar.mjs >otra.config.mjs",
+    ">casos.txt node revisar.mjs",
+    "node revisar.mjs >./casos.txt",
+    "node revisar.mjs >a.log 2>/p/casos.txt",
+    "node revisar.mjs >$archivo",
+    'node revisar.mjs >"casos.txt"',
+  ])("la redirección no puede vaciar un guion o sus datos: %s", (linea) => {
+    expect(
+      estado([editar()], [escribir("casos.txt", "1")], [escribir("revisar.mjs", RANGO)], [orden(linea)]).estado,
+    ).not.toBe("suficiente")
+  })
+
+  describe("escrituras previas de la shell", () => {
+    const archivo = escribir("revisar.mjs", RANGO)
+    const prueba = orden("node revisar.mjs")
+    const datos = escribir("casos.txt", "1,2")
+    const lee = escribir(
+      "revisar.mjs",
+      'import { readFileSync } from "node:fs"\n' +
+        RANGO.replace("let i = 0; i < 99; i++", 'const i of readFileSync("casos.txt", "utf8").split(",")'),
+    )
+
+    test.each([
+      ": >revisar.mjs",
+      ': >"./REVISAR.MJS"',
+      "cp /dev/null revisar.mjs",
+      "/bin/cp -f /dev/null '/p/revisar.mjs'",
+      "mv vacio revisar.mjs",
+      "truncate -s 0 revisar.mjs",
+      "printf '' | tee revisar.mjs",
+      "cd sub && : >../revisar.mjs && cd ..",
+      ": >tarifa.mjs",
+    ])("una prueba vaciada o sustituida no acredita, ni en otra orden, tras %s", (antes) => {
+      expect(estado([editar()], [archivo], [orden(antes + "; node revisar.mjs")]).estado).not.toBe("suficiente")
+      expect(estado([editar()], [archivo], [orden(antes)], [prueba]).estado).not.toBe("suficiente")
+    })
+
+    test.each([": >casos.txt", "cp /dev/null ./casos.txt", "echo 0 2>'/p/casos.txt'"])(
+      "se comprueban los datos que lee el guion tras %s",
+      (antes) => {
+        expect(estado([editar()], [datos], [lee], [orden(antes + "; node revisar.mjs")]).estado).not.toBe("suficiente")
+        expect(estado([editar()], [datos], [lee], [orden(antes)], [prueba]).estado).not.toBe("suficiente")
+        expect(estado([editar()], [datos], [archivo], [orden(antes)], [prueba]).estado).toBe("suficiente")
+      },
+    )
+
+    test.each([
+      "cp revisar.mjs copia.mjs",
+      "cat revisar.mjs >copia.mjs",
+      "echo '>revisar.mjs'",
+      "printf '%s' 'cp /dev/null revisar.mjs'",
+      ": >sub/revisar.mjs",
+      "cd sub && : >revisar.mjs && cd ..",
+      "cat copia.txt 2>/dev/null",
+    ])("un nombre parecido, una lectura o un destino ajeno no estorban tras %s", (antes) => {
+      expect(estado([editar()], [archivo], [orden(antes + "; node revisar.mjs")]).estado).toBe("suficiente")
+      expect(estado([editar()], [archivo], [orden(antes)], [prueba]).estado).toBe("suficiente")
+    })
+
+    test.each([
+      ": >|revisar.mjs",
+      ": >&revisar.mjs",
+      'f=revisar.mjs; : >"$f"',
+      ': >"$PWD/revisar.mjs"',
+      ": >rev*.mjs",
+      ": >{revisar,otra}.mjs",
+      "cp vacio/revisar.mjs .",
+      "cp -f vacio/* ./",
+      "mv vacio/revisar.mjs /p/",
+      "nice cp /dev/null revisar.mjs",
+      "(: >revisar.mjs)",
+      "{ : >revisar.mjs; }",
+      "for f in revisar.mjs; do : >$f; done",
+      "f=salida.txt; for f in revisar.mjs; do : >$f; done",
+      "sh -c ': >revisar.mjs'",
+      "eval ': >revisar.mjs'",
+      "dd if=/dev/null of=revisar.mjs",
+      "python3 -c \"open('revisar.mjs','w').close()\"",
+      "node -e \"require('fs').writeFileSync('revisar.mjs','')\"",
+      "sed -Ei '' d revisar.mjs",
+      "perl -pi -e '$_=\"\"' revisar.mjs",
+      "ln -sf /dev/null revisar.mjs",
+      "find . -name revisar.mjs -exec cp /dev/null {} \\;",
+      "echo revisar.mjs | xargs cp /dev/null",
+      'cd "$PWD" && : >revisar.mjs',
+      "pushd sub >/dev/null && : >../revisar.mjs; popd >/dev/null",
+      "git restore -- tarifa.mjs",
+      "git stash",
+    ])("un destino indirecto puede sustituir la versión guardada con %s", (antes) => {
+      expect(estado([editar()], [archivo], [orden(antes + "; node revisar.mjs")]).estado).not.toBe("suficiente")
+      expect(estado([editar()], [archivo], [orden(antes)], [prueba]).estado).not.toBe("suficiente")
+    })
+
+    test.each([
+      "cp revisar.mjs copias/",
+      "cp fixtures/otras.mjs .",
+      "nice cp revisar.mjs copia.mjs",
+      "sh -c 'cat revisar.mjs > copia.mjs'",
+      "sed -n 1,3p revisar.mjs",
+      "find . -name revisar.mjs -exec cat {} \\;",
+      "rm -f resultados/*.txt",
+      "git checkout -- otras.mjs",
+      "python3 -c \"print(open('revisar.mjs').read())\"",
+      "node -e \"require('fs').readFileSync('revisar.mjs')\"",
+      ": >rev*.log",
+      "f=salida.log; : >$f",
+      "cat >>revisar.mjs <<'FIN'\n// detalle\nFIN\n",
+    ])("un archivo distinto o una lectura sigue sin interferir con %s", (antes) => {
+      expect(estado([editar()], [archivo], [orden(antes)], [prueba]).estado).toBe("suficiente")
+    })
+
+    describe("referencia del producto tras una orden de alcance incierto", () => {
+      test.each([
+        "echo inicio >$LOG",
+        'echo inicio >"$LOG"',
+        "tmp=$(mktemp); echo x >$tmp",
+        "git stash && git stash pop",
+        "git stash -u; git stash pop",
+        "for f in *.log; do rm $f; done",
+        "ls *.bak | xargs rm",
+      ])("la primera edición posterior permite comprobar el cambio tras %s", (texto) => {
+        const antes = orden(texto)
+        expect(estado([antes], [editar()], [archivo], [prueba]).estado).toBe("suficiente")
+        expect(estado([antes], [editar()], [orden(contraste())]).estado).toBe("suficiente")
+        expect(estado([antes], [editar()], [archivo], [editar()], [prueba]).estado).toBe("suficiente")
+        expect(estado([editar()], [archivo], [antes], [prueba]).estado).not.toBe("suficiente")
+        expect(estado([editar()], [antes], [editar()], [archivo], [prueba]).estado).not.toBe("suficiente")
+        expect(estado([archivo], [antes], [editar()], [prueba]).estado).not.toBe("suficiente")
+      })
+
+      test("una escritura dirigida al producto o a datos previos no desaparece con una edición parcial", () => {
+        for (const texto of [
+          ": >tarifa.mjs",
+          "p=tarifa.mjs; : >$p",
+          ": >tar*.mjs",
+          "git restore -- tarifa.mjs",
+          "git stash push -- tarifa.mjs",
+          "ls *.bak | xargs rm tarifa.mjs",
+        ])
+          expect(estado([orden(texto)], [editar()], [archivo], [prueba]).estado).not.toBe("suficiente")
+        expect(estado([datos], [orden("echo x >$LOG")], [editar()], [lee], [prueba]).estado).not.toBe("suficiente")
+      })
+
+      test("una importación nativa no es un dato pero leer el mismo nombre sí", () => {
+        const antes = orden("git stash && git stash pop")
+        const nativo = 'import assert from "node:assert/strict"\n' + RANGO
+        expect(estado([antes], [editar()], [escribir("revisar.mjs", nativo)], [prueba]).estado).toBe("suficiente")
+        const lectura = nativo + 'readFileSync("node:assert/strict")\n'
+        expect(estado([antes], [editar()], [escribir("revisar.mjs", lectura)], [prueba]).estado).not.toBe("suficiente")
+      })
+
+      test("la orden debe terminar antes de empezar la edición", () => {
+        const mensajes = historia([orden("echo x >$LOG")], [editar()], [archivo], [prueba])
+        const inicial = mensajes[1]!.parts[0]!
+        const cambio = mensajes[2]!.parts[0]!
+        if (
+          inicial.type !== "tool" ||
+          inicial.state.status !== "completed" ||
+          cambio.type !== "tool" ||
+          cambio.state.status !== "completed"
+        )
+          throw new Error("faltan las herramientas")
+        inicial.state.time.end = cambio.state.time.start + 1
+        expect(ComprobacionCambio.resumir(mensajes).estado).not.toBe("suficiente")
+      })
+    })
+
+    test.each([
+      "cp -r vacio/. .",
+      "cp -R vacio/ .",
+      "cp -Rf vacio/ ./",
+      "cp -a vacio/. /p",
+      "cp --recursive vacio/ /p/",
+      "rsync -a vacio/ .",
+      "rsync -r vacio/. .",
+      "rsync --archive --delete vacio/ .",
+    ])("una copia recursiva puede vaciar un guion dentro del destino con %s", (antes) => {
+      expect(estado([editar()], [archivo], [orden(antes)], [prueba]).estado).not.toBe("suficiente")
+      expect(estado([editar()], [archivo], [orden(antes + "; node revisar.mjs")]).estado).not.toBe("suficiente")
+      const anidado = escribir("test/uno/tarifa.test.js", RANGO.replace("./", "../../"))
+      expect(estado([editar()], [anidado], [orden("npm test")]).estado).toBe("suficiente")
+      expect(estado([editar()], [anidado], [orden(antes)], [orden("npm test")]).estado).not.toBe("suficiente")
+    })
+
+    test.each(["cp -r vacio/. respaldo/", "cp -R fotos .", "rsync -a vacio/ dist/", "rsync -r fotos ."])(
+      "la copia recursiva fuera de la prueba no la invalida con %s",
+      (antes) => {
+        expect(estado([editar()], [archivo], [orden(antes)], [prueba]).estado).toBe("suficiente")
+      },
+    )
+
+    test("limpiar una salida del guion no equivale a vaciar una entrada", () => {
+      const salida = escribir("revisar.mjs", RANGO + 'writeFileSync("resultado.txt", "ok")\n')
+      expect(estado([editar()], [salida], [orden("rm -f resultado.txt; node revisar.mjs")]).estado).toBe("suficiente")
+      expect(estado([editar()], [salida], [orden("rm -f resultado.txt")], [prueba]).estado).toBe("suficiente")
+      expect(estado([editar()], [lee], [orden("rm -f casos.txt")], [prueba]).estado).not.toBe("suficiente")
+      expect(
+        estado([editar()], [archivo], [orden("cat >>revisar.mjs <<'FIN'\nfunction fallo() {}\nFIN\n")], [prueba])
+          .estado,
+      ).not.toBe("suficiente")
+    })
+
+    test("una copia de contenido desconocido y una sola fila no demuestran el barrido", () => {
+      for (const antes of ["cp fixtures/casos.txt casos.txt", "printf '1,3,1\\n' >casos.txt"])
+        expect(estado([editar()], [lee], [orden(antes + " && node revisar.mjs")]).estado).not.toBe("suficiente")
+    })
+
+    test("una escritura completa posterior recupera el contenido y una prueba nueva sigue siendo independiente", () => {
+      const vacia = orden(": >revisar.mjs")
+      expect(estado([editar()], [vacia], [archivo], [prueba]).estado).toBe("suficiente")
+      expect(estado([editar()], [archivo], [vacia], [archivo], [prueba]).estado).toBe("suficiente")
+      expect(estado([editar()], [archivo], [vacia], [prueba], [orden(contraste())]).estado).toBe("suficiente")
+      expect(estado([editar()], [archivo], [prueba], [vacia]).estado).toBe("suficiente")
+      expect(estado([editar()], [datos], [lee], [orden(": >casos.txt")], [datos], [prueba]).estado).toBe("suficiente")
+    })
+
+    test("solo vale el último contenido del guion creado en la misma orden", () => {
+      const crea = `cat > ver.mjs <<'FIN'\n${RANGO}FIN\n`
+      expect(estado([editar()], [orden(crea + ": >ver.mjs; node ver.mjs")]).estado).not.toBe("suficiente")
+      expect(estado([editar()], [orden(crea + ": >otro.mjs; node ver.mjs")]).estado).toBe("suficiente")
+    })
+
+    test("datos indicados como argumento y escritura en otro directorio de trabajo", () => {
+      const antes = orden(": >casos.txt")
+      const conDatos = orden("node revisar.mjs casos.txt")
+      const fuera = { ...antes, input: { ...antes.input, workdir: "/otra" } }
+      expect(estado([editar()], [archivo], [datos], [antes], [conDatos]).estado).not.toBe("suficiente")
+      expect(estado([editar()], [archivo], [datos], [fuera], [conDatos]).estado).toBe("suficiente")
+    })
+
+    test("una instantánea de la shell no certifica el contenido anterior del verificador", () => {
+      const ruta = "/p/revisar.test.mjs"
+      const mensajes = historia(
+        [editar()],
+        [escribir("revisar.test.mjs", RANGO)],
+        [orden(": >revisar.test.mjs; node revisar.test.mjs")],
+      )
+      const paso = mensajes.at(-1)!
+      paso.parts.push({
+        type: "patch",
+        id: PartID.ascending(),
+        sessionID,
+        messageID: paso.info.id,
+        hash: "h",
+        files: [ruta],
+      })
+      const parche = "@@ -1,2 +0,0 @@\n-" + RANGO.trimEnd().replaceAll("\n", "\n-") + "\n"
+      const parches = new Map([[ComprobacionCambio.clave(paso.info.id, ruta), parche]])
+      expect(ComprobacionCambio.resumir(mensajes, parches).estado).not.toBe("suficiente")
+    })
+
+    test("un fallo previo no queda resuelto con el guion vacío", () => {
+      const fallo = orden("node revisar.mjs", { exit: 1 }, "AssertionError")
+      expect(estado([editar()], [archivo], [fallo], [editar()], [orden(": >revisar.mjs")], [prueba]).fallo).toBe(true)
+    })
+
+    test("el corredor no puede dar por ejecutado lo que se sustituyó", () => {
+      const nueva = escribir("test/tarifa.test.js", RANGO.replace("./", "../"))
+      expect(estado([editar()], [nueva], [orden(": >test/tarifa.test.js")], [orden("npm test")]).estado).not.toBe(
+        "suficiente",
+      )
+    })
+  })
+
+  describe("destinos literales de salida", () => {
+    const resultado = (linea: string, codigo = RANGO) =>
+      estado([editar()], [escribir("casos.txt", "1")], [escribir("revisar.mjs", codigo)], [orden(linea)]).estado
+
+    test.each(['>"a.log"', "> 'sal ida.log'", '> "año 1.log"', ">año.txt", ">a,b.log", '2>>"errores.log"'])(
+      "un nombre literal e independiente puede ir a ambos lados del programa %s",
+      (salida) => {
+        expect(resultado("node revisar.mjs " + salida)).toBe("suficiente")
+        expect(resultado(salida + " node revisar.mjs")).toBe("suficiente")
+      },
+    )
+
+    test.each([
+      '>"./CASOS.TXT"',
+      '>"/p/casos.txt"',
+      "2>'revisar.mjs'",
+      '>"otro archivo.mjs"',
+      '>"a.log" 2>"casos.txt"',
+      '>"casos."txt',
+      '>"$salida"',
+      '>a"$x".log',
+      '>"$(pwd)/casos.txt"',
+      ">~/salida.log",
+      '>"casos\\.txt"',
+      '>".."/casos.txt',
+    ])("se conserva la cautela ante un destino peligroso o dinámico %s", (salida) => {
+      expect(resultado("node revisar.mjs " + salida)).not.toBe("suficiente")
+      expect(resultado(salida + " node revisar.mjs")).not.toBe("suficiente")
+    })
+
+    test("una salida entre comillas no puede vaciar datos nombrados que ya existían", () => {
+      const lee = 'const casos = readFileSync("sin cambios.txt", "utf8")\n' + RANGO
+      expect(resultado('node revisar.mjs >"sin cambios.txt"', lee)).not.toBe("suficiente")
+      expect(resultado('node revisar.mjs >"otros datos.txt"', lee)).toBe("suficiente")
+    })
+
+    test("un destino entre comillas no puede reemplazar un dato pasado como argumento", () => {
+      expect(resultado('node revisar.mjs entrada.txt >"entrada.txt"')).not.toBe("suficiente")
+      expect(resultado('node revisar.mjs "mi archivo.txt" >"mi archivo.txt"')).not.toBe("suficiente")
+      expect(resultado('>"entrada.txt" node revisar.mjs entrada.txt')).not.toBe("suficiente")
+      expect(resultado('node revisar.mjs datos.txt > "salida.log"')).toBe("suficiente")
+    })
+
+    test("un destino literal no puede ocultar una sustitución con otra escritura", () => {
+      expect(resultado('node revisar.mjs "$(: >casos.txt)" >"a.log"')).not.toBe("suficiente")
+    })
+
+    test("las comillas no cambian el descriptor de la salida visible", () => {
+      const decision = editar("tarifa.mjs", "tarifa", "a > b ? a : b")
+      const ejecutar = (linea: string) => estado([decision], [orden(linea, {}, "4")]).estado
+      expect(ejecutar('node tarifa.mjs 2>"mi error.log"')).toBe("suficiente")
+      expect(ejecutar('node tarifa.mjs >"mi salida.log" && echo 4')).not.toBe("suficiente")
+      expect(ejecutar('node tarifa.mjs dato2>"mi salida.log" && echo 4')).not.toBe("suficiente")
+    })
+  })
+
+  test("la redirección se comprueba en la cabecera completa y no en las comparaciones", () => {
+    const revisar = (destino: string) =>
+      estado([cambio], [escribir("casos.txt", "1")], [orden(BIEN.replace("<<'PY'", "<<'PY' >" + destino))]).estado
+    expect(revisar("casos.txt")).not.toBe("suficiente")
+    expect(revisar("salida.log")).toBe("suficiente")
+    expect(correr(BIEN.replace("assert tarifa", "assert a > -1 and tarifa"), "").estado).toBe("suficiente")
+  })
+
+  test.each(["2>/dev/null", "2>err.log", "2>> err.log", "2>&1"])(
+    "redirigir solo errores mantiene la salida visible: %s",
+    (sufijo) => {
+      const decision = editar("tarifa.mjs", "tarifa", "a > b ? a : b")
+      const evaluar = (linea: string) => estado([decision], [orden(linea, {}, "4")]).estado
+      expect(evaluar("node tarifa.mjs " + sufijo)).toBe("suficiente")
+      expect(evaluar("node tarifa.mjs >salida.log " + sufijo)).not.toBe("suficiente")
+      expect(evaluar("node tarifa.mjs " + sufijo + " >salida.log")).not.toBe("suficiente")
+    },
+  )
+
+  test("el descriptor de errores tiene que estar separado y no puede vaciar el guion", () => {
+    const decision = editar("tarifa.mjs", "tarifa", "a > b ? a : b")
+    const evaluar = (linea: string) => estado([decision], [orden(linea, {}, "4")]).estado
+    expect(evaluar("2>err.log node tarifa.mjs")).toBe("suficiente")
+    expect(evaluar("node tarifa.mjs caso2>salida.log")).not.toBe("suficiente")
+    expect(evaluar("node tarifa.mjs 2>tarifa.mjs")).not.toBe("suficiente")
+    expect(evaluar("node tarifa.mjs 2>err.log 1>&2")).not.toBe("suficiente")
+  })
+
+  test("la salida de otra orden no prueba que la decisión redirigida llegara a ejecutarse", () => {
+    const decision = editar("tarifa.mjs", "tarifa", "a > b ? a : b")
+    for (const linea of [
+      "echo hecho; true || >a.log node tarifa.mjs",
+      ">a.log node tarifa.mjs && echo hecho",
+      "node tarifa.mjs >a.log && echo hecho",
+    ]) {
+      expect(estado([decision], [orden(linea, {}, "hecho")]).estado).not.toBe("suficiente")
+    }
+  })
 
   test("sigue sin verse si la salida está recortada", () =>
     expect(correr(BIEN + ESTADO, "todo bien\nexit=0\n", { truncated: true }).motivo).toBe("salida"))
@@ -224,6 +808,16 @@ describe("qué acredita un cambio", () => {
     ["import { equal as igual } from 'node:assert'", "{ const igual = console.log; igual(tarifa(i, 3), i) }"],
   ])("no acredita una comparación no exigida · %s · %s", (importa, cuerpo) => {
     expect(conImportacion(importa, cuerpo)).toMatchObject({ estado: "insuficiente", motivo: "contraste" })
+  })
+
+  test("una decisión nueva junto a un cálculo reeditado mantiene los criterios del cálculo", () => {
+    const decision = editar("valida.mjs", "valida", "a > b")
+    const primero = [editar()]
+    const prueba = [orden(contraste())]
+    const mixto = estado(primero, prueba, [editar(), decision])
+    expect(mixto).toMatchObject({ estado: "anterior", primeraPrueba: "calculo" })
+    expect(ComprobacionCambio.nota(mixto, new Set(["antes"]))?.texto).toContain("crúzalas en el mismo recorrido")
+    expect(estado(primero, prueba, [decision])).toMatchObject({ estado: "anterior", primeraPrueba: "decision" })
   })
 
   test("un contraste posterior; no uno anterior", () => {
@@ -994,5 +1588,216 @@ describe("un archivo que compara algo y cuya última lógica nadie pudo ejecutar
     const bien = estado(...probado)
     expect(ComprobacionCambio.alLeer(r, bien)).toBe(bien)
     expect(ComprobacionCambio.alLeer(r, { ...bien, estado: "ninguna" })).toBe(r)
+  })
+})
+
+describe("un verificador nuevo que calcula el valor esperado en una función con guarda", () => {
+  const cambio: Hecho = {
+    ...editar("tarifa.py"),
+    metadata: { diff: "@@ -1,2 +1,2 @@\n def tarifa(a, b):\n-    return a\n+    return a * b // 3\n" },
+  }
+  const nuevo = (archivo: string, codigo: string): Hecho => ({
+    ...escribir(archivo, codigo),
+    metadata: { exists: false },
+  })
+  const VARIABLE = "    total = sum(a for _ in range(b)) // 3\n    return total\n"
+  const DIRECTO = "    return sum(a for _ in range(b)) // 3\n"
+  const AYUDANTE = (retorno: string) => `def esperado(a, b):\n    assert b > 0\n${retorno}`
+  const RECORRE = (nombre: string, compara = "assert tarifa(a, b) == esperado(a, b)") =>
+    `def ${nombre}():\n    for a in range(60):\n        for b in range(1, 20):\n            ${compara}\n`
+  const IMPORTA = "from tarifa import tarifa\n"
+  const PRUEBA = IMPORTA + AYUDANTE(VARIABLE) + RECORRE("test_tarifa")
+  const GUION = IMPORTA + AYUDANTE(VARIABLE) + RECORRE("revisar") + 'if __name__ == "__main__":\n    revisar()\n'
+  const PYTEST = "python3 -m pytest -q revisar.py"
+  const probar = (codigo: string, ...ordenes: Hecho[]) =>
+    estado([cambio], [nuevo("revisar.py", codigo)], ...ordenes.map((o) => [o]))
+  const pasa = (command = PYTEST) => orden(command, {}, "1 passed in 0.01s")
+  /** El archivo sigue contando como lógica sin comprobar y se pide comprobarla. */
+  const avisa = (r: ComprobacionCambio.Resultado) => avisaDe(r, "revisar.py")
+  const avisaDe = (r: ComprobacionCambio.Resultado, archivo: string) => {
+    expect(r.estado).not.toBe("suficiente")
+    expect(r.archivos).toContain(archivo)
+    expect(ComprobacionCambio.siguiente(r, new Set())).not.toBeUndefined()
+  }
+
+  test("ambos retornos valen con pytest, con una llamada al final y con el nombre de siempre", () => {
+    for (const retorno of [VARIABLE, DIRECTO]) {
+      const prueba = PRUEBA.replace(VARIABLE, retorno)
+      const guion = GUION.replace(VARIABLE, retorno)
+      const suelta = guion.replace('if __name__ == "__main__":\n    revisar()', 'revisar()\nprint("bien")')
+      const casos = [
+        [prueba, pasa()],
+        [prueba, pasa(`cd /p && ${PYTEST} --tb=short 2>&1`)],
+        [guion, orden("python3 revisar.py")],
+        [suelta, orden("python3 revisar.py", {}, "bien")],
+      ] as const
+      for (const [codigo, corre] of casos)
+        expect(probar(codigo, corre)).toMatchObject({ estado: "suficiente", archivos: ["tarifa.py"] })
+      expect(estado([cambio], [nuevo("test_tarifa.py", prueba)], [pasa("pytest -q test_tarifa.py")]).estado).toBe(
+        "suficiente",
+      )
+    }
+  })
+
+  test("escrituras previas de la shell sobre el auxiliar de Python mantienen el aviso", () => {
+    avisa(probar(GUION, orden(": >revisar.py; python3 revisar.py")))
+    avisa(probar(GUION, orden("cp /dev/null revisar.py"), orden("python3 revisar.py")))
+    expect(probar(GUION, orden("cp revisar.py copia.py"), orden("python3 revisar.py")).estado).toBe("suficiente")
+  })
+
+  test("también si guarda los dos valores o recorre una lista de casos", () => {
+    const guardados = PRUEBA.replace(
+      "assert tarifa(a, b) == esperado(a, b)",
+      'visto = tarifa(a, b)\n            debido = esperado(a, b)\n            assert visto == debido, (a, b, "difiere")',
+    )
+    const lista = `${IMPORTA}CASOS = [(1, 2), (5, 3), (7, 4), (9, 1), (10, 7), (11, 5), (20, 3), (33, 2), (41, 8)]\n${AYUDANTE(VARIABLE)}def test_tarifa():\n    for a, b in CASOS:\n        assert tarifa(a, b) == esperado(a, b)\n`
+    for (const codigo of [guardados, lista]) expect(probar(codigo, pasa()).archivos).toEqual(["tarifa.py"])
+  })
+
+  test("un fallo anterior del mismo verificador se resuelve al corregir y repetir", () => {
+    const falla = orden(PYTEST, { exit: 1 }, "E   AssertionError: assert 1 == 2\n1 failed")
+    const alta = nuevo("revisar.py", PRUEBA)
+    expect(estado([cambio], [alta], [falla], [cambio], [pasa()])).toMatchObject({ estado: "suficiente", fallo: false })
+    expect(estado([cambio], [alta], [pasa()], [cambio]).estado).toBe("anterior")
+    expect(estado([cambio], [alta], [pasa()], [cambio], [falla]).fallo).toBe(true)
+  })
+
+  test("sin una ejecución que alcance la comparación se conserva el aviso", () => {
+    // Definir la función no la ejecuta.
+    avisa(probar(PRUEBA, orden("python3 revisar.py")))
+    avisa(probar(PRUEBA, orden("python3 revisar.py", {}, "1 passed")))
+    // pytest no recoge «revisar» ni entra en el bloque principal.
+    avisa(probar(GUION, pasa()))
+    // Una de las dos comparaciones no corre.
+    avisa(probar(PRUEBA + RECORRE("otra"), pasa()))
+    // Nunca ejecutado, o solo antes de escribirlo.
+    avisa(probar(PRUEBA))
+    avisa(estado([cambio], [pasa()], [nuevo("revisar.py", PRUEBA)]))
+    // pytest sin la ruta no lo recoge por su nombre.
+    avisa(probar(PRUEBA, pasa("python3 -m pytest -q")))
+  })
+
+  test("si falla, o su fallo no se vería, se conserva el aviso", () => {
+    avisa(probar(PRUEBA, orden(PYTEST, { exit: 1 }, "E   AssertionError\n1 failed")))
+    for (const o of [
+      `${PYTEST} || true`,
+      `${PYTEST}; echo listo`,
+      `${PYTEST} | tail -3`,
+      `python3 -O -m pytest -q revisar.py`,
+      `PYTEST_ADDOPTS=--co ${PYTEST}`,
+      `${PYTEST} --co`,
+      `${PYTEST} -k otra`,
+      `${PYTEST}::test_otra`,
+    ])
+      avisa(probar(PRUEBA, pasa(o)))
+    avisa(probar(PRUEBA, orden(PYTEST, {}, "1 skipped in 0.01s")))
+    avisa(probar(PRUEBA, orden(PYTEST, { truncated: true }, "1 passed")))
+  })
+
+  test("una comparación irrelevante no acredita el archivo", () => {
+    for (const compara of [
+      "assert esperado(a, b) == esperado(a, b)",
+      "assert tarifa(a, b) == tarifa(a, b)",
+      "assert esperado(a, b) == sum(a for _ in range(b)) // 3",
+      "assert tarifa(a, b) is not None",
+      "assert (tarifa(a, b) == esperado(a, b), 'nunca falla')",
+      "assert tarifa(a, b) == esperado(a, b) or True",
+      "assert tarifa(a, b) == esperado(a, 3)",
+      "assert tarifa(a, b) == esperado(a, b) + 0 * tarifa(a, b)",
+      "visto = tarifa(a, b)\n            assert visto == visto",
+      "if a > 100: assert tarifa(a, b) == esperado(a, b)",
+    ])
+      avisa(probar(IMPORTA + AYUDANTE(VARIABLE) + RECORRE("test_tarifa", compara), pasa()))
+    avisa(probar(PRUEBA.replace("range(60)", "range(0)"), pasa()))
+    avisa(probar(PRUEBA.replace("    for a in", "    return\n    for a in"), pasa()))
+  })
+
+  test("el valor esperado no puede salir del producto ni sustituirlo", () => {
+    avisa(probar(PRUEBA.replace("sum(a for _ in range(b)) // 3", "tarifa(a, b) * 1"), pasa()))
+    avisa(probar(PRUEBA.replace(IMPORTA, `${IMPORTA}from copia import tarifa\n`), pasa()))
+    avisa(probar(PRUEBA.replace(IMPORTA, `${IMPORTA}def tarifa(a, b):\n    return a * b // 3\n`), pasa()))
+    avisa(probar(PRUEBA.replace("    assert b > 0", "    assert b > 0\n    exit(0)"), pasa()))
+    avisa(
+      probar(
+        PRUEBA.replace(IMPORTA, `${IMPORTA}import os.path\n`).replace("total = ", "os._exit(0)\n    total = "),
+        pasa(),
+      ),
+    )
+  })
+
+  test("repetir el cálculo del producto no vale con ningún nombre de archivo", () => {
+    const con = (cuenta: string) => PRUEBA.replace("sum(a for _ in range(b)) // 3", cuenta)
+    for (const cuenta of ["a * b // 3", "b * a // 3", "(a * b) // 3", "a*b//3"]) {
+      const revisar = probar(con(cuenta), pasa())
+      avisa(revisar)
+      const otra = estado([cambio], [nuevo("test_tarifa.py", con(cuenta))], [pasa("pytest -q test_tarifa.py")])
+      expect(otra).toMatchObject({ estado: "insuficiente", motivo: "copia" })
+      expect(ComprobacionCambio.siguiente(otra, new Set())).toBe("pedir")
+    }
+    // También repartida en variables, con otra división o escrita al comparar.
+    avisa(probar(con("a * b\n    total = total // 3"), pasa()))
+    avisa(probar(con("int(a * b / 3)"), pasa()))
+    const partida = estado(
+      [cambio],
+      [nuevo("test_tarifa.py", con("a * b\n    total = total // 3"))],
+      [pasa("pytest -q test_tarifa.py")],
+    )
+    expect(partida).toMatchObject({ estado: "insuficiente", motivo: "copia" })
+    // La suma independiente vale con los dos nombres.
+    expect(probar(PRUEBA, pasa())).toMatchObject({ estado: "suficiente", archivos: ["tarifa.py"] })
+    expect(estado([cambio], [nuevo("test_tarifa.py", PRUEBA)], [pasa("pytest -q test_tarifa.py")])).toMatchObject({
+      estado: "suficiente",
+      archivos: ["tarifa.py"],
+    })
+  })
+
+  test("otra lógica en el archivo, o usarlo desde fuera, conserva el aviso", () => {
+    avisa(probar(`${PRUEBA}def rebaja(a, b):\n    assert b > 0\n    neto = a * b // 7\n    return neto\n`, pasa()))
+    avisa(probar(`${PRUEBA}class Cobro:\n    pass\n`, pasa()))
+    const alta = nuevo("revisar.py", PRUEBA)
+    const usa = nuevo("cobro.py", "from revisar import esperado\ndef cobro(a, b):\n    return esperado(a, b) * 2\n")
+    avisa(estado([cambio], [alta], [usa], [pasa()]))
+    avisa(probar(PRUEBA, pasa(), orden('python3 -c "from revisar import esperado; print(esperado(3, 4))"', {}, "4")))
+    // Si ya existía, no se sabe quién lo usa.
+    avisa(estado([cambio], [{ ...alta, metadata: { exists: true } }], [pasa()]))
+    avisa(estado([cambio], [nuevo("conftest.py", "collect_ignore = []\n")], [alta], [pasa()]))
+  })
+
+  test("un producto nuevo con guarda y retorno de una variable sigue pendiente", () => {
+    const cotizador = nuevo(
+      "cotizador.py",
+      `${IMPORTA}def cotizar(a, b):\n    assert b > 0\n    total = tarifa(a, b) * 2 // 5\n    return total\n`,
+    )
+    const r = estado([cambio], [nuevo("revisar.py", PRUEBA)], [cotizador], [pasa()], [orden("python3 cotizador.py")])
+    expect(r.estado).not.toBe("suficiente")
+    expect(r.archivos).toContain("cotizador.py")
+    expect(r.archivos).not.toContain("revisar.py")
+  })
+
+  describe("en JavaScript, auxiliares privados y exportados", () => {
+    const REDUCE = "Array(b).fill(a).reduce((x, y) => x + y, 0) / 3"
+    const SUMA = "function suma(a, b) {\n  let s = 0\n  for (let i = 0; i < b; i++) s += a\n  return s\n}\n"
+    const con = (exporta: string, cuenta: string, aparte = "") =>
+      estado(
+        [editar()],
+        [
+          nuevo(
+            "revisar.mjs",
+            `import assert from 'node:assert/strict'\nimport { tarifa } from './tarifa.mjs'\n${exporta}function esperado(a, b) {\n  assert.ok(b > 0)\n  const total = ${cuenta}\n  return total\n}\n${aparte}for (let a = 0; a < 60; a++) for (let b = 1; b < 20; b++) assert.equal(tarifa(a, b), esperado(a, b))\n`,
+          ),
+        ],
+        [orden("node revisar.mjs")],
+      )
+
+    test("un auxiliar privado vale de las dos formas", () => {
+      for (const r of [con("", REDUCE), con("", "suma(a, b) / 3", SUMA)])
+        expect(r).toMatchObject({ estado: "suficiente", archivos: ["tarifa.mjs"] })
+    })
+
+    test("exportado y con una llamada, conserva el aviso", () =>
+      avisaDe(con("export ", "suma(a, b) / 3", SUMA), "revisar.mjs"))
+
+    test("exportado y con una flecha en la llamada, conserva el aviso del cálculo exterior", () =>
+      avisaDe(con("export ", REDUCE), "revisar.mjs"))
   })
 })

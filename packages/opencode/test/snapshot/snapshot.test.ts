@@ -224,6 +224,29 @@ it.instance(
 )
 
 it.instance(
+  "the size limit applies only to new files in a mixed snapshot",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const large = new Uint8Array(2 * 1024 * 1024 + 1)
+      yield* write(`${tmp.path}/a.txt`, large)
+      yield* rm(`${tmp.path}/b.txt`)
+      yield* write(`${tmp.path}/large.bin`, large)
+      yield* write(`${tmp.path}/small.txt`, "new")
+      const after = yield* snapshot.capturar()
+      expect(after.completa).toBe(true)
+      const patch = yield* snapshot.patchHasta(before, after)
+      expect(patch.files.toSorted()).toEqual(["a.txt", "b.txt", "small.txt"].map((name) => fwd(tmp.path, name)))
+      yield* snapshot.revert([patch])
+      expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
+      expect(yield* readText(`${tmp.path}/b.txt`)).toBe(tmp.extra.bContent)
+      expect(yield* exists(`${tmp.path}/small.txt`)).toBe(false)
+      expect(yield* exists(`${tmp.path}/large.bin`)).toBe(true)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
   "nested directory revert",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {

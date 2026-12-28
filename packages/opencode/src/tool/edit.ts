@@ -1,3 +1,4 @@
+import { EstadoGuion } from "./shell/estado-guion"
 // the approaches in this edit tool are sourced from
 // https://github.com/cline/cline/blob/main/evals/diff-edits/diff-apply/diff-06-23-25.ts
 // https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/editCorrector.ts
@@ -114,6 +115,7 @@ export const EditTool = Tool.define(
           let contentOld = ""
           let unicodeTolerant = false
           let contentNew = ""
+          let selloGuion: string | undefined
           const filediff = yield* lock(filePath).withPermits(1)(
             Effect.gen(function* () {
               if (params.oldString === "") {
@@ -141,6 +143,7 @@ export const EditTool = Tool.define(
                 if (yield* format.file(filePath)) {
                   contentNew = yield* Bom.syncFile(afs, filePath, desiredBom)
                 }
+                selloGuion = yield* Effect.promise(() => EstadoGuion.trasEdicion(filePath, contentNew))
                 yield* events.publish(FileSystem.Event.Edited, { file: filePath })
                 yield* events.publish(Watcher.Event.Updated, {
                   file: filePath,
@@ -192,6 +195,7 @@ export const EditTool = Tool.define(
               if ((yield* format.file(filePath)) && !source.utf16) {
                 contentNew = yield* Bom.syncFile(afs, filePath, desiredBom)
               }
+              selloGuion = yield* Effect.promise(() => EstadoGuion.trasEdicion(filePath, contentNew))
               yield* events.publish(FileSystem.Event.Edited, { file: filePath })
               yield* events.publish(Watcher.Event.Updated, {
                 file: filePath,
@@ -227,6 +231,7 @@ export const EditTool = Tool.define(
           const versiones = VerificadorEditado.versiones(contentOld, contentNew)
           return {
             metadata: {
+              ...(selloGuion ? { selloGuion } : {}),
               ...(versiones ? { versiones } : {}),
               ...(sinCambios ? { sinCambios: true } : {}),
               diagnostics,

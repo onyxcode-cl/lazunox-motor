@@ -4,6 +4,7 @@ import path from "node:path"
 import { Global } from "@opencode-ai/core/global"
 import { principioUtf8, splitCharacter } from "@/util/recorte-utf8"
 import { TrabajosDisco } from "./trabajos-disco"
+import type { EstadoGuion } from "./estado-guion"
 import type { Compiled } from "./regex-seguro"
 
 // Lazunox: registro de shells en segundo plano (pausa y espera al estilo Codex, lectura incremental al estilo Claude Code).
@@ -47,7 +48,14 @@ export type Monitor = {
   spentMs: number
 }
 
-export const newMonitor = (re: Compiled): Monitor => ({ re, partial: "", avisos: 0, pending: [], scheduled: false, spentMs: 0 })
+export const newMonitor = (re: Compiled): Monitor => ({
+  re,
+  partial: "",
+  avisos: 0,
+  pending: [],
+  scheduled: false,
+  spentMs: 0,
+})
 
 const monitorLine = (m: Monitor, line: string) => {
   if (m.stopped || line.length === 0) return
@@ -112,6 +120,7 @@ export type Job = {
   sessionID: string
   directory: string
   command: string
+  guionSinConfirmar?: EstadoGuion.Duda
   startedAt: number
   file: string
   written: number
@@ -230,7 +239,14 @@ export const disposeDirectory = (directory: string) =>
       if (job.directory !== directory) continue
       if (job.running) {
         // Lazunox: el motor mata el trabajo al cerrar la instancia; se deja lápida para que la sesión sepa qué pasó.
-        TrabajosDisco.writeTombstone({ id: job.id, tipo: "shell", sessionID: job.sessionID, directory: job.directory, titulo: job.command.slice(0, 200), inicio: job.startedAt })
+        TrabajosDisco.writeTombstone({
+          id: job.id,
+          tipo: "shell",
+          sessionID: job.sessionID,
+          directory: job.directory,
+          titulo: job.command.slice(0, 200),
+          inicio: job.startedAt,
+        })
         yield* job.kill
       }
       TrabajosDisco.removeMarker(job.id)
@@ -283,8 +299,10 @@ export const terminateForSession = (sessionID: string, id: string) =>
   })
 
 export const statusLine = (job: Job) => {
-  if (job.running) return `Comando en curso (shell_id=${job.id}). No lo vuelvas a lanzar: usa shell_wait con este shell_id para seguir esperando y leer la salida nueva, o terminate: true para pararlo.`
-  if (job.reason === "terminated") return `Comando terminado por ti con terminate (shell_id=${job.id}). Lo que ya había hecho no se deshizo.`
+  if (job.running)
+    return `Comando en curso (shell_id=${job.id}). No lo vuelvas a lanzar: usa shell_wait con este shell_id para seguir esperando y leer la salida nueva, o terminate: true para pararlo.`
+  if (job.reason === "terminated")
+    return `Comando terminado por ti con terminate (shell_id=${job.id}). Lo que ya había hecho no se deshizo.`
   if (job.reason === "lifetime")
     return `Comando terminado por exceder el tope de vida de ${Math.round(bgMaxLifeMs() / 1000)} s (shell_id=${job.id}). Lo que ya había hecho no se deshizo.`
   return `Comando terminó con código ${job.code} (shell_id=${job.id}).`

@@ -926,6 +926,37 @@ it.instance(
   { git: true },
 )
 
+it.instance("Detener durante el aviso del permiso lo cierra una vez y no permite aprobarlo siempre", () =>
+  Effect.gen(function* () {
+    const events = yield* EventV2Bridge.Service
+    const permission = yield* Permission.Service
+    const signal = new AbortController()
+    const id = PermissionV1.ID.make("per_abort_asked")
+    const sessionID = SessionID.make("ses_abort_asked")
+    const cierres: string[] = []
+    const unsub = yield* events.listen((event) => {
+      if (event.type === Permission.Event.Asked.type && (event.data as PermissionV1.Request).id === id) signal.abort()
+      if (event.type === Permission.Event.Replied.type) {
+        const respuesta = event.data as PermissionV1.ReplyInput
+        if (respuesta.requestID === id) cierres.push(respuesta.reply)
+      }
+      return Effect.void
+    })
+    yield* Effect.addFinalizer(() => unsub)
+    const input = { id, sessionID, permission: "edit", patterns: ["a.txt"], always: ["*"], metadata: {}, ruleset: [] }
+    const espera = yield* permission.ask(input, signal.signal).pipe(Effect.forkScoped)
+    const salida = yield* Fiber.await(espera).pipe(Effect.timeout("2 seconds"))
+    expect(Exit.isFailure(salida) && Cause.hasInterruptsOnly(salida.cause)).toBe(true)
+    expect(yield* permission.list()).toEqual([])
+    expect(cierres).toEqual(["reject"])
+    expect(yield* fail(permission.reply({ requestID: id, reply: "always" }))).toBeInstanceOf(PermissionV1.NotFoundError)
+    const siguiente = yield* permission.ask({ ...input, id: PermissionV1.ID.ascending() }).pipe(Effect.forkScoped)
+    const [pendiente] = yield* waitForPending(1)
+    yield* permission.reply({ requestID: pendiente!.id, reply: "once" })
+    yield* Fiber.join(siguiente)
+  }),
+)
+
 it.instance(
   "reply - publishes replied event",
   () =>

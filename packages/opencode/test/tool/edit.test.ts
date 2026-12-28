@@ -90,6 +90,18 @@ const onceBus = Effect.fn("EditToolTest.onceBus")(function* (def: typeof Watcher
 })
 
 describe("tool.edit", () => {
+  it.instance("conserva la marca de la edición si el archivo se vacía al avisar", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const filePath = path.join(directory, "comprobar.py")
+      const result = yield* run(
+        { filePath, oldString: "", newString: "assert 1 == 1" },
+        { ...ctx, metadata: () => Effect.promise(() => fs.writeFile(filePath, "")) },
+      )
+      expect(yield* load(filePath)).toBe("")
+      expect(result.metadata.selloGuion).toMatch(/^[a-f0-9]{64}$/)
+    }),
+  )
   describe("creating new files", () => {
     it.instance("creates new file when oldString is empty", () =>
       Effect.gen(function* () {

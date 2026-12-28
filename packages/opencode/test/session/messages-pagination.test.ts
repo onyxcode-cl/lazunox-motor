@@ -671,6 +671,26 @@ describe("MessageV2.get", () => {
 })
 
 describe("Session.messages", () => {
+  it.instance("cruza varias páginas en ambos sentidos con fechas repetidas y fraccionarias", () =>
+    withSession(({ session, sessionID }) =>
+      Effect.gen(function* () {
+        // El orden de alta difiere del cronológico y los grupos de empates cruzan los límites 4, 20, 50 y 70.
+        const ids = yield* fill(sessionID, 77, (i: number) => 1000.5 + (i % 2))
+        const grupo = (n: number) => ids.filter((_, i) => i % 2 === n).sort()
+        const orden = [...grupo(0), ...grupo(1)]
+        const visitas: MessageID[] = []
+        const hallado = yield* MessageV2.primero(sessionID, (msg) => {
+          visitas.push(msg.info.id)
+          return msg.info.id === orden[73]
+        })
+        expect(hallado?.info.id).toBe(orden[73])
+        expect(visitas).toEqual(orden.slice(0, 74))
+        const historial = yield* session.messages({ sessionID })
+        expect(historial.map((msg) => msg.info.id)).toEqual(orden)
+      }),
+    ),
+  )
+
   it.instance("returns all messages in chronological order across pages", () =>
     withSession(({ session, sessionID }) =>
       Effect.gen(function* () {

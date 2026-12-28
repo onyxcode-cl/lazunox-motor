@@ -6,6 +6,7 @@ import { and, asc, eq, inArray } from "drizzle-orm"
 import { TodoTable } from "@opencode-ai/core/session/sql"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionTodo } from "@opencode-ai/schema/session-todo"
+import { Vuelta } from "./vuelta"
 import { dependenciasDeFila } from "@opencode-ai/core/session/todo-dependencias"
 
 export const Info = SessionTodo.Info
@@ -58,7 +59,11 @@ const layer = Layer.effect(
       const todos = yield* db
         .transaction((tx) =>
           Effect.gen(function* () {
-            const rows = yield* tx.select().from(TodoTable).where(eq(TodoTable.session_id, input.sessionID)).all()
+            const rows = yield* Vuelta.tareasOriginales(
+              db,
+              input.sessionID,
+              yield* tx.select().from(TodoTable).where(eq(TodoTable.session_id, input.sessionID)).all(),
+            )
             const todos = conservarVerificar(
               rows.map((row) => ({
                 content: row.content,
@@ -85,6 +90,7 @@ const layer = Layer.effect(
                 })),
               )
               .run()
+            if (todos.some((todo) => todo.status === "cancelled")) yield* Vuelta.guardarTareas(db, input.sessionID)
             return todos
           }),
         )
@@ -104,7 +110,7 @@ const layer = Layer.effect(
         .orderBy(asc(TodoTable.position))
         .all()
         .pipe(Effect.orDie)
-      return rows.map((row) => ({
+      return (yield* Vuelta.tareasOriginales(db, sessionID, rows)).map((row) => ({
         content: row.content,
         status: row.status,
         priority: row.priority,
@@ -124,7 +130,11 @@ const layer = Layer.effect(
       const cambio = yield* db
         .transaction((tx) =>
           Effect.gen(function* () {
-            const filas = yield* tx.select().from(TodoTable).where(canceladas).all()
+            const filas = yield* Vuelta.tareasOriginales(
+              db,
+              sessionID,
+              yield* tx.select().from(TodoTable).where(canceladas).all(),
+            )
             const posiciones = filas
               .filter((f) => tareas.some((t) => (t.id ?? null) === f.tarea_id && t.content === f.content))
               .map((f) => f.position)

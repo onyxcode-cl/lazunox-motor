@@ -151,6 +151,7 @@ const NOTA_RESUMEN =
 /** Metadatos de las citas literales de un resumen: textos y, en paralelo, el pedido del que sale cada uno. */
 export const CITAS = "lazunoxPedidos"
 export const ORIGEN_CITAS = "lazunoxPedidosDe"
+export const RESPUESTAS = "lazunoxRespuestasPorPedido"
 
 export type Redactar = (citas: { citas: string[]; huecos: number[]; dudosas: boolean[] }) => string
 
@@ -161,8 +162,11 @@ function sinCitas(p: SessionV1.TextPart, pedidos: readonly string[], redactar: R
   const quedan = citas.flatMap((_, i) =>
     (de.length ? pedidos.includes(String(de[i])) : i === citas.length - 1) ? [] : [i],
   )
-  if (quedan.length === citas.length) return [p]
+  if (quedan.length === citas.length && !p.metadata?.[RESPUESTAS]) return [p]
   if (!quedan.length) return []
+  // Otra respuesta puede mencionar el pedido detenido. Al reconstruir, descartar también las confirmaciones.
+  const metadata = { ...p.metadata }
+  delete metadata[RESPUESTAS]
   const nuevas = {
     citas: quedan.map((i) => String(citas[i])),
     huecos: quedan.map((i) => Number(lista(p, "lazunoxHuecos")[i]) || 0),
@@ -173,7 +177,7 @@ function sinCitas(p: SessionV1.TextPart, pedidos: readonly string[], redactar: R
       ...p,
       text: redactar(nuevas),
       metadata: {
-        ...p.metadata,
+        ...metadata,
         [CITAS]: nuevas.citas,
         [ORIGEN_CITAS]: quedan.map((i) => de[i] ?? ""),
         lazunoxHuecos: nuevas.huecos,
@@ -247,7 +251,10 @@ export function trasladada(
       ? { [MARCA]: { ...d, retomado: d.retomado && ids.retomado(d.retomado), pedidos: d.pedidos?.map(ids.copia) } }
       : {}),
   }
-  return Object.keys(cambios).length ? { ...p, metadata: { ...p.metadata, ...cambios } } : p
+  if (!Object.keys(cambios).length && !p.metadata[RESPUESTAS]) return p
+  const metadata: Record<string, unknown> = { ...p.metadata, ...cambios }
+  delete metadata[RESPUESTAS]
+  return { ...p, metadata }
 }
 
 /** El mensaje tal como lo lee el modelo. Lo que no está detenido vuelve intacto, el mismo objeto. */

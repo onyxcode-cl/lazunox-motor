@@ -25,9 +25,7 @@ import { and } from "drizzle-orm"
 import { asc } from "drizzle-orm"
 import { desc } from "drizzle-orm"
 import { eq } from "drizzle-orm"
-import { gt } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
-import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
 import { sql } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
@@ -43,6 +41,7 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Schema } from "effect"
 import { ComprobacionCambio } from "./comprobacion-cambio"
 import { Detenido } from "./detenido"
+import { Vuelta } from "./vuelta"
 import { ResumenDegradado } from "./resumen-degradado"
 import { RecorteResumen } from "./recorte-resumen"
 import { PedidoPendiente } from "./pedido-pendiente"
@@ -134,7 +133,7 @@ const CORTE_PARCIAL = "[Partial tool output truncated]"
  * Bash guarda ya el final de una salida larga (`MARCA_RECORTE`). Volver a cortar por ese lado perdería lo último que imprimió, donde
  * suele estar el error: se quita del principio y un solo aviso sustituye a la marca.
  */
-function salidaParcial(part: SessionV1.ToolPart, antigua: boolean, maxChars?: number) {
+export function salidaParcial(part: SessionV1.ToolPart, antigua: boolean, maxChars?: number) {
   if (part.state.status !== "running" && part.state.status !== "error") return
   const output = part.state.metadata?.output
   if (typeof output !== "string") return
@@ -156,7 +155,7 @@ function salidaParcial(part: SessionV1.ToolPart, antigua: boolean, maxChars?: nu
 }
 
 /** Partes anteriores a la última salida que la poda ya retiró: su salida también es antigua. */
-function anterioresALaPoda(input: WithParts[]) {
+export function anterioresALaPoda(input: WithParts[]) {
   const partes = input.flatMap((msg) => msg.parts)
   return new Set(
     partes.slice(
@@ -175,7 +174,7 @@ function anterioresALaPoda(input: WithParts[]) {
  * Una llamada guardada en marcha solo queda así si el motor se cerró de golpe. El comando pudo terminar igualmente después: sin decirlo, el
  * modelo lo da por no hecho y lo repite. Una llamada pendiente no llegó a ejecutarse.
  */
-function avisoInterrumpida(state: SessionV1.ToolPart["state"], output?: string) {
+export function avisoInterrumpida(state: SessionV1.ToolPart["state"], output?: string) {
   const aviso = "[Tool execution was interrupted]"
   if (state.status !== "running") return aviso
   return [
@@ -231,11 +230,11 @@ const part = (row: typeof PartTable.$inferSelect) =>
     messageID: row.message_id,
   }) as Part
 
-const older = (row: Cursor) =>
-  or(lt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), lt(MessageTable.id, row.id)))
+// La comparación por pares permite continuar desde el cursor en el índice de sesión, fecha e id.
+// Dos ramas con OR vuelven a recorrer el prefijo de la sesión en cada página.
+const older = (row: Cursor) => sql`(${MessageTable.time_created}, ${MessageTable.id}) < (${row.time}, ${row.id})`
 
-const newer = (row: Cursor) =>
-  or(gt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), gt(MessageTable.id, row.id)))
+const newer = (row: Cursor) => sql`(${MessageTable.time_created}, ${MessageTable.id}) > (${row.time}, ${row.id})`
 
 function hydrate(
   db: Database.Interface["db"],
@@ -244,6 +243,7 @@ function hydrate(
 ) {
   const ids = rows.map((row) => row.id)
   const partByMessage = new Map<string, Part[]>()
+  const tipos = partType && (Array.isArray(partType) ? partType : [partType])
   return Effect.gen(function* () {
     if (ids.length > 0) {
       // La página y su cursor dependen de los mensajes. Solo se filtran las partes que SQLite devuelve a JS.
@@ -252,7 +252,7 @@ function hydrate(
       const partRows = yield* db
         .select()
         .from(PartTable)
-        .where(partType ? and(messages, inArray(type, Array.isArray(partType) ? partType : [partType])) : messages)
+        .where(tipos ? and(messages, inArray(type, tipos)) : messages)
         .orderBy(PartTable.message_id, PartTable.id)
         .all()
         .pipe(Effect.orDie)
@@ -261,6 +261,21 @@ function hydrate(
         const list = partByMessage.get(row.message_id)
         if (list) list.push(next)
         else partByMessage.set(row.message_id, [next])
+      }
+      if (!tipos) for (const [id, list] of partByMessage) partByMessage.set(id, Vuelta.originales(list))
+      // Lo detenido se guarda con otros tipos: para esos mensajes hay que leerlo todo antes de elegir.
+      else if (tipos.some((t) => Vuelta.CAMBIAN.has(t))) {
+        const detenidos = yield* db
+          .select({ id: PartTable.message_id })
+          .from(PartTable)
+          .where(and(messages, sql`instr(${PartTable.data}, ${`"${Vuelta.ORIGINALES}"`}) > 0`))
+          .all()
+          .pipe(Effect.orDie)
+        for (const { id } of detenidos)
+          partByMessage.set(
+            id,
+            (yield* Vuelta.leerOriginales(db, id)).filter((p) => tipos.includes(p.type)),
+          )
       }
     }
 
@@ -671,7 +686,7 @@ export function toModelMessages(
   return Effect.runPromise(toModelMessagesEffect(input, model, options))
 }
 
-export type VisualHistory = { messages: WithParts[]; convertedLength: number; model?: Provider.Model }
+export type VisualHistory = { messages: WithParts[]; convertedLength: number; model?: Provider.Model; conPares?: boolean }
 
 // El procesador puede cambiar de modelo después de serializar el historial. Reconstruirlo desde las
 // partes originales evita confundir una foto del usuario con un cuadro de video. Conservar las
@@ -692,7 +707,13 @@ export const mensajesConRespaldo = Effect.fnUntraced(function* (
   const restringir =
     model.capabilities?.input?.image !== false &&
     (actual.cantidad < anterior.cantidad || actual.inline < anterior.inline || actual.porImagen < anterior.porImagen)
-  if (!sinVision && !restringir) return messages
+  // Al cambiar de proveedor el historial de origen conserva solo las citas humanas.
+  // No trasladar al respaldo las respuestas literales añadidas para el proveedor principal.
+  const sinPares = history.conPares && history.model.providerID !== model.providerID
+  if (!sinVision && !restringir) {
+    if (!sinPares) return messages
+    return [...(yield* toModelMessagesEffect(history.messages, history.model)), ...messages.slice(history.convertedLength)]
+  }
 
   const omitidas = planImagenes(history.messages, history.model, anterior)
   let reconvertir = sinVision
@@ -711,7 +732,7 @@ export const mensajesConRespaldo = Effect.fnUntraced(function* (
       omitidas.set(part, previas)
     }
   }
-  if (!reconvertir) return messages
+  if (!reconvertir && !sinPares) return messages
   return [
     ...(yield* toModelMessagesEffect(history.messages, model, { omitirImagenes: omitidas })),
     ...messages.slice(history.convertedLength),
@@ -865,15 +886,14 @@ export function parts(messageID: MessageID) {
       .orderBy(PartTable.id)
       .all()
       .pipe(Effect.orDie)
-    return rows.map(part)
+    return Vuelta.originales(rows.map(part))
   })
 }
 
-/** Solo para conservar instantáneas. Las respuestas de un turno pueden estar intercaladas con otros pedidos. */
-export const snapshotTurn = Effect.fn("MessageV2.snapshotTurn")(function* (input: {
-  sessionID: SessionID
-  messageID: MessageID
-}) {
+type TurnoGuardado = { sessionID: SessionID; messageID: MessageID }
+
+/** El pedido y todas sus respuestas directas, por fecha e ID aunque estén intercaladas con otros pedidos. */
+const leerTurno = Effect.fn("MessageV2.leerTurno")(function* (input: TurnoGuardado, tipos?: Part["type"][]) {
   const { db } = yield* Database.Service
   const rows = yield* db
     .select()
@@ -893,10 +913,16 @@ export const snapshotTurn = Effect.fn("MessageV2.snapshotTurn")(function* (input
   if (!rows.some((row) => row.id === input.messageID && row.data.role === "user")) return []
   const result: WithParts[] = []
   for (let i = 0; i < rows.length; i += 100) {
-    result.push(...(yield* hydrate(db, rows.slice(i, i + 100), ["step-start", "step-finish", "patch"])))
+    result.push(...(yield* hydrate(db, rows.slice(i, i + 100), tipos)))
   }
   return result
 })
+
+/** Solo las partes necesarias para conservar instantáneas. */
+export const snapshotTurn = (input: TurnoGuardado) => leerTurno(input, ["step-start", "step-finish", "patch"])
+
+/** En un reenvío se devuelve lo guardado, con las mismas partes que en el historial. */
+export const turnoGuardado = (input: TurnoGuardado) => leerTurno(input)
 
 export const getInfo = Effect.fn("MessageV2.getInfo")(function* (input: { sessionID: SessionID; messageID: MessageID }) {
   const { db } = yield* Database.Service
@@ -955,13 +981,23 @@ export const completedSummary = (msg: WithParts) =>
 function compactionBoundary() {
   const completed = new Set<MessageID>()
   let retain: MessageID | undefined
+  // A replay ranks immediately after its marker, not where its row happened to land. If the cut
+  // separates them, include that marker so we can place the replay on the right side of the cut.
+  let owner: string | undefined
+  let reached = false
   return (msg: WithParts) => {
-    if (retain) return msg.info.id === retain
-    if (msg.info.role === "assistant") {
-      if (completedSummary(msg)) completed.add(msg.info.parentID)
-      return false
+    if (msg.info.role === "assistant" && completedSummary(msg)) completed.add(msg.info.parentID)
+    if (retain) {
+      // Older forks may still reference an ID from the parent. Do not scan past a whole
+      // previous completed compaction looking for an ID that can never occur here.
+      if (owner && (msg.info.id === owner || completed.has(msg.info.id)) && msg.parts.some((p) => p.type === "compaction"))
+        owner = undefined
+      const marker = compactacionDe(msg)
+      if (typeof marker === "string") owner = marker
+      if (msg.info.id === retain) reached = true
+      return reached && !owner
     }
-    if (!completed.has(msg.info.id)) return false
+    if (msg.info.role !== "user" || !completed.has(msg.info.id)) return false
     const part = msg.parts.find((item): item is CompactionPart => item.type === "compaction")
     if (!part) return false
     retain = part.tail_start_id
@@ -977,6 +1013,35 @@ export function filterCompacted(msgs: Iterable<WithParts>) {
     if (stop(msg)) break
   }
   return orderCompacted(result)
+}
+
+// Rebuild the previous logical tail before slicing. A correction may sort before a replay
+// in storage but after it for the model. A missing marker leaves the stored order intact.
+function retainedTail(rows: WithParts[], start: number, end: number) {
+  if (start === end) return []
+  const copies = new Map<string, WithParts[]>()
+  const retained: WithParts[] = []
+  for (let i = 0; i < end; i++) {
+    const msg = rows[i]!
+    if (msg.info.role === "assistant" && msg.info.summary) continue
+    if (msg.parts.some((p) => p.type === "compaction")) {
+      copies.set(msg.info.id, [])
+      retained.push(msg)
+      continue
+    }
+    const owner = compactacionDe(msg)
+    const group = typeof owner === "string" && copies.get(owner)
+    if (group) group.push(msg)
+    else retained.push(msg)
+  }
+  const ordered = copies.size ? retained.flatMap((msg) => copies.get(msg.info.id) ?? [msg]) : retained
+  const id = rows[start]!.info.id
+  const first = ordered.findIndex((msg) => msg.info.id === id)
+  if (first !== -1) return ordered.slice(first)
+  // Legacy cuts can point at a marker or a summary instead of a retained message.
+  return rows.slice(start, end).filter((msg) =>
+    !(msg.info.role === "assistant" ? msg.info.summary : msg.parts.some((part) => part.type === "compaction")),
+  )
 }
 
 function orderCompacted(result: WithParts[]) {
@@ -1001,12 +1066,7 @@ function orderCompacted(result: WithParts[]) {
     summary,
     // The retained tail can start before an earlier compaction. The new summary already absorbed that one: replaying its
     // marker and summary here would stack every previous summary and grow the context with each compaction.
-    ...result
-      .slice(tailIndex, compactionIndex)
-      .filter(
-        (msg) =>
-          !(msg.info.role === "assistant" ? msg.info.summary : msg.parts.some((part) => part.type === "compaction")),
-      ),
+    ...retainedTail(result, tailIndex, compactionIndex),
     // The request resent by the compaction, or its continuation, goes before anything the person wrote after the marker,
     // even if that message was stored later.
     ...result.slice(compactionIndex + 1).filter((msg) => compactacionDe(msg) === compaction.info.id),

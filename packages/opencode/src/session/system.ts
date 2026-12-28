@@ -86,8 +86,15 @@ export function directoryPreview(entries: readonly FSUtil.DirEntry[]) {
   const selected = (entries.length > 200 ? [] : visible.length > 0 ? visible : entries)
     .toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .slice(0, 30)
-  const incomplete = `  Working directory (showing ${selected.length} of ${entries.length} entries; INCOMPLETE — list the directory before acting on its files):`
-  // Reserve the longer header and JSON punctuation before sharing the name budget.
+  const count = `  Working directory (showing ${selected.length} of ${entries.length} entries`
+  const incomplete = `${count}; INCOMPLETE — list the directory before acting on its files):`
+  // If only dotfiles were omitted, a direct read will verify the requested paths without a discovery round trip.
+  if (selected.length && selected.length === visible.length && visible.length < entries.length) {
+    const names = selected.map((entry) => entry.name + (entry.type === "directory" ? "/" : ""))
+    const snapshot = `${count}; INCOMPLETE — only hidden entries omitted. Read known files directly in parallel without listing first. List including hidden entries for discovery, absence checks or folder-wide changes):\n  ${JSON.stringify(names)}`
+    if (snapshot.length <= 1200) return snapshot
+  }
+  // Reserve the incomplete header and JSON punctuation before sharing the name budget.
   const limit = Math.floor((1200 - incomplete.length - 3 - (selected.length + 1)) / (selected.length || 1))
   const names = selected.map((entry) => previewName(entry, limit))
   const partial =

@@ -18,6 +18,10 @@ export interface EnCurso {
   /** Cuándo pulsó Detener. */
   hora?: number
   guardado?: MessageID
+  /** Aviso con el resultado de un trabajo: el pedido que lo lanzó. */
+  origen?: string
+  /** Aviso cuyo pedido de origen se detuvo: se guarda igual, pero ya no pide turno. */
+  sinTurno?: boolean
 }
 
 /** Una detención que todavía no está en la base. */
@@ -203,6 +207,7 @@ export const situacion = Effect.fnUntraced(function* (
   db: DB,
   raiz: SessionID,
   origen: { sessionID: SessionID; turno: MessageID },
+  pendientes: readonly Marca[] = [],
 ) {
   const sesiones = yield* cadena(db, origen.sessionID)
   // La sesión del ayudante se borró: ya no se puede acreditar de quién era.
@@ -215,6 +220,12 @@ export const situacion = Effect.fnUntraced(function* (
     .get()
     .pipe(Effect.orDie)
   if (!turno) return "borrado" as const
+  // Puede haberse cortado el turno antes de que la escritura diferida de su parada haya terminado.
+  for (const marca of pendientes) {
+    if (marca.sessionID !== origen.sessionID || marca.posteriores.has(origen.turno)) continue
+    const corte = yield* corteDe(db, marca)
+    if (corte !== undefined && turno.created <= corte) return "detenido" as const
+  }
   const paradas = yield* db
     .select()
     .from(SessionParadaTable)

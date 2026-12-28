@@ -18,6 +18,40 @@ export type { Data, Definition, Payload } from "@opencode-ai/schema/event"
 export type Subscriber<D extends Definition = Definition> = (event: Payload<D>) => Effect.Effect<void>
 export type Unsubscribe = Effect.Effect<void>
 
+// Las transacciones internas de publicación solo liberan un SAVEPOINT. La proyección, la secuencia y
+// los datos se escriben en SQLite, pero ni el escritorio ni las suscripciones deben ver un intento fallido.
+const avisosPendientes = Context.Reference<Effect.Effect<void>[] | undefined>("@opencode/EventV2/avisosPendientes", {
+  defaultValue: () => undefined,
+})
+
+/** Solo para la transacción exterior. Un fallo, incluido el del COMMIT, descarta la cola de esta ejecución. */
+export function transaccionConAvisos<A, E, R>(db: Database.Interface["db"], guardar: Effect.Effect<A, E, R>) {
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const avisos: Effect.Effect<void>[] = []
+      const resultado = yield* db.transaction(
+        () => restore(guardar).pipe(Effect.provideService(avisosPendientes, avisos)),
+        { behavior: "immediate" },
+      )
+      // La conexión ya está libre. El listener puede leer el pedido completo.
+      for (const aviso of avisos) {
+        yield* aviso.pipe(
+          Effect.catchCause((cause) => Effect.logError("Event delivery failed after COMMIT", { cause })),
+        )
+      }
+      return resultado
+    }),
+  )
+}
+
+function alPublicar(aviso: (trasCommit: boolean) => Effect.Effect<void>) {
+  return Effect.gen(function* () {
+    const cola = yield* avisosPendientes
+    if (!cola) return yield* aviso(false)
+    cola.push(aviso(true))
+  })
+}
+
 export const latestSequence = Effect.fn("EventV2.latestSequence")(function* (
   db: Database.Interface["db"],
   aggregateID: string,
@@ -352,10 +386,12 @@ export const layerWith = (options?: LayerOptions) =>
                     )
                     .pipe(Effect.orDie)
                   if (committed) {
-                    yield* Effect.forEach(
-                      pubsub.durable.get(committed.aggregateID) ?? [],
-                      (wake) => PubSub.publish(wake, undefined),
-                      { discard: true },
+                    yield* alPublicar(() =>
+                      Effect.forEach(
+                        pubsub.durable.get(committed.aggregateID) ?? [],
+                        (wake) => PubSub.publish(wake, undefined),
+                        { discard: true },
+                      ),
                     )
                   }
                   return committed
@@ -386,28 +422,29 @@ export const layerWith = (options?: LayerOptions) =>
                   version: definition.durable.version,
                 },
               }
-              yield* notify(event as Payload, true)
+              yield* alPublicar((trasCommit) => notify(event as Payload, true, trasCommit))
               return event
             }
           }
-          yield* notify(event as Payload, false)
+          yield* alPublicar((trasCommit) => notify(event as Payload, trasCommit, trasCommit))
           return event
         })
       }
 
-      const observe = (event: Payload, observer: (event: Payload) => Effect.Effect<void>) =>
+      // Tras el COMMIT, un observador interrumpido no puede rechazar el pedido ni silenciar a los demás.
+      const observe = (event: Payload, observer: (event: Payload) => Effect.Effect<void>, confirmado: boolean) =>
         Effect.suspend(() => observer(event)).pipe(
           Effect.catchCauseIf(
-            (cause) => !Cause.hasInterrupts(cause),
+            (cause) => confirmado || !Cause.hasInterrupts(cause),
             (cause) => Effect.logError("Event listener failed", { eventID: event.id, eventType: event.type, cause }),
           ),
         )
 
-      function notify(event: Payload, isolateListeners: boolean) {
+      function notify(event: Payload, isolateListeners: boolean, confirmado = false) {
         return Effect.gen(function* () {
           yield* Effect.forEach(
             listeners,
-            (listener) => (isolateListeners ? observe(event, listener) : listener(event)),
+            (listener) => (isolateListeners ? observe(event, listener, confirmado) : listener(event)),
             { discard: true },
           )
           const typed = pubsub.typed.get(event.type)

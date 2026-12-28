@@ -459,9 +459,15 @@ describe("tool.apply_patch freeform", () => {
       const [alta, cambio] = calls[0].metadata.files
       expect(alta).not.toHaveProperty("creado")
       expect(cambio).not.toHaveProperty("versiones")
+      expect(alta).not.toHaveProperty("selloGuion")
+      expect(cambio).not.toHaveProperty("selloGuion")
       expect(result.metadata.files).toEqual([
-        { ...alta, creado: LecturasSesion.hash(nuevo) },
-        { ...cambio, versiones: { antes: LecturasSesion.hash(antes), despues: LecturasSesion.hash(despues) } },
+        { ...alta, selloGuion: expect.stringMatching(/^[a-f0-9]{64}$/), creado: LecturasSesion.hash(nuevo) },
+        {
+          ...cambio,
+          selloGuion: expect.stringMatching(/^[a-f0-9]{64}$/),
+          versiones: { antes: LecturasSesion.hash(antes), despues: LecturasSesion.hash(despues) },
+        },
       ])
     }),
   )

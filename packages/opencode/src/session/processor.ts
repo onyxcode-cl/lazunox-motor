@@ -2,7 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Deferred, Effect, Exit, Layer, Context, Scope, Schema } from "effect"
+import { Cause, Deferred, Effect, Exit, Layer, Context, Scope, Schema, Semaphore } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
@@ -42,6 +42,7 @@ import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { Bucles } from "./bucles"
 import { HistorialSeguro } from "./historial-seguro"
 import { Objetivo } from "./objetivo"
+import { VIGENCIA, vigenciaEdicion } from "./vigencia-edicion"
 
 const DOOM_LOOP_THRESHOLD = 3
 const largo = (texto: SessionV1.TextPart | undefined) => texto?.text.length ?? 0
@@ -49,6 +50,9 @@ export type Result = "compact" | "stop" | "continue"
 
 export interface Handle {
   readonly message: SessionV1.Assistant
+  readonly vigencia?: ReturnType<typeof vigenciaEdicion>
+  readonly alEjecutar?: (id: string, herramienta: string) => (() => void) | undefined
+  readonly alGuardarSalida?: (id: string, confirmar: (guardada: boolean) => void) => void
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
@@ -164,6 +168,55 @@ const layer = Layer.effect(
       let aborted = false
       let herramientas: LLM.StreamInput["tools"] = {}
 
+      // task_wait cede sus avisos solo cuando su parte completada queda en disco. Si Detener llega durante el
+      // gancho posterior, al acabar el plazo se sueltan los lectores sin consumir el informe.
+      const lecturas = new Map<string, (guardada: boolean) => void>()
+      const guardarLectura = Semaphore.makeUnsafe(1)
+      let cerrado = false
+      // El SDK puede ejecutar antes de procesar el evento de inicio y publicar el resultado después
+      // de soltar el candado. El intervalo de la herramienta se mide dentro de su turno exclusivo.
+      type Tramo = { herramienta: string; start: number; end?: number }
+      const vigencia = vigenciaEdicion(ctx.assistantMessage.path.cwd)
+      const origenes = new Map<string, PartID>()
+      const intervalos = new Map<string, Tramo | undefined>()
+      const llamadas = new Map<string, "unica" | "repetida">()
+      const retirarTramo = (id: string) => {
+        if (intervalos.has(id)) intervalos.set(id, undefined)
+      }
+      const alEjecutar = (id: string, herramienta: string) => {
+        if (cerrado || !id) return
+        // Si se repite el identificador dentro de la respuesta, no atribuir el reloj de una llamada a otra.
+        if (intervalos.has(id)) {
+          retirarTramo(id)
+          return
+        }
+        if (!/^(edit|write|multiedit|apply_patch|bash|shell|shell_wait)$/.test(herramienta)) return
+        const tramo: Tramo = { herramienta, start: Date.now() }
+        intervalos.set(id, tramo)
+        return () => {
+          tramo.end = Date.now()
+        }
+      }
+      const tiempo = (id: string, herramienta: string, llegada: number) => {
+        const tramo = intervalos.get(id)
+        if (tramo?.herramienta === herramienta && tramo.end !== undefined && tramo.end >= tramo.start)
+          return { start: tramo.start, end: tramo.end }
+        return { start: llegada, end: Date.now() }
+      }
+      const alGuardarSalida = (id: string, confirmar: (guardada: boolean) => void) => {
+        if (cerrado || lecturas.has(id)) return confirmar(false)
+        lecturas.set(id, confirmar)
+      }
+      const confirmarLectura = (id: string, guardada: boolean) => {
+        const confirmar = lecturas.get(id)
+        lecturas.delete(id)
+        confirmar?.(guardada)
+      }
+      const cerrarLecturas = guardarLectura.withPermits(1)(Effect.sync(() => {
+        cerrado = true
+        for (const id of lecturas.keys()) confirmarLectura(id, false)
+      }))
+
       const parse = (e: unknown) =>
         MessageV2.fromError(e, {
           providerID: ctx.model.providerID,
@@ -171,6 +224,7 @@ const layer = Layer.effect(
         })
 
       const settleToolCall = Effect.fn("SessionProcessor.settleToolCall")(function* (toolCallID: string) {
+        retirarTramo(toolCallID)
         const done = ctx.toolcalls[toolCallID]?.done
         delete ctx.toolcalls[toolCallID]
         if (done) yield* Deferred.succeed(done, undefined).pipe(Effect.ignore)
@@ -185,6 +239,7 @@ const layer = Layer.effect(
           sessionID: call.sessionID,
         })
         if (!part || part.type !== "tool") {
+          retirarTramo(toolCallID)
           delete ctx.toolcalls[toolCallID]
           return undefined
         }
@@ -204,7 +259,7 @@ const layer = Layer.effect(
         } as SessionV1.ToolPart
       }
 
-      const updateToolCall = Effect.fn("SessionProcessor.updateToolCall")(function* (
+      const actualizar = Effect.fn("SessionProcessor.updateToolCall")(function* (
         toolCallID: string,
         update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
       ) {
@@ -219,8 +274,11 @@ const layer = Layer.effect(
         }
         return part
       })
+      // Un avance que ya leyó la parte no puede escribirla «en marcha» después del cierre.
+      const updateToolCall: Handle["updateToolCall"] = (id, update) =>
+        guardarLectura.withPermits(1)(actualizar(id, update))
 
-      const completeToolCall = Effect.fn("SessionProcessor.completeToolCall")(function* (
+      const guardarSalida = Effect.fn("SessionProcessor.completeToolCall")(function* (
         toolCallID: string,
         output: {
           title: string
@@ -231,6 +289,7 @@ const layer = Layer.effect(
       ) {
         const match = yield* readToolCall(toolCallID)
         if (!match || match.part.state.status !== "running") return
+        if (cerrado && match.part.tool === "task_wait") return
         yield* session.updatePart(
           limpiarParte({
             ...match.part,
@@ -238,18 +297,26 @@ const layer = Layer.effect(
               status: "completed",
               input: match.part.state.input,
               output: textoParaElModelo(match.part.tool, output.output),
-              metadata: output.metadata,
+              metadata: vigencia.metadatos(toolCallID, output.metadata, llamadas.get(toolCallID) === "repetida"),
               title: output.title,
-              time: { start: match.part.state.time.start, end: Date.now() },
+              time: tiempo(toolCallID, match.part.tool, match.part.state.time.start),
               attachments: output.attachments,
             },
           }),
         )
+        if (vigencia.tiene(toolCallID)) origenes.set(toolCallID, match.part.id)
+        confirmarLectura(toolCallID, true)
         ctx.lote.push({ tool: match.part.tool, callID: toolCallID, status: "completed" })
         yield* settleToolCall(toolCallID)
       })
 
-      const failToolCall = Effect.fn("SessionProcessor.failToolCall")(function* (toolCallID: string, error: unknown) {
+      // El cierre y una escritura ya iniciada no pueden decidir a la vez sobre la misma llamada.
+      const completeToolCall: Handle["completeToolCall"] = (id, output) => {
+        const guardar = guardarLectura.withPermits(1)(guardarSalida(id, output))
+        return lecturas.has(id) ? guardar.pipe(Effect.uninterruptible) : guardar
+      }
+
+      const guardarFallo = Effect.fn("SessionProcessor.failToolCall")(function* (toolCallID: string, error: unknown) {
         const match = yield* readToolCall(toolCallID)
         if (!match || match.part.state.status !== "running") return false
         yield* session.updatePart(
@@ -261,13 +328,18 @@ const layer = Layer.effect(
               error: textoParaElModelo(match.part.tool, errorMessage(error)),
               // Keep metadata streamed while running so failures retain progress detail (e.g. execute's child calls).
               metadata: {
-                ...match.part.state.metadata,
+                ...vigencia.metadatos(
+                  toolCallID,
+                  match.part.state.metadata ?? {},
+                  llamadas.get(toolCallID) === "repetida",
+                ),
                 ...(error instanceof PermissionV1.CorrectedError ? { lazunoxPermisoRechazado: true } : {}),
               },
-              time: { start: match.part.state.time.start, end: Date.now() },
+              time: tiempo(toolCallID, match.part.tool, match.part.state.time.start),
             },
           }),
         )
+        confirmarLectura(toolCallID, false)
         ctx.lote.push({ tool: match.part.tool, callID: toolCallID, status: "error" })
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
@@ -277,6 +349,8 @@ const layer = Layer.effect(
         yield* settleToolCall(toolCallID)
         return true
       })
+      // Un guion que cedió el control puede seguir guardando avances de la llamada que falla.
+      const failToolCall = (id: string, error: unknown) => guardarLectura.withPermits(1)(guardarFallo(id, error))
 
       const finishReasoning = Effect.fn("SessionProcessor.finishReasoning")(function* (reasoningID: string) {
         if (!(reasoningID in ctx.reasoningMap)) return
@@ -538,8 +612,14 @@ const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            // El segundo evento puede llegar antes de que la primera ejecución entre al candado.
+            // Conservamos los argumentos originales y la salida, sin atribuirles un intervalo fiable.
+            const repetida = llamadas.has(value.id)
+            llamadas.set(value.id, repetida ? "repetida" : "unica")
+            if (repetida) intervalos.set(value.id, undefined)
             yield* avisarPedido()
-            yield* ensureToolCall(value)
+            const actual = yield* ensureToolCall(value)
+            if (repetida && actual.part.state.status === "running") return
             const input = isRecord(value.input) ? value.input : { value: value.input }
             yield* updateToolCall(value.id, (match) => ({
               ...match,
@@ -659,6 +739,27 @@ const layer = Layer.effect(
                 .pipe(Effect.catchCause(() => Effect.void))
             }
             const final = yield* snapshot.capturar()
+            if (origenes.size) {
+              const cambios = yield* Effect.promise(() => vigencia.alCierre())
+              for (const [id, marcas] of cambios) {
+                const partID = origenes.get(id)
+                if (!partID || llamadas.get(id) !== "unica") continue
+                const parte = yield* session.getPart({
+                  partID,
+                  messageID: ctx.assistantMessage.id,
+                  sessionID: ctx.sessionID,
+                })
+                if (parte?.type !== "tool" || parte.callID !== id || parte.state.status !== "completed") continue
+                const meta = parte.state.metadata
+                const previas = Array.isArray(meta?.[VIGENCIA]) ? meta[VIGENCIA] : []
+                yield* session.updatePart(
+                  limpiarParte({
+                    ...parte,
+                    state: { ...parte.state, metadata: { ...meta, [VIGENCIA]: [...previas, ...marcas] } },
+                  }),
+                )
+              }
+            }
             yield* Effect.forEach(Object.keys(ctx.reasoningMap), finishReasoning)
             // Anthropic reports thinking blocks it removed before the model saw the
             // prompt. Prefix mismatches mean opencode changed history behind a signed
@@ -873,24 +974,34 @@ const layer = Layer.effect(
           { concurrency: "unbounded" },
         )
 
-        for (const toolCallID of Object.keys(ctx.toolcalls)) {
-          const match = yield* readToolCall(toolCallID)
-          if (!match) continue
-          const part = match.part
-          const end = Date.now()
-          const metadata = "metadata" in part.state && isRecord(part.state.metadata) ? part.state.metadata : {}
-          yield* session.updatePart({
-            ...part,
-            state: {
-              ...part.state,
-              status: "error",
-              error: "Tool execution aborted",
-              metadata: { ...metadata, interrupted: true },
-              time: { start: "time" in part.state ? part.state.time.start : end, end },
-            },
-          })
-        }
-        ctx.toolcalls = {}
+        yield* cerrarLecturas
+        yield* guardarLectura.withPermits(1)(
+          Effect.gen(function* () {
+            for (const toolCallID of Object.keys(ctx.toolcalls)) {
+              const match = yield* readToolCall(toolCallID)
+              // Detener pudo llegar entre guardar el resultado y retirar la llamada.
+              if (!match || match.part.state.status === "completed" || match.part.state.status === "error") continue
+              const part = match.part
+              const end = Date.now()
+              const metadata = "metadata" in part.state && isRecord(part.state.metadata) ? part.state.metadata : {}
+              yield* session.updatePart({
+                ...part,
+                state: {
+                  ...part.state,
+                  status: "error",
+                  error: "Tool execution aborted",
+                  metadata: { ...metadata, interrupted: true },
+                  time: { start: "time" in part.state ? part.state.time.start : end, end },
+                },
+              })
+            }
+            ctx.toolcalls = {}
+          }),
+        )
+        vigencia.cerrar()
+        origenes.clear()
+        intervalos.clear()
+        llamadas.clear()
         ctx.assistantMessage.time.completed = Math.max(Date.now(), ctx.assistantMessage.time.created)
         yield* guardar()
 
@@ -1236,7 +1347,7 @@ const layer = Layer.effect(
                 if (!ctx.assistantMessage.error) yield* halt(new DOMException("Aborted", "AbortError"))
               }),
             ),
-            Effect.ensuring(cleanup()),
+            Effect.ensuring(cleanup().pipe(Effect.ensuring(cerrarLecturas))),
           )
 
           if (ctx.agotado) return "stop"
@@ -1251,6 +1362,9 @@ const layer = Layer.effect(
           return ctx.assistantMessage
         },
         updateToolCall,
+        vigencia,
+        alEjecutar,
+        alGuardarSalida,
         completeToolCall,
         process,
       } satisfies Handle

@@ -3,7 +3,7 @@
 // vez, la cita de tres no se completaría y la prueba lo vería). `LAZUNOX_PARALELISMO_SEGURO=0` devuelve el comportamiento anterior.
 import { describe, expect, test } from "bun:test"
 import { Fiber } from "effect"
-import { Candado, conCandado, esSoloLectura, mcpSoloLectura, activo } from "../../src/session/paralelismo"
+import { Candado, candadoDe, conCandado, esSoloLectura, mcpSoloLectura, activo } from "../../src/session/paralelismo"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -30,6 +30,7 @@ import { Todo } from "../../src/session/todo"
 import { Session } from "@/session/session"
 import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
+import { ComprobacionCambio } from "../../src/session/comprobacion-cambio"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
 import { SessionSummary } from "../../src/session/summary"
@@ -50,6 +51,7 @@ import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { pollWithTimeout, testEffect } from "../lib/effect"
 import { TestLLMServer, raw } from "../lib/llm-server"
+import { plazoDelCierre } from "../lib/plazo-cierre"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 
 
@@ -299,7 +301,7 @@ describe("7.3 núcleo: Candado", () => {
 })
 
 // Una respuesta del modelo con VARIAS llamadas a herramientas en el mismo paso (índices 0..n-1, como las manda un proveedor real).
-const variasLlamadas = (llamadas: { name: string; input: unknown }[]) => {
+const variasLlamadas = (llamadas: { name: string; input: unknown }[], hang = false) => {
   const linea = (delta: Record<string, unknown>, finish?: string) => ({
     id: "chatcmpl-test",
     object: "chat.completion.chunk",
@@ -312,20 +314,37 @@ const variasLlamadas = (llamadas: { name: string; input: unknown }[]) => {
         linea({ tool_calls: [{ index, id: `call_${index}`, type: "function", function: { name: c.name, arguments: "" } }] }),
         linea({ tool_calls: [{ index, function: { arguments: JSON.stringify(c.input) } }] }),
       ]),
-      linea({}, "tool_calls"),
+      ...(hang ? [] : [linea({}, "tool_calls")]),
     ],
+    hang,
   })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Con el motor: herramientas del proyecto que sustituyen a las nativas (mismo id) y anotan su paso en `globalThis.__lzxPS`.
+// Cada prueba tiene su registro: un cuerpo que termina tarde anota en el suyo y no en el de la siguiente.
 // ---------------------------------------------------------------------------------------------------------------------
 type Marca = { id: string; call: string; ev: "ini" | "fin" | "tope"; n: number }
-const reg = () => (globalThis as any).__lzxPS as { activas: number; max: number; ev: Marca[]; citaFallida: boolean }
+type Puerta = { espera: Promise<void>; abrir: () => void }
+type Registro = { activas: number; max: number; ev: Marca[]; citaFallida: boolean; puertas: Map<string, Puerta> }
+const registros: Map<string, Registro> = ((globalThis as any).__lzxPS = new Map())
+let registroActual = ""
+const reg = () => registros.get(registroActual)!
+const puertaDe = (registro: Registro, call: string) => {
+  const existente = registro.puertas.get(call)
+  if (existente) return existente
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const puerta = { espera: promise, abrir: resolve }
+  registro.puertas.set(call, puerta)
+  return puerta
+}
+;(globalThis as any).__lzxPSPuerta = (id: string, call: string) => puertaDe(registros.get(id)!, call).espera
 
-// `cuerpo` es JS dentro de `execute(_a, ctx)`. Ayudantes: entrar(), salir(), cita(n) (espera a n activas, máx. 4 s).
-const herramienta = (id: string, cuerpo: string) => `
-const g = () => globalThis.__lzxPS
+// `cuerpo` es JS dentro de `execute(_a, ctx)`. Ayudantes: entrar(), salir(), cita(n) (espera a n activas, máx. 4 s) y
+// puerta(ctx) (espera a que la prueba suelte esa llamada).
+const herramienta = (id: string, cuerpo: string, registro: string) => `
+const g = () => globalThis.__lzxPS.get("${registro}")
+const puerta = (ctx) => globalThis.__lzxPSPuerta("${registro}", ctx.callID)
 const marca = (ev) => g().ev.push({ id: "${id}", call: ctx_call, ev, n: g().activas })
 let ctx_call = ""
 const entrar = () => { g().activas++; g().max = Math.max(g().max, g().activas); marca("ini") }
@@ -356,9 +375,24 @@ const arrancarPS = Effect.fn("paralelismo.arrancar")(function* (
   const llm = yield* TestLLMServer
   const fsu = yield* FSUtil.Service
   yield* fsu.writeWithDirs(path.join(dir, "opencode.json"), JSON.stringify(cfg(llm.url)))
+  const clave = crypto.randomUUID()
+  const registro: Registro = { activas: 0, max: 0, ev: [], citaFallida: false, puertas: new Map() }
+  registros.set(clave, registro)
+  registroActual = clave
   for (const [id, cuerpo] of Object.entries(herramientas))
-    yield* fsu.writeWithDirs(path.join(dir, ".opencode", "tool", `${id}.ts`), herramienta(id, cuerpo))
-  ;(globalThis as any).__lzxPS = { activas: 0, max: 0, ev: [], citaFallida: false }
+    yield* fsu.writeWithDirs(path.join(dir, ".opencode", "tool", `${id}.ts`), herramienta(id, cuerpo, clave))
+  // Pase o falle la prueba, ningún cuerpo sigue vivo al terminar.
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      for (const puerta of registro.puertas.values()) puerta.abrir()
+      yield* pollWithTimeout(
+        Effect.sync(() => (registro.activas === 0 ? true : undefined)),
+        "quedó una herramienta en marcha al terminar la prueba",
+        "10 seconds",
+      )
+      registros.delete(clave)
+    }).pipe(Effect.orDie),
+  )
   const sessions = yield* Session.Service
   const chat = yield* sessions.create({ title: "paralelismo", permission })
   return { dir, llm, chat, sessions, prompt: yield* SessionPrompt.Service }
@@ -369,7 +403,160 @@ const partesTool = (id: SessionID) =>
     Effect.map((ms) => ms.flatMap((m) => m.parts).filter((p): p is SessionV1.ToolPart => p.type === "tool")),
   )
 
+/** Lo que hay en disco. `partesTool` da la vista para el modelo, que recorta lo de un pedido detenido. */
+const partesGuardadas = (id: SessionID) =>
+  MessageV2.page({ sessionID: id, limit: 50 }).pipe(
+    Effect.map((p) => p.items.flatMap((m) => m.parts).filter((x): x is SessionV1.ToolPart => x.type === "tool")),
+  )
+
+const observarCierres = Effect.gen(function* () {
+  const eventos = yield* EventV2Bridge.Service
+  const cierres: { sessionID: string; requestID: string; reply: string }[] = []
+  const quitar = yield* eventos.listen((event) => {
+    if (event.type === Permission.Event.Replied.type) cierres.push(event.data as (typeof cierres)[number])
+    return Effect.void
+  })
+  yield* Effect.addFinalizer(() => quitar)
+  return cierres
+})
+
+/** Rechazos que nadie recogió mientras dura la prueba. */
+const rechazosSueltos = Effect.acquireRelease(
+  Effect.sync(() => {
+    const vistos: unknown[] = []
+    const anotar = (motivo: unknown) => void vistos.push(motivo)
+    process.on("unhandledRejection", anotar)
+    return { vistos, anotar }
+  }),
+  ({ anotar }) => Effect.sync(() => process.off("unhandledRejection", anotar)),
+).pipe(Effect.map(({ vistos }) => vistos))
+
+const hasta = (cumple: () => boolean, mensaje: string) =>
+  pollWithTimeout(
+    Effect.sync(() => (cumple() ? true : undefined)),
+    mensaje,
+    "10 seconds",
+  )
+
+const hastaPartes = (id: SessionID, cumple: (partes: SessionV1.ToolPart[]) => boolean, mensaje: string) =>
+  pollWithTimeout(partesTool(id).pipe(Effect.map((ps) => (cumple(ps) ? ps : undefined))), mensaje, "10 seconds")
+
+const enMarcha = (n: number) => (ps: SessionV1.ToolPart[]) =>
+  ps.length === n && ps.every((p) => p.state.status === "running")
+
+const pedir = (prompt: SessionPrompt.Interface, sessionID: SessionID, text: string) =>
+  prompt.prompt({ sessionID, agent: "build", parts: [{ type: "text", text }] })
+
 describe("7.3 con el motor", () => {
+  for (const caso of ["normal", "invertido", "reescrito", "restaurado", "antes", "error"] as const) {
+    // El seguimiento de contenido solo se activa si el sistema permite abrir sin seguir enlaces.
+    if ((caso === "reescrito" || caso === "error") && (!fsSync.constants.O_NOFOLLOW || !fsSync.constants.O_NONBLOCK))
+      continue
+    const invertir = caso === "invertido"
+    it.instance(
+      `fecha la ejecución dentro del turno exclusivo en orden ${caso}`,
+      () =>
+        Effect.gen(function* () {
+          const { directory } = yield* TestInstance
+          const destino = JSON.stringify(path.join(directory, "reparto.mjs"))
+          const { dir, llm, chat, sessions, prompt } = yield* arrancarPS(
+            caso === "error"
+              ? {
+                  interrumpida: `await Bun.write(${destino}, "export function reparto(t,c) { return t }");throw new Error("falló después de escribir")`,
+                }
+              : {},
+          )
+          const filePath = path.join(dir, "reparto.mjs")
+          const fs = yield* FSUtil.Service
+          yield* fs.writeWithDirs(filePath, "export function reparto(t, c) { return Math.floor((t + c - 1) / c) }\n")
+          const cambio = {
+            name: "write",
+            input: { filePath, content: "export function reparto(t, c) {\n  return Math.ceil(t / c)\n}\n" },
+          }
+          const comparar = [
+            "import { reparto } from './reparto.mjs'",
+            "import assert from 'node:assert'",
+            "for (let t = 0; t <= 60; t++) for (let c = 1; c <= 20; c++) { let e = 0; for (let i = 0; i < t; i += c) e++; assert.equal(reparto(t, c), e) }",
+          ].join("; ")
+          const prueba = {
+            name: "bash",
+            input: {
+              command: JSON.stringify(process.execPath) + " -e " + JSON.stringify(comparar),
+              description: "Comprueba",
+            },
+          }
+          const script =
+            "import fs from 'node:fs';const f='reparto.mjs';const texto=fs.readFileSync(f,'utf8');fs.writeFileSync(f, texto.replace('ceil','floor'))"
+          const restaurar = ";fs.writeFileSync(f,texto)"
+          yield* fs.writeWithDirs(
+            path.join(dir, "proceso.mjs"),
+            script + (caso === "restaurado" ? restaurar : caso === "antes" ? ";fs.writeFileSync(f,texto+'\\n')" : ""),
+          )
+          const otra =
+            caso === "error"
+              ? { name: "interrumpida", input: {} }
+              : {
+                  name: "bash",
+                  input: { command: JSON.stringify(process.execPath) + " proceso.mjs", description: "Actualiza" },
+                }
+          const lote = invertir
+            ? [prueba, cambio]
+            : caso === "normal"
+              ? [cambio, prueba]
+              : caso === "antes"
+                ? [cambio, otra, prueba]
+                : [cambio, prueba, otra]
+          yield* llm.push(variasLlamadas(lote))
+          yield* llm.text("Listo.")
+          yield* llm.text("Terminado.")
+          const candado = candadoDe(chat.id)
+          const liberar = yield* Effect.promise(() => candado.adquirir("escritura"))
+          const fiber = yield* prompt
+            .prompt({
+              sessionID: chat.id,
+              agent: "build",
+              parts: [{ type: "text", text: "Actualiza el cálculo y compruébalo." }],
+            })
+            .pipe(Effect.forkChild)
+          yield* pollWithTimeout(
+            partesTool(chat.id).pipe(
+              Effect.map((ps) =>
+                candado.estado.esperando === lote.length &&
+                ps.length === lote.length &&
+                ps.every((p) => p.state.status === "running")
+                  ? true
+                  : undefined,
+              ),
+            ),
+            "las herramientas no llegaron a la espera",
+            "10 seconds",
+          ).pipe(Effect.ensuring(Effect.sync(liberar)))
+          yield* Fiber.join(fiber)
+          const partes = yield* partesTool(chat.id)
+          expect(partes.map((p) => p.state.status)).toEqual(
+            lote.map((o) => (o.name === "interrumpida" ? "error" : "completed")),
+          )
+          for (const p of partes)
+            if (p.tool === "bash" && p.state.status === "completed") expect(p.state.metadata.exit).toBe(0)
+          const [primera, segunda] = partes.map((p) => p.state)
+          if (primera?.status !== "completed" || segunda?.status !== "completed") throw new Error("faltan resultados")
+          expect((invertir ? primera : segunda).metadata.exit).toBe(0)
+          const historia = yield* sessions.messages({ sessionID: chat.id })
+          const resultado = ComprobacionCambio.resumir(historia)
+          const anterior = invertir || caso === "reescrito" || caso === "error"
+          expect(resultado.estado).toBe(anterior ? "anterior" : "suficiente")
+          expect(segunda.time.start).toBeGreaterThanOrEqual(primera.time.end)
+          if (!anterior) {
+            expect(
+              partes.every((p) => p.state.status === "completed" && !p.state.metadata[ComprobacionCambio.NOTA]),
+            ).toBe(true)
+            expect(yield* llm.calls).toBe(2)
+          }
+        }),
+      60_000,
+    )
+  }
+
   it.instance(
     "dos edit al mismo paso NO se solapan (la segunda empieza cuando la primera terminó)",
     () =>
@@ -525,6 +712,267 @@ describe("7.3 con el motor", () => {
         expect(hs.map((h) => h.state.status)).toEqual(["completed", "completed", "completed"])
       }),
     60_000,
+  )
+
+  it.instance(
+    "Detener impide aprobar tarde una escritura, suelta el candado y respeta el permiso de otra sesión",
+    () =>
+      Effect.gen(function* () {
+        const reglas = [
+          { permission: "*", pattern: "*", action: "allow" as const },
+          { permission: "edit", pattern: "*", action: "ask" as const },
+        ]
+        const { dir, llm, chat, sessions, prompt } = yield* arrancarPS({}, reglas)
+        const otro = yield* sessions.create({ title: "sigue", permission: reglas })
+        const permisos = yield* Permission.Service
+        const cierres = yield* observarCierres
+        const fs = yield* FSUtil.Service
+        const archivo = path.join(dir, "detenido.txt")
+        const independiente = path.join(dir, "independiente.txt")
+        yield* fs.writeWithDirs(archivo, "original")
+        const escribir = (filePath: string) => ({ name: "write", input: { filePath, content: "escrito" } })
+        const iniciar = (sessionID: SessionID) =>
+          prompt.prompt({ sessionID, agent: "build", parts: [{ type: "text", text: "escribe" }] })
+            .pipe(Effect.exit, Effect.forkScoped)
+        const permiso = (sessionID: SessionID) =>
+          pollWithTimeout(
+            permisos.list().pipe(Effect.map((ps) => ps.find((p) => p.sessionID === sessionID))),
+            "la escritura no llegó a pedir permiso",
+            "10 seconds",
+          )
+        yield* llm.push(variasLlamadas([escribir(archivo)], true))
+        const turno = yield* iniciar(chat.id)
+        const detenido = yield* permiso(chat.id)
+        const candado = candadoDe(chat.id)
+        expect(candado.estado.escritor).toBe(true)
+        yield* llm.push(variasLlamadas([escribir(independiente)]))
+        yield* llm.text("listo")
+        const paralelo = yield* iniciar(otro.id)
+        const vigente = yield* permiso(otro.id)
+        yield* prompt.cancel(chat.id)
+        yield* Fiber.join(turno).pipe(Effect.timeout("5 seconds"))
+        const pendientes = (yield* permisos.list()).map((p) => p.id)
+        const alDetener = candado.estado
+        const tardia = yield* permisos.reply({ requestID: detenido.id, reply: "once" }).pipe(Effect.exit)
+        yield* permisos.reply({ requestID: vigente.id, reply: "once" })
+        yield* Fiber.join(paralelo).pipe(Effect.timeout("5 seconds"))
+        const texto = yield* Effect.promise(() => Bun.file(archivo).text())
+        expect({ pendientes, alDetener, tardia: tardia._tag, texto }).toEqual({
+          pendientes: [vigente.id],
+          alDetener: { lectores: 0, escritor: false, esperando: 0 },
+          tardia: "Failure",
+          texto: "original",
+        })
+        expect(cierres).toEqual([
+          { sessionID: chat.id, requestID: detenido.id, reply: "reject" },
+          { sessionID: otro.id, requestID: vigente.id, reply: "once" },
+        ])
+        expect(yield* Effect.promise(() => Bun.file(independiente).text())).toBe("escrito")
+        expect((yield* partesTool(chat.id)).map((p) => p.state.status)).toEqual(["error"])
+
+        yield* llm.tool("read", { filePath: archivo })
+        yield* llm.text("leído")
+        yield* prompt.prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "lee el archivo" }] })
+          .pipe(Effect.timeout("5 seconds"))
+        expect((yield* partesTool(chat.id)).map((p) => p.state.status)).toEqual(["error", "completed"])
+      }),
+    30_000,
+  )
+
+  it.instance(
+    "Detener con el proveedor abierto cancela las lecturas y la escritura en cola sin dejar permisos pendientes",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm, chat, sessions, prompt } = yield* arrancarPS({}, [
+          { permission: "*", pattern: "*", action: "allow" },
+          { permission: "read", pattern: "*", action: "ask" },
+          { permission: "glob", pattern: "*", action: "ask" },
+          { permission: "grep", pattern: "*", action: "ask" },
+        ])
+        const permisos = yield* Permission.Service
+        const cierres = yield* observarCierres
+        const fs = yield* FSUtil.Service
+        const filePath = path.join(dir, "datos.txt")
+        yield* fs.writeWithDirs(filePath, "contenido original")
+        yield* llm.push(
+          variasLlamadas(
+            [
+              { name: "read", input: { filePath } },
+              { name: "glob", input: { pattern: "*.txt" } },
+              { name: "grep", input: { pattern: "original" } },
+              { name: "write", input: { filePath, content: "no se debe escribir" } },
+            ],
+            true,
+          ),
+        )
+        const turno = yield* prompt
+          .prompt({ sessionID: chat.id, agent: "build", parts: [{ type: "text", text: "lee y escribe" }] })
+          .pipe(Effect.exit, Effect.forkScoped)
+        const candado = candadoDe(chat.id)
+        yield* pollWithTimeout(
+          permisos.list().pipe(Effect.map((ps) => (ps.length === 3 && candado.estado.esperando === 1 ? true : undefined))),
+          "las tres lecturas no llegaron a pedir permiso o la escritura no quedó en cola",
+          "10 seconds",
+        )
+        const solicitados = (yield* permisos.list()).map((p) => p.id)
+        yield* prompt.cancel(chat.id)
+        yield* Fiber.join(turno).pipe(Effect.timeout("5 seconds"))
+        expect(yield* permisos.list()).toEqual([])
+        expect(cierres.map((c) => c.requestID).sort()).toEqual(solicitados.sort())
+        expect(cierres.every((c) => c.reply === "reject" && c.sessionID === chat.id)).toBe(true)
+        expect(candado.estado).toEqual({ lectores: 0, escritor: false, esperando: 0 })
+        const partes = yield* partesTool(chat.id)
+        expect(partes.map((p) => p.state.status)).toEqual(["error", "error", "error", "error"])
+        expect(yield* Effect.promise(() => Bun.file(filePath).text())).toBe("contenido original")
+
+        const otro = yield* sessions.create({
+          title: "independiente",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        yield* llm.tool("read", { filePath })
+        yield* llm.text("listo")
+        yield* prompt.prompt({ sessionID: otro.id, agent: "build", parts: [{ type: "text", text: "lee" }] })
+        expect((yield* partesTool(otro.id)).map((p) => p.state.status)).toEqual(["completed"])
+      }),
+    30_000,
+  )
+
+  // Un cuerpo de proyecto, aunque se llame read, conserva su propia lógica de cancelación.
+  const hastaLaSenal = `
+    entrar()
+    if (!ctx.abort.aborted) await new Promise((r) => ctx.abort.addEventListener("abort", r, { once: true }))
+    await puerta(ctx)
+    salir()
+    return "lectura terminada"
+  `
+
+  it.instance(
+    "Detener mientras el proveedor sigue abierto admite herramientas de proyecto que terminan después de la señal",
+    () =>
+      Effect.gen(function* () {
+        const sueltos = yield* rechazosSueltos
+        const plazo = yield* plazoDelCierre
+        const { llm, chat, prompt } = yield* arrancarPS({ read: hastaLaSenal })
+        yield* llm.push(variasLlamadas(Array.from({ length: 4 }, (_, n) => ({ name: "read", input: { n } })), true))
+        const turno = yield* pedir(prompt, chat.id, "lee").pipe(plazo.con, Effect.exit, Effect.forkScoped)
+        yield* hastaPartes(chat.id, enMarcha(4), "las cuatro lecturas no llegaron a ejecutarse")
+        yield* hasta(() => reg().activas === 4, "la herramienta no empezó")
+        const candado = candadoDe(chat.id)
+        const parada = yield* prompt.cancel(chat.id).pipe(Effect.forkScoped)
+        yield* hasta(() => plazo.abiertos() === 4, "el cierre no esperó a las cuatro herramientas")
+        // La primera entrega tardía puede cerrar el canal del SDK. Las posteriores reproducen el rechazo sin manejar.
+        for (let n = 0; n < 4; n++) {
+          puertaDe(reg(), `call_${n}`).abrir()
+          yield* hastaPartes(chat.id, (ps) => ps[n]!.state.status === "completed", `no se guardó la lectura ${n}`)
+        }
+        yield* Fiber.join(parada).pipe(Effect.timeout("5 seconds"))
+        yield* Fiber.join(turno).pipe(Effect.timeout("5 seconds"))
+        expect(reg().activas).toBe(0)
+        const partes = yield* partesTool(chat.id)
+        expect(partes.map((p) => p.state.status)).toEqual(["completed", "completed", "completed", "completed"])
+        expect(candado.estado).toEqual({ lectores: 0, escritor: false, esperando: 0 })
+        expect(sueltos).toEqual([])
+      }),
+    30_000,
+  )
+
+  it.instance(
+    "Detener cierra el turno sin esperar a una herramienta que no suelta, y su final tardío no cambia lo guardado",
+    () =>
+      Effect.gen(function* () {
+        const sueltos = yield* rechazosSueltos
+        const plazo = yield* plazoDelCierre
+        const { llm, chat, prompt } = yield* arrancarPS({
+          read: hastaLaSenal,
+          glob: `entrar(); salir(); return "siguiente"`,
+        })
+        yield* llm.push(variasLlamadas(Array.from({ length: 4 }, (_, n) => ({ name: "read", input: { n } })), true))
+        const turno = yield* pedir(prompt, chat.id, "lee").pipe(plazo.con, Effect.exit, Effect.forkScoped)
+        yield* hastaPartes(chat.id, enMarcha(4), "las cuatro lecturas no llegaron a ejecutarse")
+        yield* hasta(() => reg().activas === 4, "la herramienta no empezó")
+        const candado = candadoDe(chat.id)
+        const parada = yield* prompt.cancel(chat.id).pipe(Effect.forkScoped)
+        yield* hasta(() => plazo.abiertos() === 4, "el cierre no esperó a las cuatro herramientas")
+        puertaDe(reg(), "call_0").abrir()
+        yield* hastaPartes(chat.id, (ps) => ps[0]!.state.status === "completed", "no se guardó la primera lectura")
+        plazo.vencer()
+        yield* Fiber.join(parada).pipe(Effect.timeout("5 seconds"))
+        yield* Fiber.join(turno).pipe(Effect.timeout("5 seconds"))
+        // Tres cuerpos siguen vivos y conservan su sitio en el candado: el motor no finge que terminaron.
+        expect(reg().activas).toBe(3)
+        expect(candado.estado).toEqual({ lectores: 3, escritor: false, esperando: 0 })
+        const alCerrar = yield* partesGuardadas(chat.id)
+        expect(alCerrar.map((p) => p.state.status)).toEqual(["completed", "error", "error", "error"])
+        for (const { state } of alCerrar.slice(1))
+          expect(state).toMatchObject({ error: "Tool execution aborted", metadata: { interrupted: true } })
+
+        // Una lectura del turno siguiente no espera a las que quedaron.
+        yield* llm.tool("glob", { pattern: "*" })
+        yield* llm.text("listo")
+        yield* pedir(prompt, chat.id, "sigue").pipe(Effect.timeout("10 seconds"))
+        expect(reg().activas).toBe(3)
+
+        for (const n of [1, 2, 3]) puertaDe(reg(), `call_${n}`).abrir()
+        // El candado se suelta después de intentar guardar cada resultado tardío.
+        yield* hasta(() => candado.estado.lectores === 0, "las lecturas tardías no soltaron el candado")
+        expect(reg().activas).toBe(0)
+        const final = yield* partesGuardadas(chat.id)
+        expect(final.slice(0, 4)).toEqual(alCerrar)
+        expect(final.slice(4).map((p) => [p.tool, p.state.status])).toEqual([["glob", "completed"]])
+        expect(sueltos).toEqual([])
+      }),
+    30_000,
+  )
+
+  it.instance(
+    "Detener descarta lo que estaba en cola tras una escritura que no suelta, y el turno siguiente espera a que acabe",
+    () =>
+      Effect.gen(function* () {
+        const sueltos = yield* rechazosSueltos
+        const plazo = yield* plazoDelCierre
+        const { llm, chat, prompt } = yield* arrancarPS({
+          edit: `entrar(); await puerta(ctx); salir(); return "escrito"`,
+          read: `entrar(); salir(); return "leído"`,
+          glob: `entrar(); salir(); return "siguiente"`,
+        })
+        yield* llm.push(
+          variasLlamadas(
+            [
+              { name: "edit", input: { n: 0 } },
+              { name: "edit", input: { n: 1 } },
+              { name: "read", input: { n: 2 } },
+            ],
+            true,
+          ),
+        )
+        const turno = yield* pedir(prompt, chat.id, "edita").pipe(plazo.con, Effect.exit, Effect.forkScoped)
+        yield* hastaPartes(chat.id, enMarcha(3), "las tres llamadas no llegaron a ejecutarse")
+        const candado = candadoDe(chat.id)
+        yield* hasta(() => reg().activas === 1 && candado.estado.esperando === 2, "no quedaron dos llamadas en cola")
+        const parada = yield* prompt.cancel(chat.id).pipe(Effect.forkScoped)
+        yield* hasta(() => plazo.abiertos() > 0, "el cierre no esperó a la escritura")
+        expect(candado.estado).toEqual({ lectores: 0, escritor: true, esperando: 0 })
+        plazo.vencer()
+        yield* Fiber.join(parada).pipe(Effect.timeout("5 seconds"))
+        yield* Fiber.join(turno).pipe(Effect.timeout("5 seconds"))
+        const alCerrar = yield* partesGuardadas(chat.id)
+        expect(alCerrar.map((p) => p.state.status)).toEqual(["error", "error", "error"])
+
+        // La escritura detenida todavía puede tocar archivos: nada del turno siguiente se le adelanta.
+        yield* llm.tool("glob", { pattern: "*" })
+        yield* llm.text("listo")
+        const siguiente = yield* pedir(prompt, chat.id, "sigue").pipe(Effect.forkScoped)
+        yield* hasta(() => candado.estado.esperando === 1, "el turno siguiente no esperó a la escritura")
+        expect(reg().ev.map((e) => `${e.id}:${e.ev}`)).toEqual(["edit:ini"])
+        puertaDe(reg(), "call_0").abrir()
+        yield* Fiber.join(siguiente).pipe(Effect.timeout("10 seconds"))
+        expect(reg().ev.map((e) => `${e.id}:${e.ev}`)).toEqual(["edit:ini", "edit:fin", "glob:ini", "glob:fin"])
+        const final = yield* partesGuardadas(chat.id)
+        expect(final.slice(0, 3)).toEqual(alCerrar)
+        expect(final.slice(3).map((p) => [p.tool, p.state.status])).toEqual([["glob", "completed"]])
+        expect(sueltos).toEqual([])
+      }),
+    30_000,
   )
 
   it.instance(

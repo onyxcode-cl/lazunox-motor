@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { LLMEvent, ToolFailure } from "@opencode-ai/llm"
 import { LLMClient, RequestExecutor, WebSocketExecutor, type LLMClientShape } from "@opencode-ai/llm/route"
-import { jsonSchema, tool, type ModelMessage, type Tool } from "ai"
+import { jsonSchema, streamText, tool, type ModelMessage, type Tool } from "ai"
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { LLMAISDK } from "@/session/llm/ai-sdk"
 import { Effect, Fiber, Layer, Stream } from "effect"
 import { FetchHttpClient } from "effect/unstable/http"
 import { LLMNative } from "@/session/llm/native-request"
@@ -72,6 +74,120 @@ const providerInfo: Provider.Info = {
   options: { apiKey: "test-openai-key" },
   models: {},
 }
+
+describe("id repetido de herramienta local", () => {
+  test("AI SDK ejecuta una sola vez y conserva el primer resultado en cada respuesta", async () => {
+    const acciones: string[] = []
+    const aplicar = tool({
+      inputSchema: jsonSchema<{ valor: string }>({ type: "object", properties: { valor: { type: "string" } } }),
+      execute: async ({ valor }) => {
+        acciones.push(valor)
+        return valor
+      },
+    })
+    for (const valor of ["primera", "siguiente"]) {
+      const origen = new ReadableStream<LanguageModelV3StreamPart>({
+        start(control) {
+          for (const dato of [valor, "duplicada"]) {
+            const input = JSON.stringify({ valor: dato })
+            control.enqueue({ type: "tool-input-start", id: "x", toolName: "aplicar" })
+            control.enqueue({ type: "tool-input-delta", id: "x", delta: input })
+            control.enqueue({ type: "tool-input-end", id: "x" })
+            control.enqueue({ type: "tool-call", toolCallId: "x", toolName: "aplicar", input })
+          }
+          control.enqueue({
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool_calls" },
+            usage: {
+              inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 1, text: 1, reasoning: 0 },
+            },
+          })
+          control.close()
+        },
+      })
+      const result = streamText({
+        model: {
+          specificationVersion: "v3",
+          provider: "test",
+          modelId: "local",
+          supportedUrls: {},
+          doGenerate: async () => {
+            throw new Error("unused")
+          },
+          doStream: async () => ({ stream: LLMAISDK.entradaDelProveedor(origen, new AbortController().signal) }),
+        },
+        prompt: "prueba",
+        tools: { aplicar },
+        maxRetries: 0,
+      })
+      const entradas: string[] = []
+      for await (const event of result.fullStream) if (event.type === "tool-input-start") entradas.push(event.id)
+      expect(entradas).toEqual(["x"])
+      expect(await result.toolResults).toMatchObject([{ toolCallId: "x", output: valor }])
+    }
+    expect(acciones).toEqual(["primera", "siguiente"])
+  })
+
+  test("AI SDK conserva otros ids, texto y entradas ejecutadas por el proveedor", async () => {
+    const eventos = [
+      { type: "tool-call", toolCallId: "x", toolName: "aplicar", input: "{}" },
+      { type: "text-delta", id: "x", delta: "texto" },
+      { type: "tool-input-start", id: "x", toolName: "remota", providerExecuted: true },
+      { type: "tool-input-delta", id: "x", delta: "{}" },
+      { type: "tool-input-end", id: "x" },
+      { type: "tool-call", toolCallId: "x", toolName: "remota", input: "{}", providerExecuted: true },
+      { type: "tool-call", toolCallId: "y", toolName: "aplicar", input: "{}" },
+    ] satisfies LanguageModelV3StreamPart[]
+    const origen = new ReadableStream<LanguageModelV3StreamPart>({
+      start(control) {
+        for (const evento of eventos) control.enqueue(evento)
+        control.close()
+      },
+    })
+    const lector = LLMAISDK.entradaDelProveedor(origen, new AbortController().signal).getReader()
+    for (const evento of eventos) expect((await lector.read()).value).toBe(evento)
+    expect((await lector.read()).done).toBe(true)
+  })
+
+  test("el adaptador nativo reserva el id antes del despacho y deja pasar las llamadas del proveedor", async () => {
+    const acciones: unknown[] = []
+    const remota = LLMEvent.toolCall({ id: "x", name: "remota", input: {}, providerExecuted: true })
+    const native = LLMNativeRuntime.stream({
+      model: baseModel,
+      provider: providerInfo,
+      auth: undefined,
+      llmClient: {
+        prepare: () => Effect.die("unused"),
+        generate: () => Effect.die("unused"),
+        stream: () =>
+          Stream.make(
+            LLMEvent.toolCall({ id: "x", name: "aplicar", input: { valor: "primera" } }),
+            LLMEvent.toolCall({ id: "x", name: "aplicar", input: { valor: "duplicada" } }),
+            remota,
+            LLMEvent.finish({ reason: "tool-calls" }),
+          ),
+      } as LLMClientShape,
+      messages: [],
+      tools: {
+        aplicar: {
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: async (args: unknown) => {
+            acciones.push(args)
+            return "ok"
+          },
+        },
+      },
+      headers: {},
+      abort: new AbortController().signal,
+    })
+    if (native.type === "unsupported") throw new Error(native.reason)
+    const events = Array.from(await Effect.runPromise(Stream.runCollect(native.stream)))
+    expect(acciones).toEqual([{ valor: "primera" }])
+    expect(events.map((event) => event.type)).toEqual(["tool-call", "tool-call", "finish", "tool-result"])
+    expect(events[1]).toEqual(remota)
+  })
+})
 
 const it = testEffect(
   LLMClient.layer.pipe(

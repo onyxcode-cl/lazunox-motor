@@ -1,4 +1,5 @@
 import { Detenido } from "./detenido"
+import { Vuelta } from "./vuelta"
 import { PedidoPendiente } from "./pedido-pendiente"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
@@ -12,6 +13,7 @@ import type { ProviderMetadata, Usage } from "@opencode-ai/llm"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import type { EventV2 } from "@opencode-ai/core/event"
 import { SessionV2 } from "@opencode-ai/core/session"
 import * as SessionExecutionLocal from "@opencode-ai/core/session/execution/local"
 import { locationServiceMapLayer } from "@opencode-ai/core/location-services"
@@ -29,7 +31,7 @@ import { inArray } from "drizzle-orm"
 import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
 import type { SQL } from "drizzle-orm"
-import { PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
 import type { InstanceContext } from "../project/instance-context"
@@ -41,7 +43,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 
 import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
-import { Effect, Layer, Option, Context, Schema, Scope, Types } from "effect"
+import { Cause, Effect, Layer, Option, Context, Schema, Scope, Types } from "effect"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -511,6 +513,9 @@ export type Patch = Omit<Partial<Info>, "time" | "share" | "summary" | "revert" 
   permission?: Info["permission"] | null
 }
 
+/** Deshace una escritura normal en un mensaje que resultó estar detenido. No sale de `siNoDetenido`. */
+const DETENIDO = Symbol("mensaje detenido")
+
 const layer: Layer.Layer<
   Service,
   never,
@@ -676,13 +681,64 @@ const layer: Layer.Layer<
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))
 
+    /** Un mensaje detenido se guarda de otra forma (`vuelta.ts`): cada cambio en sus partes la vuelve a calcular, sin dejarla nunca a medias. */
+    const conDetenido = Effect.fnUntraced(function* (
+      ref: { messageID: MessageID },
+      cambio: Effect.Effect<unknown>,
+      aplicar: (partes: SessionV1.Part[]) => SessionV1.Part[],
+    ) {
+      yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const partes = yield* Vuelta.leerOriginales(db, ref.messageID)
+              yield* cambio
+              const row = yield* db
+                .select()
+                .from(MessageTable)
+                .where(eq(MessageTable.id, ref.messageID))
+                .get()
+                .pipe(Effect.orDie)
+              if (!row) return
+              const info = { ...row.data, id: row.id, sessionID: row.session_id } as SessionV1.Info
+              yield* Vuelta.guardar(db, info, aplicar(partes))
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+    })
+
+    /**
+     * Detener puede guardarse justo antes de esta escritura. Por eso la marca se busca dentro de su misma transacción: si está, no queda nada
+     * escrito ni avisado, y el cambio se hace con `conDetenido`.
+     */
+    const siNoDetenido = (
+      messageID: MessageID,
+      publicar: (opciones?: EventV2.PublishOptions) => Effect.Effect<unknown>,
+      detenido: Effect.Effect<void>,
+    ) =>
+      publicar({
+        commit: () =>
+          Effect.flatMap(Vuelta.tieneMarca(db, messageID), (marca) => (marca ? Effect.die(DETENIDO) : Effect.void)),
+      }).pipe(
+        Effect.asVoid,
+        Effect.catchCauseIf(
+          (cause) => Cause.squash(cause) === DETENIDO,
+          () => detenido,
+        ),
+      )
+
     const updatePart = <T extends SessionV1.Part>(part: T): Effect.Effect<T> =>
       Effect.gen(function* () {
-        yield* events.publish(SessionV1.Event.PartUpdated, {
-          sessionID: part.sessionID,
-          part: structuredClone(part),
-          time: Date.now(),
-        })
+        const data = { sessionID: part.sessionID, part: structuredClone(part), time: Date.now() }
+        const publicar = (opciones?: EventV2.PublishOptions) =>
+          events.publish(SessionV1.Event.PartUpdated, data, opciones)
+        const detenido = conDetenido(part, Effect.suspend(publicar), (partes) =>
+          [...partes.filter((p) => p.id !== part.id), structuredClone(part)].toSorted((a, b) =>
+            a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+          ),
+        )
+        yield* Detenido.parte({ parts: [part] }) ? detenido : siNoDetenido(part.messageID, publicar, detenido)
         return part
       }).pipe(Effect.withSpan("Session.updatePart"))
 
@@ -700,12 +756,14 @@ const layer: Layer.Layer<
         .get()
         .pipe(Effect.orDie)
       if (!row) return
-      return {
+      const part = {
         ...row.data,
         id: row.id,
         sessionID: row.session_id,
         messageID: row.message_id,
       } as SessionV1.Part
+      if (!Vuelta.guardada(part)) return part
+      return (yield* Vuelta.leerOriginales(db, input.messageID)).find((p) => p.id === input.partID)
     })
 
     const create = Effect.fn("Session.create")(function* (input?: {
@@ -789,19 +847,42 @@ const layer: Layer.Layer<
           ...(parentID && { parentID }),
         })
 
-        for (const part of msg.parts) {
-          const p: SessionV1.Part = {
-            ...suya(Detenido.trasladada(part, { retomado: trasladar, copia: (id) => idMap.get(id) ?? id })),
-            id: PartID.ascending(),
-            messageID: cloned.id,
-            sessionID: session.id,
+        const partes = Effect.gen(function* () {
+          for (const part of msg.parts) {
+            const p: SessionV1.Part = {
+              ...suya(Detenido.trasladada(part, { retomado: trasladar, copia: (id) => idMap.get(id) ?? id })),
+              id: PartID.ascending(),
+              messageID: cloned.id,
+              sessionID: session.id,
+            }
+            if (Detenido.vigente({ parts: [p] })) conCopias.delete(msg.info.id)
+            if (p.type === "compaction" && p.tail_start_id) {
+              p.tail_start_id = idMap.get(p.tail_start_id)
+            }
+            // Un reenvío o una continuación pertenece al marcador de esta copia. Si la selección
+            // de una hija no incluye el marcador, tampoco debe quedar un enlace a la sesión madre.
+            if (p.type === "text" && p.synthetic && p.metadata) {
+              const owner = p.metadata[MessageV2.DE_COMPACTACION]
+              if (typeof owner === "string") {
+                const metadata = { ...p.metadata }
+                const marker = idMap.get(owner)
+                if (marker) metadata[MessageV2.DE_COMPACTACION] = marker
+                else delete metadata[MessageV2.DE_COMPACTACION]
+                if (metadata.lazunox_reenvio === owner) {
+                  if (marker) metadata.lazunox_reenvio = marker
+                  else delete metadata.lazunox_reenvio
+                }
+                yield* updatePart({ ...p, metadata })
+                continue
+              }
+            }
+            yield* updatePart(p)
           }
-          if (Detenido.vigente({ parts: [p] })) conCopias.delete(msg.info.id)
-          if (p.type === "compaction" && p.tail_start_id) {
-            p.tail_start_id = idMap.get(p.tail_start_id)
-          }
-          yield* updatePart(p)
-        }
+        })
+        // La marca se escribe la última: si la copia se corta antes, el pedido detenido quedaría como uno normal.
+        yield* Detenido.parte(msg)
+          ? db.transaction(() => partes, { behavior: "immediate" }).pipe(Effect.orDie)
+          : partes
       }
       yield* Effect.tryPromise(() => PedidoPendiente.duplicar(conCopias)).pipe(
         Effect.catchCause((cause) => Effect.logWarning("no se pudieron duplicar las copias de los pedidos", { cause })),
@@ -949,11 +1030,15 @@ const layer: Layer.Layer<
       messageID: MessageID
       partID: PartID
     }) {
-      yield* events.publish(SessionV1.Event.PartRemoved, {
-        sessionID: input.sessionID,
-        messageID: input.messageID,
-        partID: input.partID,
-      })
+      const data = { sessionID: input.sessionID, messageID: input.messageID, partID: input.partID }
+      const publicar = (opciones?: EventV2.PublishOptions) =>
+        events.publish(SessionV1.Event.PartRemoved, data, opciones)
+      const detenido = conDetenido(input, Effect.suspend(publicar), (partes) =>
+        partes.filter((p) => p.id !== input.partID),
+      )
+      // La marca lleva dentro lo guardado: después de borrarla ya no se podría reponer.
+      const esMarca = yield* Vuelta.esMarca(db, input.partID)
+      yield* esMarca ? detenido : siNoDetenido(input.messageID, publicar, detenido)
       return input.partID
     })
 

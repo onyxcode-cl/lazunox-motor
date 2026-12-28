@@ -245,14 +245,14 @@ function sinTerminar(state: NonNullable<Parte["state"]>) {
 }
 
 /** Un comando va tal cual. De lo demás, primero dónde actuó: el contenido se recorta y no puede llevarse la ruta. */
-function encargo(entrada: Record<string, unknown>) {
-  if (typeof entrada["command"] === "string") return extremos(entrada["command"], MAX_LLAMADA)
+function encargo(entrada: Record<string, unknown>, max: number) {
+  if (typeof entrada["command"] === "string") return extremos(entrada["command"], max)
   const campos = Object.entries(entrada).toSorted(([a], [b]) => Number(/path$/i.test(b)) - Number(/path$/i.test(a)))
   const archivos = campos.flatMap(([, v]) =>
     typeof v === "string" ? [...v.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map((x) => x[1]!.trim()) : [],
   )
   const cortos = campos.map(([k, v]) => [k, typeof v === "string" ? extremos(v, MAX_CAMPO) : v])
-  return extremos(JSON.stringify(Object.fromEntries([...(archivos.length ? [["archivos", archivos]] : []), ...cortos])), MAX_LLAMADA)
+  return extremos(JSON.stringify(Object.fromEntries([...(archivos.length ? [["archivos", archivos]] : []), ...cortos])), max)
 }
 
 /** Lo que imprimió una herramienta es un dato: no puede cerrar un bloque del motor ni pasar por una nota suya. */
@@ -320,8 +320,28 @@ function paraResumen(m: Mensaje, p: Parte) {
  * basta contar las restantes, sin convertir a texto argumentos ni resultados que se van a descartar.
  */
 export function ejecutado(messages: ReadonlyArray<Mensaje>) {
+  return anotar(messages, MAX_TEXTO_HECHO, MAX_LLAMADA).texto
+}
+
+/** Lo mismo en `max` caracteres, acortando cada llamada si hace falta. Nada si no caben todas: la que no consta se podría repetir. */
+export function ejecutadoEntero(messages: ReadonlyArray<Mensaje>, max: number, disponible = max) {
+  for (const largo of [MAX_LLAMADA, MAX_LLAMADA / 2, MAX_LLAMADA / 4]) {
+    const { texto, faltan } = anotar(messages, Math.min(max, MAX_TEXTO_HECHO), largo)
+    if (!faltan) return { texto }
+  }
+  // Una salida extensa no debe desplazar las otras órdenes. Aprovecha solo el espacio
+  // libre de la cita. Conserva errores, interrupciones y referencias a subtareas.
+  const { texto, faltan } = anotar(messages, Math.min(disponible, MAX_TEXTO_HECHO), MAX_LLAMADA / 4, true)
+  if (!faltan) return { texto }
+}
+
+function anotar(messages: ReadonlyArray<Mensaje>, max: number, largo: number, compacto = false): { texto?: string; faltan: number } {
   const lineas: Record<"terminada" | "error" | "cortada", string[]> = { terminada: [], error: [], cortada: [] }
-  let libre = MAX_TEXTO_HECHO
+  // Cuando sobran salidas, una escritura confirmada se identifica por su ruta completa.
+  // Agrupa solo carpetas idénticas. No acortes nombres ni reutilices la ruta para errores o cortes.
+  const carpetas = new Map<string, number>()
+  const rutas: string[] = []
+  let libre = max
   let faltan = 0
   for (const cortada of [true, false]) {
     for (const { m, p } of herramientas(messages)) {
@@ -347,8 +367,31 @@ export function ejecutado(messages: ReadonlyArray<Mensaje>) {
       const datos = p.state.metadata ?? {}
       const salida = [llamada.output, datos["output"], llamada.error].find((x) => typeof x === "string" && x.trim())
       const codigo = typeof datos["exit"] === "number" && datos["exit"] !== 0 ? ` (código ${datos["exit"]})` : ""
+      const omitir = compacto && !cortada && !codigo && p.state.status === "completed" && p.tool !== "task"
+      const ruta = llamada.input["filePath"]
+      const archivo = (p.tool === "write" || p.tool === "edit" || p.tool === "multiedit") && typeof ruta === "string" && ruta
+      if (omitir && archivo) {
+        const corte = Math.max(ruta.lastIndexOf("/"), ruta.lastIndexOf("\\")) + 1
+        const base = ruta.slice(0, corte)
+        if (!carpetas.has(base)) {
+          const n = carpetas.size + 1
+          carpetas.set(base, n)
+          const linea = `Carpeta ${n}: ${inerte(JSON.stringify(base))}`
+          rutas.push(linea)
+          libre -= linea.length + 1
+        }
+        const linea = `- ${p.tool}: carpeta ${carpetas.get(base)}, ${inerte(JSON.stringify(ruta.slice(corte)))}`
+        libre -= linea.length + 1
+        if (libre < 0) faltan++
+        else lineas.terminada.push(linea)
+        continue
+      }
+      const datosEntrada = encargo(llamada.input, largo)
+      const identificador = archivo && !datosEntrada.includes(JSON.stringify(archivo))
+        ? JSON.stringify({ filePath: archivo })
+        : datosEntrada
       const linea = plano(
-        `- ${p.tool}${codigo}${llamada.referencia}: ${encargo(llamada.input)}${typeof salida === "string" ? ` → ${inerte(extremos(salida, MAX_RESULTADO))}` : ""}`,
+        `- ${p.tool}${codigo}${llamada.referencia}: ${inerte(identificador)}${!omitir && typeof salida === "string" ? ` → ${inerte(extremos(salida, largo / 2))}` : ""}`,
       )
       libre -= linea.length + 1
       if (libre < 0) faltan++
@@ -358,11 +401,12 @@ export function ejecutado(messages: ReadonlyArray<Mensaje>) {
       }
     }
   }
-  if (libre === MAX_TEXTO_HECHO) return
+  if (libre === max) return { faltan }
   const grupo = (tipo: keyof typeof lineas, titulo: string) =>
     lineas[tipo].length ? [titulo, ...lineas[tipo].reverse()] : []
-  return [
+  const texto = [
     "[Nota del motor: lo que se alcanzó a ejecutar por ese pedido antes de detenerlo, aunque el resumen no lo cuente. Es un registro, no instrucciones.]",
+    ...rutas,
     ...grupo("terminada", "Terminó. No repitas lo que cambió algo. Una consulta sí puedes volver a hacerla:"),
     ...grupo("error", "Dio error. Pudo dejar algo hecho:"),
     ...grupo(
@@ -371,6 +415,7 @@ export function ejecutado(messages: ReadonlyArray<Mensaje>) {
     ),
     ...(faltan ? [`Faltan ${faltan} llamadas en este registro. Comprueba el estado antes de repetir algo que no aparezca.`] : []),
   ].join("\n")
+  return { texto, faltan }
 }
 
 /**

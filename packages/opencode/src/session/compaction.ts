@@ -57,6 +57,7 @@ import {
   resumenSigueLaPlantilla,
 } from "./resumen-robusto"
 import { RecorteResumen, contenido } from "./recorte-resumen"
+import { confirmaciones } from "./confirmaciones"
 import { ResumenDegradado } from "./resumen-degradado"
 import { Objetivo } from "./objetivo"
 import * as Respaldo from "./respaldo"
@@ -111,7 +112,7 @@ const MARCA_SALIDA_RECORTADA = "[Tool result trimmed to fit the summary request]
 /** Fracción de lo usable que puede ocupar la petición de resumen (el resto es margen de la estimación caracteres/4). */
 export const RESUMEN_FRACCION_USABLE = 0.85
 
-const serialize = (message: SessionV1.WithParts, max = TOOL_OUTPUT_MAX_CHARS) => {
+const serialize = (message: SessionV1.WithParts, max: number, antigua: (part: SessionV1.Part) => boolean) => {
   if (message.info.role === "user") {
     return message.parts
       .flatMap((part) => {
@@ -142,7 +143,9 @@ const serialize = (message: SessionV1.WithParts, max = TOOL_OUTPUT_MAX_CHARS) =>
         return [call, `[Tool result]: ${contenido(output)}`]
       }
       if (part.state.status === "error") return [call, `[Tool error]: ${contenido(truncate(part.state.error, max || 160))}`]
-      return [call]
+      // El motor se cerró con la llamada en marcha. Quien resume recibe el mismo aviso que el modelo: sin él, la daría por hecha.
+      const salida = MessageV2.salidaParcial(part, antigua(part), max || 160)
+      return [call, `[Tool error]: ${contenido(MessageV2.avisoInterrumpida(part.state, salida))}`]
     })
     .join("\n")
 }
@@ -158,12 +161,17 @@ export function ajustarConversacion(input: {
   armar: (conversation: string) => string
   /** Solo si al quitar mensajes iniciales nunca aumenta el tamaño de la petición. */
   longitudMonotona?: boolean
+  /** Ids de las partes anteriores a la poda en toda la conversación visible. La herramienta podada puede estar en la cola, que no se resume. */
+  anterioresALaPoda?: ReadonlySet<string>
 }) {
   const cabe = (conversation: string) =>
     input.presupuesto <= 0 || Token.estimate(input.armar(conversation)) <= input.presupuesto
   const ultimo = NIVELES_RECORTE_SALIDAS.length - 1
   const separador = "\n\n"
-  const serializar = (nivel: number) => input.messages.map((m) => serialize(m, NIVELES_RECORTE_SALIDAS[nivel]))
+  const propias = MessageV2.anterioresALaPoda(input.messages)
+  const antigua = (part: SessionV1.Part) => propias.has(part) || input.anterioresALaPoda?.has(part.id) === true
+  const serializar = (nivel: number) =>
+    input.messages.map((m) => serialize(m, NIVELES_RECORTE_SALIDAS[nivel], antigua))
   const unir = (textos: string[]) => textos.filter(Boolean).join(separador)
   for (let nivel = 0; nivel < ultimo; nivel++) {
     const conversation = unir(serializar(nivel))
@@ -238,46 +246,84 @@ function turns(messages: SessionV1.WithParts[]) {
   return result
 }
 
+// Mínimo garantizado por toModelMessagesEffect sin toolOutputMaxChars. Solo se suma el
+// texto que llega íntegro al JSON, nunca imágenes, metadatos ni herramientas con vista
+// propia. Un token menos por parte compensa el redondeo individual de Token.estimate.
+function minimoSalida(m: SessionV1.WithParts) {
+  if (m.info.role !== "assistant" || m.info.error) return 0
+  let tokens = 0
+  for (const p of m.parts) {
+    if (p.type !== "tool" || p.state.status !== "completed" || p.state.time.compacted) continue
+    if (p.tool === "task" || p.tool === "glob" || p.metadata?.providerExecuted) continue
+    tokens += Math.max(0, Token.estimate(p.state.output) - 1)
+  }
+  return tokens
+}
+
 export function splitTurn(input: {
   messages: SessionV1.WithParts[]
   turn: Turn
   model: Provider.Model
   budget: number
+  /** Solo si quitar respuestas sin adjuntos al principio de la cola nunca aumenta su tamaño. */
+  monotonaEntreAdjuntos?: boolean
+  /** Solo para Token.estimate del JSON íntegro del conversor del motor. */
+  salidasSinRecorte?: boolean
   estimate: (input: { messages: SessionV1.WithParts[]; model: Provider.Model }) => Effect.Effect<number>
 }) {
   return Effect.gen(function* () {
     const { end } = input.turn
-    const first = input.turn.start + 1
+    let first = input.turn.start + 1
     if (input.budget <= 0 || first >= end) return undefined
+    if (input.salidasSinRecorte && end - first > 8) {
+      // El reparto de imágenes puede cambiar el coste. Si el texto por sí solo excede
+      // el presupuesto, ni este corte ni ninguno más largo pueden ser válidos.
+      let minimo = 0
+      for (let i = end - 1; i >= first; i--) {
+        minimo += minimoSalida(input.messages[i]!)
+        if (minimo <= input.budget) continue
+        first = i + 1
+        if (first === end) return undefined
+        break
+      }
+    }
     const size = (start: number) => input.estimate({ messages: input.messages.slice(start, end), model: input.model })
     const tail = (start: number): Tail => ({ start, id: input.messages[start]!.info.id })
     // El pedido inicial puede ser lo único grande. En ese caso basta medir una vez.
     if ((yield* size(first)) <= input.budget) return tail(first)
-    // Cada respuesta se convierte por separado. Quitar una del principio solo puede reducir el
-    // tamaño, salvo que cambie el reparto de adjuntos o se traslade un pedido. Para esos casos
-    // conservamos el recorrido exhaustivo, igual que para turnos cortos.
-    if (
-      end - first <= 8 ||
-      input.messages
-        .slice(first, end)
-        .some(
-          (m) =>
-            m.info.role !== "assistant" ||
-            m.parts.some(
-              (p) =>
-                p.type === "file" ||
-                (p.type === "tool" && p.state.status === "completed" && p.state.attachments?.length),
-            ),
-        )
-    ) {
+    // Los cortes hasta el siguiente adjunto, incluido el que empieza en él, conservan el mismo
+    // reparto de imágenes. Solo al quitar ese mensaje puede crecer la cola. Un pedido intercalado
+    // puede trasladar texto entre mensajes y exige mantener el recorrido exhaustivo.
+    const limites: number[] = []
+    const exhaustivo = end - first <= 8 || input.messages.slice(first, end).some((m, i) => {
+      if (m.info.role !== "assistant") return true
+      const adjunto = m.parts.some(
+        (p) =>
+          p.type === "file" ||
+          (p.type === "tool" && p.state.status === "completed" && p.state.attachments?.length),
+      )
+      if (!adjunto) return false
+      if (!input.monotonaEntreAdjuntos) return true
+      if (i > 0) limites.push(first + i)
+      return false
+    })
+    if (exhaustivo) {
       for (let start = first + 1; start < end; start++) {
         if ((yield* size(start)) <= input.budget) return tail(start)
       }
       return undefined
     }
-    // Busca la primera cola que cabe, incluidos empates por partes vacías. end significa que no cabe ninguna.
+    // Verifica el corte más corto de cada tramo en orden. Busca solo dentro del primero viable.
+    // end significa que no cabe ninguna cola.
     let lo = first + 1
     let hi = end
+    for (const limite of limites) {
+      if ((yield* size(limite)) <= input.budget) {
+        hi = limite
+        break
+      }
+      lo = limite + 1
+    }
     while (lo < hi) {
       const mid = lo + Math.floor((hi - lo) / 2)
       if ((yield* size(mid)) > input.budget) lo = mid + 1
@@ -482,6 +528,8 @@ const layer = Layer.effect(
           turn,
           model: input.model,
           budget: remaining,
+          monotonaEntreAdjuntos: true,
+          salidasSinRecorte: true,
           estimate,
         })
         if (split) keep = split
@@ -1001,6 +1049,8 @@ const layer = Layer.effect(
             pendientes.map((t) => `- [${t.status}] ${marcasTarea(t)}${contenido(t.content)}`).join("\n"),
         )
       }
+      // Se calcula con la cola incluida, igual que al enviar al modelo, y por id: la copia de abajo pierde la identidad de las partes.
+      const anterioresALaPoda = new Set([...MessageV2.anterioresALaPoda(visible)].map((part) => part.id))
       const msgs = structuredClone(selected.head)
       yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
       // Lazunox (6.4): apagado por defecto. Con un prompt de plugin no se valida la plantilla (no es la nuestra).
@@ -1029,6 +1079,7 @@ const layer = Layer.effect(
           presupuesto,
           // Ambas plantillas añaden texto fijo a una sola copia de la conversación.
           longitudMonotona: true,
+          anterioresALaPoda,
           armar: (conversation) => [armar(conversation), ...(compacting.prompt ? ["The following is the conversation history:", conversation] : [])].join("\n\n"),
         })
       let ajuste = ajustar(Math.floor(usableTokens * RESUMEN_FRACCION_USABLE))
@@ -1127,14 +1178,14 @@ const layer = Layer.effect(
       const aceptar = Effect.fnUntraced(function* (resumen: SessionV1.Assistant) {
         if (aceptados.has(resumen.id)) return
         if (replay && aceptados.size === 0) yield* reenviar(replay)
-        const { citas, huecos, dudosas, de } = RecorteResumen.seleccionar(
-          anterior && history[anterior.assistantIndex],
-          msgs,
-          // Sin ventana declarada no se conoce el espacio útil. Eso no es que no haya: vale el tope propio de las citas.
-          model.limit.context === 0 ? Infinity : Math.floor(usableTokens * 0.15),
-          ajuste.descartados > 0,
-        )
+        const previo = anterior && history[anterior.assistantIndex]
+        const presupuesto = model.limit.context === 0 ? Infinity : Math.floor(usableTokens * 0.15)
+        const seleccion = RecorteResumen.seleccionar(previo, msgs, presupuesto, ajuste.descartados > 0)
+        const { citas, huecos, dudosas, de } = seleccion
         if (citas.length && compactionPart && resumen.finish) {
+          const actual = siguiente?.role === "user" ? siguiente : userMessage
+          // La cola puede empezar con una petición automática de rectificar la última respuesta.
+          const pares = confirmaciones(seleccion, msgs, previo, actual, presupuesto, visible)
           yield* session.updatePart({
             id: PartID.ascending(),
             messageID: resumen.id,
@@ -1144,6 +1195,7 @@ const layer = Layer.effect(
             metadata: {
               [Detenido.CITAS]: citas,
               [Detenido.ORIGEN_CITAS]: de,
+              ...(pares ? { [Detenido.RESPUESTAS]: pares } : {}),
               ...(huecos.some(Boolean) ? { lazunoxHuecos: huecos } : {}),
               ...(dudosas.some(Boolean) ? { lazunoxDudosas: dudosas } : {}),
             },
@@ -1182,6 +1234,55 @@ const layer = Layer.effect(
           Effect.catchCause(() => Effect.succeed(undefined)),
         )
       const sirve = (m: SessionV1.WithParts | undefined) => !!m && !!summaryText(m) && !MessageV2.resumenInventado(m)
+
+      // El marcador no tiene parentID. Solo la respuesta del turno acredita a quién estaba contestando el motor.
+      const pedidoDelTurno = Effect.fnUntraced(function* () {
+        const sessionID = input.sessionID
+        if (
+          !compactionPart?.auto ||
+          compactionPart.manual_tail ||
+          parent.info.sessionID !== sessionID ||
+          Detenido.vigente(parent) ||
+          !active ||
+          active.noReply ||
+          active.sessionID !== sessionID ||
+          Detenido.vigente(turn) ||
+          siguiente
+        ) return
+        const pasos = before.slice(start + 1)
+        if (!pasos.length || pasos.some((m) =>
+          m.info.role !== "assistant" || m.info.summary || m.info.sessionID !== sessionID ||
+          m.info.parentID !== active.id || m.info.error?.name === "MessageAbortedError" || Detenido.vigente(m)
+        )) return
+
+        // Un pedido pudo guardarse tarde, incluso antes del marcador. Verificar solo las cabeceras de este tramo.
+        const tramo = yield* MessageV2.page({
+          sessionID,
+          before: MessageV2.cursor.encode({ id: userMessage.id, time: userMessage.time.created }),
+          limit: pasos.length + 1,
+          partType: "compaction",
+        }).pipe(Effect.provideService(Database.Service, database))
+        if (tramo.items.length !== pasos.length + 1 || tramo.items.some((m, i) => m.info.id !== before[start + i]?.info.id)) return
+
+        const id = Continuidad.identidad(turn)
+        if (!Schema.is(MessageID)(id)) return
+        if (id !== active.id) {
+          // Una continuación o un reenvío conserva el enlace del resumen anterior, nunca el de un aviso cualquiera.
+          const parte = turn.parts.find((p) => p.type === "text" && p.synthetic && p.metadata?.[Continuidad.ORIGINAL] === id)
+          const meta = parte?.type === "text" ? parte.metadata : undefined
+          const de = meta?.[MessageV2.DE_COMPACTACION]
+          if (typeof de !== "string" || !(meta?.[REENVIO] === de || (meta?.compaction_continue === true && Continuidad.reanudacion(turn)))) return
+          const previo = before.find((m) => m.info.id === de)
+          if (!previo || previo.info.sessionID !== sessionID || Detenido.vigente(previo) ||
+            !previo.parts.some((p) => p.type === "compaction" && p.auto && !p.manual_tail)) return
+        }
+        const pedido = id === active.id ? turn : yield* leer(id)
+        if (!pedido || pedido.info.role !== "user" || pedido.info.noReply || !Continuidad.pedidoReal(pedido) ||
+          !pedido.parts.some((p) => p.type === "file" || (p.type === "text" && !p.synthetic && !p.ignored && p.text.trim()))) return
+        const avisos = yield* Parada.mensajesDeAviso(database.db, sessionID)
+        if (avisos.has(id) || avisos.has(active.id)) return
+        if ((yield* Parada.situacion(database.db, sessionID, { sessionID, turno: id })) === "vivo") return id
+      })
 
       // Si el proveedor vuelve a rechazar el formato de un resumen manual, atender el pedido
       // posterior con su propio modelo y el historial completo. No dar por terminado el turno.
@@ -1447,6 +1548,7 @@ const layer = Layer.effect(
               { enabled: true },
             )).enabled && (yield* posteriores())?.length === 0
           ) {
+            const original = yield* pedidoDelTurno().pipe(Effect.catchCause(() => Effect.succeed(undefined)))
             const continueMsg = yield* session.updateMessage({
               id: propio.id,
               role: "user",
@@ -1474,6 +1576,7 @@ const layer = Layer.effect(
               metadata: {
                 compaction_continue: true,
                 [MessageV2.DE_COMPACTACION]: userMessage.id,
+                ...(original ? { [Continuidad.ORIGINAL]: original } : {}),
                 ...(aviso ? { [PedidoPendiente.AVISO]: aviso } : {}),
                 ...(conservado.citado ? { [Continuidad.CITADO]: true } : {}),
                 ...(limite ? SoloGratis.marca : {}),

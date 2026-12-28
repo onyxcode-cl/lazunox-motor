@@ -1203,6 +1203,90 @@ export function toPublicInfo(provider: Info): Info {
   )
 }
 
+/** Ocupa el lugar de una dirección o un paquete propios. No es una dirección, para que nadie mande una clave ahí por error. */
+export const PERSONALIZADO = "personalizado"
+
+/** Lo que sale por HTTP, campo a campo. Claves, cabeceras y valores de opciones o variantes se quedan en el motor. */
+function fichaPublica(info: Info, source: ModelsDev.Provider | undefined): Info {
+  const sinBarra = (url: string) => url.replace(/\/+$/, "")
+  const publicadas = new Set(
+    [source?.api, ...Object.values(source?.models ?? {}).map((model) => model?.provider?.api)].flatMap((url) =>
+      typeof url === "string" ? [sinBarra(url)] : [],
+    ),
+  )
+  const direccion = (url: unknown) => {
+    if (url === undefined || url === null || url === "") return ""
+    return typeof url === "string" && publicadas.has(sinBarra(url)) ? url : PERSONALIZADO
+  }
+  const tarifa = (item: Pick<Model["cost"], "input" | "output" | "cache">) => ({
+    input: item.input,
+    output: item.output,
+    cache: { read: item.cache.read, write: item.cache.write },
+  })
+  const medios = (item: Model["capabilities"]["input"]) => ({
+    text: item.text,
+    audio: item.audio,
+    image: item.image,
+    video: item.video,
+    pdf: item.pdf,
+  })
+  const campo = (item: Model["capabilities"]["interleaved"]) =>
+    typeof item === "boolean" || !/^reasoning(_[a-z]+)?$/.test(item.field) ? !!item : { field: item.field }
+  return {
+    id: info.id,
+    name: info.name,
+    source: info.source,
+    env: [...(source?.env ?? [])],
+    // Sin dirección se entiende la oficial. Una propia se señala, pero no se muestra.
+    options: direccion(info.options.baseURL) === PERSONALIZADO ? { baseURL: PERSONALIZADO } : {},
+    models: mapValues(info.models, (model) => ({
+      id: model.id,
+      providerID: model.providerID,
+      name: model.name,
+      ...(model.family === undefined ? {} : { family: model.family }),
+      api: {
+        id: model.api.id,
+        url: direccion(model.api.url),
+        npm: /^(@[\w.-]+\/)?[\w.-]+$/.test(model.api.npm) ? model.api.npm : PERSONALIZADO,
+      },
+      status: model.status,
+      release_date: model.release_date,
+      headers: {},
+      options: {},
+      capabilities: {
+        temperature: model.capabilities.temperature,
+        reasoning: model.capabilities.reasoning,
+        attachment: model.capabilities.attachment,
+        toolcall: model.capabilities.toolcall,
+        input: medios(model.capabilities.input),
+        output: medios(model.capabilities.output),
+        interleaved: campo(model.capabilities.interleaved),
+      },
+      cost: {
+        ...(model.cost.unverified ? { unverified: true as const } : {}),
+        ...(model.cost.stale ? { stale: true as const } : {}),
+        ...tarifa(model.cost),
+        ...(model.cost.tiers
+          ? {
+              tiers: model.cost.tiers.map((item) => ({
+                ...tarifa(item),
+                tier: { type: item.tier.type, size: item.tier.size },
+              })),
+            }
+          : {}),
+        ...(model.cost.experimentalOver200K ? { experimentalOver200K: tarifa(model.cost.experimentalOver200K) } : {}),
+      },
+      limit: {
+        context: model.limit.context,
+        ...(model.limit.input === undefined ? {} : { input: model.limit.input }),
+        output: model.limit.output,
+      },
+      // Los nombres sirven para elegir el nivel; sus ajustes no.
+      ...(model.variants ? { variants: mapValues(model.variants, () => ({})) } : {}),
+    })),
+  }
+}
+
 /** Lista para un selector: solo figura gratis lo que «solo gratis» dejaría enviar. `unverified` si el catálogo no lo respalda (un plan que pone
  * el coste a cero, un alias); `stale` si lo respalda, pero caducó. */
 export function toPublicList(
@@ -1215,18 +1299,22 @@ export function toPublicList(
     // Un proveedor que solo existe en la configuración de la persona no tiene tarifa publicada que caduque.
     const source = published[info.id]
     const free = Object.values(info.models).filter((model) => isFree(model.cost))
-    if (!source || !free.length) return info
+    if (!source || !free.length) return fichaPublica(info, source)
     const catalog = fromModelsDevProvider(source).models
     for (const model of free) {
-      if (!destinoGratis(model, model, catalog)) model.cost.unverified = true
+      if (tarifaIlegible(source, catalog, model) || !destinoGratis(model, model, catalog)) model.cost.unverified = true
       else if (!verified) model.cost.stale = true
     }
-    return info
+    // Después de comprobar las tarifas: esa cuenta sí mira las opciones y la dirección.
+    return fichaPublica(info, source)
   })
 }
 
 export function defaultModelIDs<T extends { models: Record<string, { id: string }> }>(providers: Record<string, T>) {
-  return mapValues(providers, (item) => sort(Object.values(item.models))[0].id)
+  return mapValues(
+    pickBy(providers, (item) => Object.keys(item.models).length > 0),
+    (item) => sort(Object.values(item.models))[0].id,
+  )
 }
 
 export class ModelNotFoundError extends Schema.TaggedErrorClass<ModelNotFoundError>()("ProviderModelNotFoundError", {
@@ -1307,7 +1395,10 @@ export interface Interface {
     query: string[],
   ) => Effect.Effect<{ providerID: ProviderV2.ID; modelID: string } | undefined>
   readonly getSmallModel: (providerID: ProviderV2.ID, parentID?: ModelV2.ID) => Effect.Effect<Model | undefined>
-  readonly defaultModel: () => Effect.Effect<{ providerID: ProviderV2.ID; modelID: ModelV2.ID }, DefaultModelError>
+  /** Con `freeOnly`, si nada está configurado elige uno gratuito comprobado. No sustituye al control del envío. */
+  readonly defaultModel: (
+    freeOnly?: boolean,
+  ) => Effect.Effect<{ providerID: ProviderV2.ID; modelID: ModelV2.ID }, DefaultModelError>
 }
 
 interface State {
@@ -1360,9 +1451,19 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Pr
 
 export const use = serviceUse(Service)
 
+/** Entrada y salida son obligatorias. La caché puede faltar, pero no venir mal. */
+function tarifaCompleta(c: NonNullable<ModelsDev.Model["cost"]>) {
+  return [c, ...(c.tiers ?? []), ...(c.context_over_200k ? [c.context_over_200k] : [])].every(
+    (tarifa) =>
+      [tarifa.input, tarifa.output].every(Number.isFinite) &&
+      [tarifa.cache_read, tarifa.cache_write].every((precio) => precio === undefined || Number.isFinite(precio)),
+  )
+}
+
+/** Lo que falta se cuenta como cero para estimar el uso, pero no acredita que el modelo sea gratuito. */
 function cost(c: ModelsDev.Model["cost"]): Model["cost"] {
   const result: Model["cost"] = {
-    ...(!c ? { unverified: true as const } : {}),
+    ...(!c || !tarifaCompleta(c) ? { unverified: true as const } : {}),
     input: c?.input ?? 0,
     output: c?.output ?? 0,
     cache: {
@@ -1478,21 +1579,32 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
   }
 }
 
-export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
+/** Un modelo publicado y sus modos. Falla si el registro está mal formado. */
+function fromModelsDevEntry(provider: ModelsDev.Provider, key: string, model: ModelsDev.Model) {
+  const models: Record<string, Model> = { [key]: fromModelsDevModel(provider, model) }
+  for (const [mode, opts] of Object.entries(model.experimental?.modes ?? {})) {
+    const id = `${model.id}-${mode}`
+    const base = fromModelsDevModel(provider, model)
+    models[id] = {
+      ...base,
+      id: ModelV2.ID.make(id),
+      name: `${model.name} ${mode[0].toUpperCase()}${mode.slice(1)}`,
+      cost: !opts.cost ? base.cost : base.cost.unverified ? cost(opts.cost) : mergeDeep(base.cost, cost(opts.cost)),
+      options: modeOptions(base, opts.provider?.body),
+      headers: opts.provider?.headers ?? base.headers,
+    }
+  }
+  return models
+}
+
+/** Un modelo mal publicado se omite él solo: los demás del proveedor siguen. `alOmitir` puede contarlo o lanzar el error. */
+export function fromModelsDevProvider(provider: ModelsDev.Provider, alOmitir?: (error: unknown) => void): Info {
   const models: Record<string, Model> = {}
   for (const [key, model] of Object.entries(provider.models)) {
-    models[key] = fromModelsDevModel(provider, model)
-    for (const [mode, opts] of Object.entries(model.experimental?.modes ?? {})) {
-      const id = `${model.id}-${mode}`
-      const base = fromModelsDevModel(provider, model)
-      models[id] = {
-        ...base,
-        id: ModelV2.ID.make(id),
-        name: `${model.name} ${mode[0].toUpperCase()}${mode.slice(1)}`,
-        cost: !opts.cost ? base.cost : base.cost.unverified ? cost(opts.cost) : mergeDeep(base.cost, cost(opts.cost)),
-        options: modeOptions(base, opts.provider?.body),
-        headers: opts.provider?.headers ?? base.headers,
-      }
+    try {
+      Object.assign(models, fromModelsDevEntry(provider, key, model))
+    } catch (error) {
+      alOmitir?.(error)
     }
   }
   return {
@@ -1503,6 +1615,26 @@ export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
     options: {},
     models,
   }
+}
+
+/** El modelo, o el destino al que apunta, consta en el catálogo pero no se pudo leer: su tarifa es desconocida, nunca cero. */
+function tarifaIlegible(source: ModelsDev.Provider, leidos: Record<string, Model>, model: Model) {
+  return [model.id, model.api.id].some((id) => Object.hasOwn(source.models, id) && !Object.hasOwn(leidos, id))
+}
+
+/** El catálogo publica miles de modelos y una carpeta usa los de unos pocos proveedores. Los de cada uno se convierten la primera vez que
+ * se leen, y ese resultado queda. */
+function modelosAlLeer(info: Info, convertir: () => Info["models"]): Info {
+  const fijar = (value: Info["models"]) => {
+    Object.defineProperty(info, "models", { value, writable: true, enumerable: true, configurable: true })
+    return value
+  }
+  return Object.defineProperty(info, "models", {
+    get: () => fijar(convertir()),
+    set: fijar,
+    enumerable: true,
+    configurable: true,
+  })
 }
 
 function modeOptions(model: Model, body: Record<string, unknown> | undefined) {
@@ -1578,12 +1710,31 @@ const layer = Layer.effect(
     const modelsDevSvc = yield* ModelsDev.Service
     const runtimeFlags = yield* RuntimeFlags.Service
 
-    const cargar = (modelsDev: Record<string, ModelsDev.Provider>) =>
+    const cargar = (modelsDev: Record<string, ModelsDev.Provider>, enUso: string[] = []) =>
       Effect.gen(function* () {
         const bridge = yield* EffectBridge.make()
         const cfg = yield* config.get()
-        const catalog = mapValues(modelsDev, fromModelsDevProvider)
-        const database = mapValues(catalog, toPublicInfo)
+        const ficha = (item: ModelsDev.Provider) => fromModelsDevProvider({ ...item, models: {} })
+        const catalog = mapValues(modelsDev, (item, id) =>
+          modelosAlLeer(ficha(item), () => {
+            let omitidos = 0
+            const { models } = fromModelsDevProvider(item, () => omitidos++)
+            // Solo el proveedor y la cantidad: el contenido viene de fuera.
+            if (omitidos)
+              bridge.fork(
+                Effect.logWarning("modelos mal publicados omitidos", { providerID: id.slice(0, 64), omitidos }),
+              )
+            return models
+          }),
+        )
+        const database = mapValues(modelsDev, (item, id) =>
+          modelosAlLeer(toPublicInfo(ficha(item)), () => toPublicInfo(catalog[id]).models),
+        )
+        // Un catálogo que trae mal un proveedor en uso no reemplaza su lista. Los demás no se convierten aquí.
+        const fallar = (error: unknown) => {
+          throw error
+        }
+        for (const id of enUso) if (modelsDev[id]) fromModelsDevProvider(modelsDev[id], fallar)
 
         const providers: Record<ProviderV2.ID, Info> = {} as Record<ProviderV2.ID, Info>
         const languages = new Map<string, LanguageModelV3>()
@@ -1763,6 +1914,13 @@ const layer = Layer.effect(
               pickBy(merged, (v) => !v.disabled),
               (v) => omit(v, ["disabled"]),
             )
+            const publicado = modelsDev[providerID]
+            if (
+              publicado &&
+              isFree(parsedModel.cost) &&
+              tarifaIlegible(publicado, catalog[providerID].models, parsedModel)
+            )
+              parsedModel.cost = { ...parsedModel.cost, unverified: true }
             parsed.models[modelID] = parsedModel
           }
           database[providerID] = parsed
@@ -1937,7 +2095,10 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const fuente = yield* modelsDevSvc.current()
           if (vivo.fuente === fuente) return vivo.estado
-          const exit = yield* cargar(fuente).pipe(Effect.timeout("15 seconds"), Effect.exit)
+          const exit = yield* cargar(fuente, Object.keys(vivo.estado.providers)).pipe(
+            Effect.timeout("15 seconds"),
+            Effect.exit,
+          )
           if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt
           vivo.fuente = fuente
           if (Exit.isFailure(exit)) {
@@ -1963,7 +2124,8 @@ const layer = Layer.effect(
       if (!reciente) return yield* new CostNotFreeError({})
       const info = recientes.get(reciente) ?? fromModelsDevProvider(reciente)
       recientes.set(reciente, info)
-      if (!destinoGratis(model, current, info.models)) return yield* new CostNotFreeError({})
+      if (tarifaIlegible(reciente, info.models, model) || !destinoGratis(model, current, info.models))
+        return yield* new CostNotFreeError({})
     })
 
     const list = Effect.fn("Provider.list")(() => Effect.map(actual(), (s) => s.providers))
@@ -2245,11 +2407,13 @@ const layer = Layer.effect(
       return undefined
     })
 
-    const defaultModel = Effect.fn("Provider.defaultModel")(function* () {
+    const defaultModel = Effect.fn("Provider.defaultModel")(function* (freeOnly = false) {
       const cfg = yield* config.get()
       if (cfg.model) return parseModel(cfg.model)
 
       const s = yield* actual()
+      const gratis = (provider: Info, model: Model) =>
+        validarRutaGratis(model, provider) && destinoGratis(model, model, s.catalog[provider.id]?.models)
       const recent = yield* fs.readJson(path.join(Global.Path.state, "model.json")).pipe(
         Effect.map((x): { providerID: ProviderV2.ID; modelID: ModelV2.ID }[] => {
           if (!isRecord(x) || !Array.isArray(x.recent)) return []
@@ -2265,12 +2429,20 @@ const layer = Layer.effect(
       for (const entry of recent) {
         const provider = s.providers[entry.providerID]
         if (!provider) continue
-        if (!provider.models[entry.modelID]) continue
+        const model = provider.models[entry.modelID]
+        if (!model || (freeOnly && !gratis(provider, model))) continue
         return { providerID: entry.providerID, modelID: entry.modelID }
       }
 
       const configured = Object.keys(cfg.provider ?? {})
-      const provider = Object.values(s.providers).find((p) => configured.length === 0 || configured.includes(p.id))
+      const candidatos = Object.values(s.providers).filter((p) => configured.length === 0 || configured.includes(p.id))
+      if (freeOnly) {
+        const libres = candidatos.flatMap((p) => sort(Object.values(p.models)).filter((model) => gratis(p, model)))
+        const libre = libres.find((model) => model.capabilities.toolcall) ?? libres[0]
+        if (libre) return { providerID: libre.providerID, modelID: libre.id }
+        // Sin ninguno gratuito sigue la elección de siempre, y el control del envío la bloquea con su mensaje.
+      }
+      const provider = candidatos[0]
       if (!provider) return yield* new NoProvidersError()
       const [model] = sort(Object.values(provider.models))
       if (!model) return yield* new NoModelsError({ providerID: provider.id })

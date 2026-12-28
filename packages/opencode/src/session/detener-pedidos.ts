@@ -13,6 +13,7 @@ import { CierreTurno } from "./cierre-turno"
 import { ComprobacionCambio } from "./comprobacion-cambio"
 import { Continuidad } from "./continuidad"
 import { Detenido } from "./detenido"
+import { Vuelta } from "./vuelta"
 import { MessageV2 } from "./message-v2"
 import { Parada } from "./parada"
 import { PedidoGuardado } from "./pedido-guardado"
@@ -269,6 +270,8 @@ export function crear(deps: {
           copias: Detenido.datos(m)?.copias,
           ...(m === primero.m && canceladas ? { tareas: canceladas } : {}),
         })
+      // La lista se escribió antes que las marcas, y sin ellas no se sabe qué tareas son de este pedido.
+      if (canceladas) yield* Vuelta.guardarTareas(db, sessionID)
       for (const m of suyas) if (libre(m) && !m.info.summary) yield* poner(m, { tipo: "respuesta", hora })
       // Si lo detenido era el mensaje que retomó otro pedido, ese también vuelve a quedar detenido, por lejos que esté.
       const deNuevo = (d: Detenido.Datos) => detenidos.has(d.retomado as MessageID)
@@ -313,22 +316,31 @@ export function crear(deps: {
     if (!msgs.some((m, i) => i > desde && Continuidad.marcador(m) && !Detenido.vigente(m))) return
     const todos = yield* anulados(db, sessionID)
     const indices = new Map(msgs.map((m, i) => [m.info.id, i]))
-    type Resumido = { marcador: SessionV1.WithParts; resumen?: SessionV1.WithParts; pedidos: string[] }
+    // Un reintento válido se guarda antes de retirar el primer cierre. Tras un corte pueden
+    // coexistir ambos, y si uno desaparece cualquiera de los dos puede volver a leerse.
+    const cierres = new Map<MessageID, SessionV1.WithParts[]>()
+    for (const r of msgs) {
+      if (r.info.role !== "assistant" || !MessageV2.completedSummary(r)) continue
+      const grupo = cierres.get(r.info.parentID)
+      if (grupo) grupo.push(r)
+      else cierres.set(r.info.parentID, [r])
+    }
+    type Resumido = { marcador: SessionV1.WithParts; resumenes: SessionV1.WithParts[] }
     const resumidos = msgs.flatMap((m, i): Resumido[] => {
       if (i <= desde || !Continuidad.marcador(m) || Detenido.vigente(m)) return []
-      const resumen = msgs.find(
-        (r) => r.info.role === "assistant" && r.info.parentID === m.info.id && MessageV2.completedSummary(r),
-      )
-      if (!resumen) return []
+      const grupo = cierres.get(m.info.id)
+      if (!grupo) return []
       // También si el pedido quedó entero detrás: quien resume lo ve igualmente en las citas y en la lista de tareas.
-      const no = new Set(Detenido.noCuenta(resumen, m))
-      if (todos.some((id) => !no.has(id) && (indices.get(id) ?? -1) < i))
-        return [{ marcador: m, resumen, pedidos: [...new Set([...todos, ...detenidos.map(Continuidad.identidad)])] }]
-      // No los cuenta, pero su bloque pudo escribirse después de retomarlos, con sus tareas.
-      return [{ marcador: m, pedidos: [] }]
+      const resumenes = grupo.filter((resumen) => {
+        const no = new Set(Detenido.noCuenta(resumen, m))
+        return todos.some((id) => !no.has(id) && (indices.get(id) ?? -1) < i)
+      })
+      // El marcador puede contener tareas pendientes aunque los cierres ya excluyan el pedido.
+      return [{ marcador: m, resumenes }]
     })
     if (!resumidos.length) return
-    const propios = new Set(resumidos.flatMap((r) => (r.resumen ? [r.resumen.info.id] : [])))
+    const pedidos = [...new Set([...todos, ...detenidos.map(Continuidad.identidad)])]
+    const propios = new Set(resumidos.flatMap((r) => r.resumenes.map((m) => m.info.id)))
     const previo = (m: SessionV1.WithParts) => MessageV2.completedSummary(m) && !propios.has(m.info.id)
     // Se lee hasta el resumen anterior y, si dejó mensajes enteros sin contarlos, hasta el primero de ellos.
     let anterior: SessionV1.WithParts | undefined
@@ -347,7 +359,7 @@ export function crear(deps: {
     const inicioDetenido = visibles.findIndex((m) => m.info.id === msgs[desde]!.info.id)
     for (const r of resumidos) {
       yield* poner(r.marcador, { tipo: "resumen", hora })
-      if (!r.resumen) continue
+      if (!r.resumenes.length) continue
       const hasta = visibles.findIndex((m) => m.info.time.created >= r.marcador.info.time.created)
       const texto = ResumenDegradado.sinPedido({
         messages: (hasta < 0 ? visibles : visibles.slice(0, hasta)).map((m, i) =>
@@ -358,7 +370,7 @@ export function crear(deps: {
         detenidos: Math.max(0, inicioDetenido),
         previousSummary: anterior && MessageV2.summaryText(anterior),
       })
-      yield* poner(r.resumen, { tipo: "resumen", hora, pedidos: r.pedidos, texto })
+      for (const resumen of r.resumenes) yield* poner(resumen, { tipo: "resumen", hora, pedidos, texto })
     }
   })
 

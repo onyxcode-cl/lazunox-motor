@@ -16,9 +16,12 @@ export {
 } from "@opencode-ai/core/background-job"
 
 // Lazunox (2B): marcador en disco de los ayudantes de fondo (`type: "task"` con `metadata.background === true`).
-// Mismo mecanismo que shells y celdas: el marcador se escribe al lanzar y se borra cuando el ayudante termina (bien, mal o cancelado
-// con `cancel`). Si el motor muere o se cierra la instancia, el marcador queda y el siguiente arranque deja la lápida «perdido»
-// (`TrabajosDisco.sweepOrphans`), desde la que la app ofrece «Reanudar».
+// Mismo mecanismo que shells y celdas: el marcador se escribe al lanzar y se borra al cancelar con `cancel`. Al terminar bien o mal
+// queda anotado con `fin` hasta que el aviso al coordinador está guardado (lo retira quien entrega, `suscribirAviso` en tool/task.ts):
+// entre el final y el aviso el resultado no tiene otro rastro. Si el motor muere o se cierra la instancia, el marcador queda y el
+// siguiente arranque deja la lápida «perdido» (`TrabajosDisco.sweepOrphans`), desde la que la app ofrece «Reanudar»; con `fin`,
+// «Reanudar» entrega lo ya escrito sin otro turno del ayudante. La lápida se retira cuando el ayudante vuelve a tener marcador o
+// termina; si no, tras otro reinicio se ofrecería repetir algo ya entregado.
 
 /** Tipo de trabajo de los ayudantes (el de la herramienta `task`). */
 export const TASK_JOB_TYPE = "task"
@@ -27,8 +30,14 @@ export const TASK_JOB_TYPE = "task"
 export const esAyudanteDeFondo = (type: string, metadata?: Record<string, unknown>) =>
   type === TASK_JOB_TYPE && metadata?.["background"] === true && typeof metadata["parentSessionId"] === "string"
 
-/** Ejecuciones pendientes por ayudante con marcador (start + extend). El marcador se borra al llegar a 0 o al primer fallo. */
-const pendientes = new Map<string, number>()
+/** Ejecuciones pendientes por ayudante con marcador (start + extend). Se entrega el informe de la última. */
+const pendientes = new Map<string, { cantidad: number; padre: string; topeParcial?: number | null }>()
+
+/** La herramienta conoce la decisión original antes de cerrar la ejecución. No se deduce del texto del modelo. */
+export function anotarTope(id: string, padre: string, tope: number | null | undefined) {
+  const pendiente = pendientes.get(id)
+  if (pendiente?.padre === padre) pendiente.topeParcial = tope
+}
 
 const marcar = (id: string, title: string | undefined, metadata: Record<string, unknown> | undefined, directory: string) =>
   TrabajosDisco.writeMarker({
@@ -46,24 +55,59 @@ const marcar = (id: string, title: string | undefined, metadata: Record<string, 
 const soltar = (id: string) => {
   pendientes.delete(id)
   TrabajosDisco.removeMarker(id)
+  TrabajosDisco.removeTombstone(id)
+}
+
+/** Final conocido: el marcador pasa a decir que falta entregar el resultado. Sin marcador que anotar no hay rastro que conservar. */
+const terminar = (id: string, estado: TrabajosDisco.Fin["estado"]) => {
+  const topeParcial = estado === "completed" ? pendientes.get(id)?.topeParcial : undefined
+  pendientes.delete(id)
+  const marcador = TrabajosDisco.readMarker(id)
+  const fin = { estado, hora: Date.now(), ...(topeParcial !== undefined ? { topeParcial } : {}) }
+  if (!marcador || !TrabajosDisco.writeMarker({ ...marcador, fin })) TrabajosDisco.removeMarker(id)
+  TrabajosDisco.removeTombstone(id)
 }
 
 /**
- * Envuelve una ejecución: al terminar sin interrupción descuenta una pendiente (o suelta el marcador de golpe si falló).
+ * Envuelve una ejecución: al terminar sin interrupción descuenta una pendiente (o da el trabajo por terminado de golpe si falló).
  * Una interrupción NO borra el marcador: es el cierre de la instancia o del motor (un `cancel` explícito lo borra aparte).
  */
 const vigilar = <E>(id: string, run: Effect.Effect<string, E>) =>
   run.pipe(
     Effect.onExit((exit) =>
       Effect.sync(() => {
-        if (!pendientes.has(id) || Exit.hasInterrupts(exit)) return
-        if (Exit.isFailure(exit)) return soltar(id)
-        const resto = (pendientes.get(id) ?? 1) - 1
-        if (resto <= 0) soltar(id)
-        else pendientes.set(id, resto)
+        const pendiente = pendientes.get(id)
+        if (!pendiente || Exit.hasInterrupts(exit)) return
+        if (Exit.isFailure(exit)) return terminar(id, "error")
+        pendiente.cantidad -= 1
+        if (pendiente.cantidad <= 0) terminar(id, "completed")
       }),
     ),
   )
+
+/** El núcleo solo llama a onPromote al pasar de primer plano a segundo. El marcador y la vigilancia
+ * deben existir antes de suscribir el aviso, pues puede entregarse mientras se guardan los metadatos. */
+const alPasar = Effect.fnUntraced(function* (
+  jobs: CoreBackgroundJob.Interface,
+  id: string,
+  title: string | undefined,
+  metadata: Record<string, unknown> | undefined,
+) {
+  if (typeof metadata?.["parentSessionId"] !== "string") return
+  marcar(id, title, metadata, yield* InstanceState.directory)
+  pendientes.set(id, { cantidad: 1, padre: metadata["parentSessionId"] })
+  // La ejecución original no pasó por vigilar. Se espera el final del trabajo completo, incluidas las ampliaciones.
+  yield* jobs.wait({ id }).pipe(
+    Effect.flatMap((fin) =>
+      Effect.sync(() => {
+        if (!fin.info || fin.info.status === "running" || !pendientes.has(id)) return
+        if (fin.info.status === "completed" || fin.info.status === "error") return terminar(id, fin.info.status)
+        soltar(id)
+      }),
+    ),
+    Effect.forkDetach({ startImmediately: true }),
+  )
+})
 
 /** Keeps the legacy service instance-scoped while sharing the core registry engine. */
 const layer = Layer.effect(
@@ -76,53 +120,56 @@ const layer = Layer.effect(
       start: (input) =>
         InstanceState.useEffect(state, (jobs) =>
           Effect.gen(function* () {
-            if (!esAyudanteDeFondo(input.type, input.metadata) || !input.id || !TrabajosDisco.idValido(input.id))
-              return yield* jobs.start(input)
-            // Si ya hay uno vivo con ese id, `start` no lanza nada nuevo: no se toca su marcador.
-            const previo = yield* jobs.get(input.id)
-            if (previo?.status === "running") return yield* jobs.start(input)
             const id = input.id
-            const directory = yield* InstanceState.directory
-            marcar(id, input.title, input.metadata, directory)
-            pendientes.set(id, 1)
-            return yield* jobs.start({ ...input, run: vigilar(id, input.run) })
+            if (input.type !== TASK_JOB_TYPE || !id || !TrabajosDisco.idValido(id)) return yield* jobs.start(input)
+            // Si ya hay uno vivo con ese id, `start` no lanza nada nuevo: no se toca su marcador.
+            const previo = yield* jobs.get(id)
+            if (previo?.status === "running") return yield* jobs.start(input)
+            // En primer plano no hay marcador que releve a la lápida: se retira al terminar, no si se interrumpe.
+            if (!esAyudanteDeFondo(input.type, input.metadata))
+              return yield* jobs.start({
+                ...input,
+                onPromote: alPasar(jobs, id, input.title, input.metadata).pipe(Effect.andThen(input.onPromote ?? Effect.void)),
+                run: input.run.pipe(
+                  Effect.onExit((exit) =>
+                    Effect.sync(() => {
+                      if (!Exit.hasInterrupts(exit)) TrabajosDisco.removeTombstone(id)
+                    }),
+                  ),
+                ),
+              })
+            const marcado = marcar(id, input.title, input.metadata, yield* InstanceState.directory)
+            pendientes.set(id, { cantidad: 1, padre: String(input.metadata?.["parentSessionId"]) })
+            const info = yield* jobs.start({ ...input, run: vigilar(id, input.run) }).pipe(
+              // Si no llegó a arrancar, fuera el marcador nuevo y se conserva la lápida.
+              Effect.onError(() =>
+                jobs.get(id).pipe(
+                  Effect.map((job) => {
+                    if (job?.status === "running" || !pendientes.delete(id)) return
+                    TrabajosDisco.removeMarker(id)
+                  }),
+                ),
+              ),
+            )
+            // Ya en marcha: el marcador releva a la lápida. Si no se pudo escribir, la lápida sigue siendo el único rastro.
+            if (marcado) TrabajosDisco.removeTombstone(id)
+            return info
           }),
         ),
       extend: (input) =>
         InstanceState.useEffect(state, (jobs) =>
           Effect.gen(function* () {
-            if (!pendientes.has(input.id)) return yield* jobs.extend(input)
-            pendientes.set(input.id, (pendientes.get(input.id) ?? 0) + 1)
+            const pendiente = pendientes.get(input.id)
+            if (!pendiente) return yield* jobs.extend(input)
+            pendiente.cantidad += 1
             const extendido = yield* jobs.extend({ ...input, run: vigilar(input.id, input.run) })
-            if (!extendido) pendientes.set(input.id, Math.max(1, (pendientes.get(input.id) ?? 1) - 1))
+            if (!extendido) pendiente.cantidad -= 1
             return extendido
           }),
         ),
       wait: (input) => InstanceState.useEffect(state, (jobs) => jobs.wait(input)),
       waitForPromotion: (id) => InstanceState.useEffect(state, (jobs) => jobs.waitForPromotion(id)),
-      promote: (id) =>
-        InstanceState.useEffect(state, (jobs) =>
-          Effect.gen(function* () {
-            const previo = yield* jobs.get(id)
-            const info = yield* jobs.promote(id)
-            // Un ayudante de primer plano que pasa a segundo plano también queda con marcador (su ejecución ya corre sin vigilar:
-            // el borrado lo hacen `cancel` o el ciclo de vida al terminar, ver abajo).
-            if (info && previo && previo.metadata?.["background"] !== true && esAyudanteDeFondo(info.type, info.metadata) && TrabajosDisco.idValido(id)) {
-              marcar(id, info.title, info.metadata, yield* InstanceState.directory)
-              pendientes.set(id, 1)
-              // Sin envoltorio en la ejecución original: se vigila el final del trabajo aparte.
-              yield* jobs.wait({ id }).pipe(
-                Effect.flatMap((fin) =>
-                  Effect.sync(() => {
-                    if (fin.info && fin.info.status !== "running" && pendientes.has(id)) soltar(id)
-                  }),
-                ),
-                Effect.forkDetach({ startImmediately: true }),
-              )
-            }
-            return info
-          }),
-        ),
+      promote: (id) => InstanceState.useEffect(state, (jobs) => jobs.promote(id)),
       cancel: (id) =>
         InstanceState.useEffect(state, (jobs) =>
           Effect.gen(function* () {

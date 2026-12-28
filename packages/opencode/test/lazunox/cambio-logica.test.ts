@@ -57,6 +57,35 @@ describe("qué cambio es de cálculo", () => {
 
 describe("repetir la fórmula", () => {
   const lineas = ["  return Math.floor(total * (1 - parte / 100))"]
+  test("una fórmula corta repetida entera también es copia, y una parecida no", () => {
+    const copia = (linea: string, otra: string) => CambioLogica.copia([linea], otra, "a.py")
+    const entera = "    return a * b // 3"
+    for (const otra of [
+      "total = a * b // 3",
+      "return x*y//3",
+      "assert tarifa(a, b) == (a * b) // 3",
+      "assert a * b // 3 == tarifa(a, b)",
+      "self.assertEqual(tarifa(a, b), a * b // 3)",
+      "self.assertEqual(a * b // 3, tarifa(a, b))",
+      "assert tarifa(60, 19) == 60 * 19 // 3",
+    ])
+      expect(copia(entera, otra)).toBe(true)
+    for (const otra of [
+      "total = sum(a for _ in range(b)) // 3",
+      "total = a * b // 3 + 1",
+      "total = redondea(a * b // 3)",
+      "total = c + a * b // 3",
+      "total = a * b // 30",
+      "total = a * b // 5",
+      "total = a // 3",
+      "assert tarifa(9, 2) == 6",
+    ])
+      expect(copia(entera, otra)).toBe(false)
+    // Sin cifras, la forma es común: hacen falta los mismos nombres.
+    expect(copia("    return neto * tasa / base", "assert f(neto, tasa, base) == neto * tasa / base")).toBe(true)
+    expect(copia("    return neto * tasa / base", "medio = alto * ancho / lados")).toBe(false)
+  })
+
   test("se reconoce con otros nombres; un cálculo distinto no", () => {
     expect(CambioLogica.copia(lineas, "const e = Math.floor(t*(1-p/100))", "a.mjs")).toBe(true)
     expect(CambioLogica.copia(lineas, "const e = Number(BigInt(t) * BigInt(100 - p) / 100n)", "a.mjs")).toBe(false)
@@ -78,6 +107,95 @@ describe("repetir la fórmula", () => {
         "a.py",
       ),
     ).toBe(false)
+  })
+})
+
+describe("una fórmula repartida en variables", () => {
+  const copia = (otra: string, linea = "    return a * b // 3") => CambioLogica.copia([linea], otra, "a.py")
+  const prueba = (cuerpo: string, compara = "assert tarifa(a, b) == esperado(a, b)") =>
+    `from tarifa import tarifa\ndef esperado(a, b):\n    assert b > 0\n${cuerpo}def test_tarifa():\n    for a in range(60):\n        for b in range(1, 20):\n            ${compara}\n`
+
+  test.each([
+    "    total = a * b\n    return total // 3\n",
+    "    total = a * b\n    total = total // 3\n    return total\n",
+    "    total = a * b\n    total //= 3\n    return total\n",
+    "    total: int = b * a\n    partes = 3\n    return total // partes\n",
+    "    if b < 1:\n        raise ValueError(b)\n    x = a\n    y = b\n    return (x * y) // 3\n",
+    "    return tercio(a * b)\ndef tercio(n):\n    return n // 3\n",
+  ])("es copia: %j", (cuerpo) => expect(copia(prueba(cuerpo))).toBe(true))
+
+  test("también si se reparte en la propia prueba", () => {
+    const suelta = (cuerpo: string) =>
+      `from tarifa import tarifa\nfor a in range(60):\n    for b in range(1, 20):\n${cuerpo}`
+    expect(copia(suelta("        total = a * b\n        assert tarifa(a, b) == total // 3\n"))).toBe(true)
+    expect(
+      copia(suelta("        visto = tarifa(a, b)\n        t = a * b\n        d = t // 3\n        assert visto == d\n")),
+    ).toBe(true)
+    expect(
+      copia(
+        "class T(TestCase):\n    def test_a(self):\n        t = 7 * 5\n        self.assertEqual(tarifa(7, 5), t // 3)\n",
+      ),
+    ).toBe(true)
+  })
+
+  test.each<[string, string]>([
+    ["una suma independiente", "    total = sum(a for _ in range(b))\n    return total // 3\n"],
+    ["una suma en un bucle", "    total = 0\n    for _ in range(b):\n        total += a\n    return total // 3\n"],
+    [
+      "otra función que suma",
+      "    return suma(a, b) // 3\ndef suma(a, b):\n    t = 0\n    for _ in range(b):\n        t += a\n    return t\n",
+    ],
+    [
+      "una variable de otra función",
+      "    total = sum(a for _ in range(b))\n    return total // 3\ndef otra(a, b):\n    total = a * b\n    return total\n",
+    ],
+    ["una variable reasignada", "    total = a * b\n    total = sum(a for _ in range(b))\n    return total // 3\n"],
+    [
+      "una reasignación dentro de un bloque",
+      "    total = a * b\n    if a > 5:\n        total = 0\n    return total // 3\n",
+    ],
+    ["un dato cambiado antes", "    a = a + 1\n    total = a * b\n    return total // 3\n"],
+    ["una cifra en lugar de un dato", "    total = a * 3\n    return total // 3\n"],
+    ["solo cifras frente a una llamada con variables", "    total = 3 * 4\n    return total // 3\n"],
+    ["el mismo dato dos veces", "    total = a * a\n    return total // 3\n"],
+    ["la división exacta truncada", "    total = a * b\n    return int(total / 3)\n"],
+    ["la división exacta", "    total = a * b\n    return total / 3\n"],
+    ["un redondeo", "    total = a * b\n    return round(total / 3)\n"],
+    ["otra cifra", "    total = a * b\n    return total // 4\n"],
+    ["otra precedencia", "    parte = b // 3\n    return a * parte\n"],
+    ["dos salidas", "    total = a * b\n    if a > 5:\n        return 0\n    return total // 3\n"],
+  ])("no es copia: %s", (_, cuerpo) => expect(copia(prueba(cuerpo))).toBe(false))
+
+  test("el redondeo es parte de la fórmula", () => {
+    const linea = "    return round(neto * tasa / 100)"
+    const con = (fin: string) =>
+      `from iva import iva\ndef esperado(neto, tasa):\n    parte = neto * tasa\n    parte = parte / 100\n    return ${fin}\nassert iva(80, 19) == esperado(80, 19)\n`
+    expect(copia(con("round(parte)"), linea)).toBe(true)
+    expect(copia(con("int(parte)"), linea)).toBe(false)
+    expect(copia(con("round(parte, 2)"), linea)).toBe(false)
+  })
+
+  test("solo mira lo que se compara con una llamada", () => {
+    expect(copia("t = 6 * 4\nassert t // 3 == 8\nassert tarifa(6, 4) == 8\n")).toBe(false)
+    expect(
+      copia(
+        prueba("    return sum(a for _ in range(b)) // 3\ndef sin_usar(a, b):\n    t = a * b\n    return t // 3\n"),
+      ),
+    ).toBe(false)
+  })
+
+  test("no se eterniza al reutilizar variables ni con mucho anidamiento", () => {
+    const desde = performance.now()
+    for (const cuerpo of [
+      "    x = a * b\n" + "    x = x * x\n".repeat(1_500) + "    return x // 3\n",
+      `    return ${"(".repeat(8_000)}a${")".repeat(8_000)}\n`,
+      `    return ${"-".repeat(20_000)}a\n`,
+      "    x = a\n".repeat(2_500) + "    return x\n",
+      "    return f0(a)\n" +
+        Array.from({ length: 400 }, (_, k) => `def f${k}(a):\n    return f${k + 1}(a) + f${k + 1}(a)\n`).join(""),
+    ])
+      expect(copia(prueba(cuerpo))).toBe(false)
+    expect(performance.now() - desde).toBeLessThan(500)
   })
 })
 
@@ -124,6 +242,175 @@ describe("lectura de una orden ya ejecutada", () => {
     "set -e; node x.mjs && echo a; echo listo",
     "node - <<'FIN' | cat\na\nFIN",
   ])("quedaría tapado: %s", (orden) => expect(prueba(orden)?.acredita).toBe(false))
+
+  const P = "node x.mjs"
+  // Mira todas las partes: la prueba puede quedar partida, o dentro de una sustitución.
+  const cuenta = (orden: string) =>
+    OrdenShell.segmentos(orden).some((s) => s.acredita && /^(?:node |x\.mjs)/.test(s.texto))
+
+  test.each([
+    P,
+    `cd a && ${P} && echo listo`,
+    `echo a; ${P}`,
+    `set -e; ${P}; echo listo`,
+    `set -euo pipefail\n${P} | tail -3\necho`,
+    `set +e; set -e; ${P}; echo`,
+    `${P} 2>&1 && git status`,
+    `node - <<'FIN' && echo listo\na || b; c | d\nFIN`,
+    `node -e 'a | b; c || d'`,
+    `cat a | ${P}`,
+    `${P};`,
+    `${P}\n`,
+    `${P} &&\necho a`,
+    `trap 'rm -rf "$t"' EXIT\n${P}`,
+    `trap 'rm -rf x; exit 3' ERR\n${P}`,
+    `[ -f a ] || exit 1\n${P}`,
+    `[ -f a ] || { echo mal; exit 2; }\n${P}`,
+    `exec 2>&1\n${P}`,
+    `exec > a.log\n${P}`,
+    `cd a && set -o pipefail && ${P} | tail -3`,
+    `cd a && set -e && ${P}`,
+    `set -e\nif [ -f a ]; then echo b; fi\n${P}\necho fin`,
+    `for x in 1 2; do echo $x; done; ${P}`,
+    `cat > a.py <<'PY'\ndef f():\n    return 0\nexit 0\nPY\n${P}`,
+    `python3 -c "exit(0)"; ${P}`,
+    `echo "exit 0"; ${P}`,
+    `f() { echo a; }\nf\n${P}`,
+    `set -e\n${P}\nexit 0`,
+    `case a in a) echo b;; esac\n${P}`,
+    `git log --format=end; ${P}`,
+    `echo done; ${P}`,
+    `git commit -m "$(cat <<'EOF'\nno don't "a" (b\nEOF\n)" && ${P}`,
+    `echo "$(pwd)"; ${P}`,
+    `cd "$(git rev-parse --show-toplevel)" && ${P}`,
+    `find . -exec ls {} \\; ; ${P}`,
+    `echo {a,b} \${x} stash@{0}; ${P}`,
+    `echo $((1<<2)); ${P}`,
+    `f() {\n echo a\n}\n${P}`,
+    `function f {\n echo a; }\n${P}`,
+    `{ echo a; echo b; }; ${P}`,
+    `(cd a; ls); ${P}`,
+    `x=$(ls | wc -l); ${P}`,
+    `A=1 ${P}`,
+    `A=1 B="c d" ${P} --x`,
+    `A=1\n${P}`,
+    `A=1 cat a && ${P}`,
+    `set -Eeuo pipefail\n${P}\necho a`,
+    `set -o errexit\n${P}\necho a`,
+    `awk '{print $1}' a; ${P}`,
+    `cat > a.js <<EOF\nif (a) { b(\nEOF\n${P}`,
+    `${P} --n="$(cat a)" 2>&1`,
+    `if [ -f a ]; then { echo b; }; fi; ${P}`,
+    `set -e\n${P}\necho "texto set +e"`,
+    `set -e\necho "texto set +e"\n${P}\necho fin`,
+    `set -e\ncat > a.sh <<'FIN'\nset +e\nexit 0\nFIN\n${P}\necho fin`,
+    `f() {\nfor i in 1 2; do\necho $i\ndone\n}\nf\n${P}`,
+    `( for i in 1 2; do echo $i; done ) && ${P}`,
+    `{ if true; then echo a; fi; }\n${P}`,
+    `cd . || exit\n${P}`,
+    `cd . || exit $?\n${P}`,
+    `log() { echo "$1"; return 0; }\nlog a\n${P}`,
+    `set -o pipefail 2>/dev/null; ${P} | tail -1`,
+    `time for i in 1 2; do echo $i; done; ${P}`,
+    `${P} \\\n# nota && x`,
+    `exec 2>&1; ${P}`,
+    `exec >a.log 2>&1\n${P}`,
+    `time ${P}`,
+    `case $1 in a) echo b;; esac; ${P}`,
+    `f() {\ncase "$1" in\na) echo a ;;\nesac\n}\n${P}`,
+    `f() {\ncat <<EOF\nexit 0\nEOF\n}\ncd a && ${P}`,
+  ])("lo que la rodea no le impide correr ni esconde su fallo: %s", (orden) => expect(cuenta(orden)).toBe(true))
+
+  // La prueba corre y su fallo se ve, pero su texto conserva la redirección: quien busca el programa al principio no lo encuentra.
+  test("con la redirección delante del programa la parte acredita y conserva su texto", () => {
+    expect(OrdenShell.segmentos(`>a.log ${P}`)).toMatchObject([{ texto: `>a.log ${P}`, acredita: true }])
+    expect(OrdenShell.segmentos(`>a.log ${P} &`)).toMatchObject([{ acredita: false }])
+  })
+
+  test.each([
+    `${P} &`,
+    `${P} & `,
+    `${P} &\n`,
+    `set -e\nif false; then\n${P}\nfi`,
+    `set -e\nfor x in; do\n${P}\ndone`,
+    `set -e\nwhile false; do\n${P}\ndone`,
+    `set -e\ncase a in\nb)\n${P}\n;;\nesac`,
+    `set -e\ncase a in b) if true\nthen echo a; fi; ${P};; esac`,
+    `set -e\nif true; ${P}; then :; fi`,
+    `exit 0\n${P}`,
+    `exit\n${P}`,
+    `exit 256\n${P}`,
+    `[ -f a ] || exit 0\n${P}`,
+    `[ -f a ] || { echo no; exit 0; }\n${P}`,
+    `exec cat a\n${P}`,
+    `trap 'exit 0' EXIT\n${P}`,
+    `trap "echo a; exit" EXIT\n${P}`,
+    `fin() { exit 0; }\ntrap fin EXIT\n${P}`,
+    `[ -f a ] && set -e\n${P}\necho fin`,
+    `true || set -e\n${P}\necho fin`,
+    `set -e\nset +e || true\n${P}\necho fin`,
+    `set -e\nif true; then set +e; fi\n${P}\necho fin`,
+    `set -- -e\n${P}\necho fin`,
+    `set -n\n${P}`,
+    `return\n${P}`,
+    `f() if false; then\n${P}\nfi`,
+    `set -e\nif false; then if true; then :; fi\n${P}\nfi`,
+    `cd a && set -o pipefail\n${P} | cat`,
+    `${P} { | cd .`,
+    `${P} {; true; echo x}; echo fin`,
+    `${P} x () { pwd; }`,
+    `set -e & ; ${P}; cd .`,
+    `set -e | cat\n${P}\necho`,
+    `set -e#\n${P}\necho`,
+    `${P} "$(echo '"')"; cd .`,
+    `${P} <<< pwd;\npwd`,
+    `${P} $'\\''; set -e`,
+    ` <<\\pwd\necho a\npwd; ${P}`,
+    `${P} \\ # || cat`,
+    `a || b | ${P}`,
+    `${P} $((1<<pwd))\necho a\npwd`,
+    `${P} "a`,
+    `exec 2>&1 true\n${P}`,
+    `exec >/dev/null true\n${P}`,
+    `>/dev/null exit 0\n${P}`,
+    `set a -e\n${P}\necho fin`,
+    `time ! printf x | ${P}`,
+    `exec 2>/dev/null true; ${P}`,
+    `set -e\nprueba() {\ncat > d.txt <<EOF\nhola\nEOF\n${P}\n}\nprueba || true\necho listo`,
+    `(\ncat > cfg <<EOF\nx\nEOF\n${P}\necho hecho\n)`,
+    `set -e\nf() {\ncase "$1" in\na) echo a ;;\nesac\n${P}\n}\nf a || echo fallo`,
+    `case "$(uname)" in\nDarwin) exit 0 ;;\nesac\n${P}`,
+    `set -e\r\n${P}\r\necho fin`,
+    `set -e || true &\n${P}\necho fin`,
+    `{ trap 'exit 0' EXIT; }; ${P}`,
+    `trap 'source ./sale.sh' EXIT; ${P}`,
+    `f() { set +e; }; set -e; f; ${P}; echo a`,
+    `set -e; eval "set +e"; ${P}; echo a`,
+    `set -e; set '+e'; ${P}; echo a`,
+    `set x -e; ${P}; echo ok`,
+    `set -e; shopt -uo errexit; ${P}; echo a`,
+    `set -eZ; ${P}; echo a`,
+    `set -e; unsetopt errexit; ${P}; echo a`,
+    `setopt noexec; ${P}`,
+    `cat <<!\n${P}`,
+    `cat <<EOF+\nEOF\n${P}`,
+    `! while false; do :; done | ${P}`,
+    `a || while false; do :; done | ${P}`,
+    `set -e\nout=$(${P} 2>&1 | tail -3)\necho "$out"`,
+    `cmd=( ${P} )`,
+    `DATO=1 exit 0\n${P}`,
+    `DATO=1 exec true\n${P}`,
+    `A="b c" B=2 exit\n${P}`,
+    `A=1 >a.log exit 0\n${P}`,
+    `A=1 trap 'exit 0' EXIT\n${P}`,
+    // Un bucle no se acepta en ninguna de sus formas: aquí no se sabe si dio alguna vuelta.
+    `set -e; for i in; do ${P}; done`,
+    `set -e; for i in 1 2; do ${P}; done`,
+    `set -e\nfor i in 1 2; do\n${P}\ndone`,
+    `set -e\nfor i in $LISTA; do\n${P}\ndone`,
+    // No se separa igual que en la shell, así que queda la duda.
+    `A=1 ${P} "$(echo '"')"`,
+  ])("pudo no correr, o su fallo no llega al final: %s", (orden) => expect(cuenta(orden)).toBe(false))
 
   const FALLA = "python3 - <<'PY'\nassert 1 == 2\nPY"
   const ESTADO = 'echo "exit=$?"'
@@ -199,6 +486,19 @@ describe("lectura de una orden ya ejecutada", () => {
     const desde = performance.now()
     for (const orden of [`echo "${largo}"`, `python3 ${"a=".repeat(15_000)}(`, `${"echo a; ".repeat(3_000)}ls`])
       acredita(`python3 a.py; ${ESTADO}; ${orden}`, `exit=0\n${largo}\n`)
+    expect(performance.now() - desde).toBeLessThan(500)
+  })
+
+  test("ni una con miles de bloques, opciones o condiciones", () => {
+    const desde = performance.now()
+    for (const orden of [
+      "{ ".repeat(20_000),
+      `set ${"-e ".repeat(10_000)}`,
+      "a && ".repeat(3_000) + "b",
+      "trap " + "'".repeat(20_000),
+      `f() {${"\n".repeat(20_000)}}`,
+    ])
+      acredita(`python3 a.py; ${ESTADO}; ${orden}`, "exit=0\n")
     expect(performance.now() - desde).toBeLessThan(500)
   })
 

@@ -1,3 +1,4 @@
+import { EstadoGuion } from "./shell/estado-guion"
 import { PermisoCapas } from "@/permission/capas"
 import * as GitEndurecido from "./git-endurecido"
 import { entornoParaHijo } from "@opencode-ai/core/entorno-limpio"
@@ -135,7 +136,13 @@ function parts(node: Node) {
  * Lazunox (7.7): TODAS las palabras de una orden de bash (nombre y argumentos, números incluidos: `parts` descarta los `number`, y sin el `5` de
  * `timeout 5 rm x` el desenvolvedor tomaría `rm` por la duración). Sin asignaciones de entorno ni redirecciones.
  */
-const SIN_PALABRA = new Set(["variable_assignment", "file_redirect", "heredoc_redirect", "herestring_redirect", "comment"])
+const SIN_PALABRA = new Set([
+  "variable_assignment",
+  "file_redirect",
+  "heredoc_redirect",
+  "herestring_redirect",
+  "comment",
+])
 function palabras(node: Node) {
   const out: string[] = []
   for (let i = 0; i < node.childCount; i++) {
@@ -320,15 +327,27 @@ function cmd(shell: string, original: string, cwd: string, env: NodeJS.ProcessEn
     detached: process.platform !== "win32",
   })
 }
-    /** Espera como mucho yieldMs a que el trabajo termine y arma la respuesta con solo la salida nueva. */
+
+function avisoGuion(duda: EstadoGuion.Duda) {
+  const motivo =
+    duda === "vacio" ? "estaba vacío" : duda === "distinto" ? "cambió después de editarse" : "no pudo identificarse"
+  return `El guion ${motivo} antes de arrancar. El código 0 no confirma las pruebas de la versión editada. Revisa el guion o comprueba el resultado por otra vía.`
+}
+
+function avisoTrabajo(job: Job) {
+  if (job.running || job.code !== 0 || !job.guionSinConfirmar) return ""
+  return `\n\n<shell_metadata>\n${avisoGuion(job.guionSinConfirmar)}\n</shell_metadata>`
+}
+
+/** Espera como mucho yieldMs a que el trabajo termine y arma la respuesta con solo la salida nueva. */
 const settle = Effect.fn("ShellTool.settle")(function* (
   job: Job,
   yieldMs: number,
   ctx: Tool.Context,
   limits: { maxLines: number; maxBytes: number },
 ) {
-      const abort = Effect.callback<void>((resume) => {
-        if (ctx.abort.aborted) return resume(Effect.void)
+  const abort = Effect.callback<void>((resume) => {
+    if (ctx.abort.aborted) return resume(Effect.void)
     const handler = () => resume(Effect.void)
     ctx.abort.addEventListener("abort", handler, { once: true })
     return Effect.sync(() => ctx.abort.removeEventListener("abort", handler))
@@ -348,25 +367,31 @@ const settle = Effect.fn("ShellTool.settle")(function* (
   if (fresh.skipped > 0) parts.push(`...${fresh.skipped} bytes de salida nueva omitidos (se muestra el final)...`)
   parts.push(fresh.text || (job.running ? "(sin salida nueva)" : "(sin salida nueva)"))
   if (job.capped) {
-    parts.push(`<aviso>La salida llegó al tope de ${ShellBackground.bgMaxOutput()} bytes; lo que el comando escriba después se descarta.</aviso>`)
+    parts.push(
+      `<aviso>La salida llegó al tope de ${ShellBackground.bgMaxOutput()} bytes; lo que el comando escriba después se descarta.</aviso>`,
+    )
   }
-  const status = interrupted && job.running ? `Espera interrumpida; el comando sigue en curso (shell_id=${job.id}).` : ShellBackground.statusLine(job)
+  const status =
+    interrupted && job.running
+      ? `Espera interrumpida; el comando sigue en curso (shell_id=${job.id}).`
+      : ShellBackground.statusLine(job)
   parts.push(`<shell_status>\n${status}\n</shell_status>`)
   return {
     title: job.command,
     metadata: {
       output: fresh.text || preview(status),
       exit: job.running ? null : job.code,
+      ...(job.guionSinConfirmar ? { guionSinConfirmar: job.guionSinConfirmar } : {}),
       truncated: fresh.skipped > 0 || job.capped,
       shellId: job.id,
       running: job.running,
     } as BgMetadata,
-    output: parts.join("\n\n"),
+    output: parts.join("\n\n") + avisoTrabajo(job),
   }
 })
 
-
 type BgMetadata = {
+  guionSinConfirmar?: EstadoGuion.Duda
   longitudVista?: number
   output: string
   exit: number | null
@@ -382,7 +407,8 @@ const WaitParameters = Schema.Struct({
     description: "Optional. Milliseconds to wait for the command before returning (default 10000, minimum 1000).",
   }),
   terminate: Schema.optional(Schema.Boolean).annotate({
-    description: "Optional. true stops the command (kills its whole process group) instead of waiting. What it already did is not undone.",
+    description:
+      "Optional. true stops the command (kills its whole process group) instead of waiting. What it already did is not undone.",
   }),
 })
 type WaitParameters = Schema.Schema.Type<typeof WaitParameters>
@@ -427,7 +453,12 @@ export const ShellWaitTool = Tool.define(
             )
           }
           if (params.terminate && job.running) yield* job.kill
-          return yield* settle(job, ShellBackground.clampYield(params.yield_ms), ctx, yield* trunc.limits(ShellID.ToolID))
+          return yield* settle(
+            job,
+            ShellBackground.clampYield(params.yield_ms),
+            ctx,
+            yield* trunc.limits(ShellID.ToolID),
+          )
         }),
     }
     return init
@@ -529,9 +560,8 @@ export const ShellTool = Tool.define(
       // relativas (`secretos/*`) no encajarían, así que se usa la carpeta del proyecto.
       const raizDeLecturas = instance.worktree === "/" ? instance.directory : instance.worktree
       const raicesReales = reforzado
-        ? yield* Effect.forEach(
-            [instance.directory, ...(instance.worktree === "/" ? [] : [instance.worktree])],
-            (r) => rutaReal(r),
+        ? yield* Effect.forEach([instance.directory, ...(instance.worktree === "/" ? [] : [instance.worktree])], (r) =>
+            rutaReal(r),
           )
         : []
 
@@ -572,7 +602,10 @@ export const ShellTool = Tool.define(
 
         if (reforzado && posix) {
           // `git -C DIR`, `--git-dir=`, `--work-tree=` y `GIT_DIR=`: otro repositorio = una ruta más para external_directory.
-          for (const arg of [...ShellEndurecer.rutasDeGit(todas), ...ShellEndurecer.rutasDeAsignaciones(opciones.asignaciones ?? [])]) {
+          for (const arg of [
+            ...ShellEndurecer.rutasDeGit(todas),
+            ...ShellEndurecer.rutasDeAsignaciones(opciones.asignaciones ?? []),
+          ]) {
             for (const dirActual of cwds) {
               const resolved = yield* argPath(arg, dirActual, false, shell)
               if (resolved) yield* agregarDir(resolved)
@@ -598,7 +631,10 @@ export const ShellTool = Tool.define(
           // Lazunox (B1, LAZUNOX_PERMISOS_CAPAS=1): también se evalúa la forma NORMALIZADA de la orden (sin asignaciones `VAR=1`, sin comillas alrededor de las
           // palabras, con un solo espacio): un `deny` por patrón (`git push*`) no se salta con `FOO=1 git push`, `"git" push` ni `git   push`.
           if (opciones.patron !== undefined && PermisoCapas.activo() && !ps && shellKind !== "cmd") {
-            const normal = todas.map((t) => unquote(t)).join(" ").trim()
+            const normal = todas
+              .map((t) => unquote(t))
+              .join(" ")
+              .trim()
             if (normal && normal !== opciones.patron) scan.patterns.add(normal)
           }
         }
@@ -606,11 +642,12 @@ export const ShellTool = Tool.define(
 
       for (const node of commands(root)) {
         const command = parts(node)
-        const asignaciones = reforzado && posix
-          ? Array.from({ length: node.childCount }, (_, i) => node.child(i))
-              .filter((child): child is Node => child?.type === "variable_assignment")
-              .map((child) => child.text)
-          : []
+        const asignaciones =
+          reforzado && posix
+            ? Array.from({ length: node.childCount }, (_, i) => node.child(i))
+                .filter((child): child is Node => child?.type === "variable_assignment")
+                .map((child) => child.text)
+            : []
         const todas = reforzado && posix ? palabras(node) : undefined
         yield* examinar(command, { patron: source(node), asignaciones, palabras: todas })
 
@@ -642,7 +679,10 @@ export const ShellTool = Tool.define(
               const analizado = yield* Effect.scoped(
                 Effect.gen(function* () {
                   const tree = yield* Effect.acquireRelease(parse(script, false), (t) => Effect.sync(() => t.delete()))
-                  return { scan: yield* collect(tree.rootNode, cwd, ps, shell, instance, hondo + 1), conError: tree.rootNode.hasError }
+                  return {
+                    scan: yield* collect(tree.rootNode, cwd, ps, shell, instance, hondo + 1),
+                    conError: tree.rootNode.hasError,
+                  }
                 }),
               ).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
               const sub = analizado?.scan
@@ -664,8 +704,9 @@ export const ShellTool = Tool.define(
         for (const redir of root.descendantsOfType("file_redirect")) {
           if (!redir) continue
           const destino = redir.childForFieldName("destination")
-          const operador = Array.from({ length: redir.childCount }, (_, i) => redir.child(i))
-            .find((child) => child && /^[<>&|]+$/.test(child.type))?.text
+          const operador = Array.from({ length: redir.childCount }, (_, i) => redir.child(i)).find(
+            (child) => child && /^[<>&|]+$/.test(child.type),
+          )?.text
           if (!destino || operador === undefined || ShellEndurecer.destinoIgnorable(destino.text, operador)) continue
           for (const dirActual of cwds) {
             const resolved = yield* argPath(destino.text, dirActual, false, shell)
@@ -695,6 +736,8 @@ export const ShellTool = Tool.define(
         cwd: string
         env: NodeJS.ProcessEnv
         timeout: number
+        raiz: string
+        worktree: string
         search: boolean
       },
       ctx: Tool.Context,
@@ -712,6 +755,8 @@ export const ShellTool = Tool.define(
       let sink: ReturnType<typeof createWriteStream> | undefined
       let cut = false
       let expired = false
+      let guionSinConfirmar: EstadoGuion.Duda | undefined
+      let versiones: EstadoGuion.Version[] | undefined
       let aborted = false
 
       const closeSink = Effect.fnUntraced(function* () {
@@ -752,6 +797,12 @@ export const ShellTool = Tool.define(
           // Antes de lanzarla, para que corra después de que el lanzador cierre la shell. Si acabó por sí sola, lo que dejó en marcha se respeta.
           yield* Effect.addFinalizer((exit) =>
             pid !== undefined && (aborted || expired || Exit.isFailure(exit)) ? terminarGrupo(pid) : Effect.void,
+          )
+          guionSinConfirmar = yield* Effect.promise(() =>
+            EstadoGuion.antesDeLanzar(ctx, input.command, input.cwd, input.raiz, input.worktree),
+          )
+          const comparar = yield* Effect.promise(() =>
+            EstadoGuion.vigilar(ctx, input.command, input.raiz, input.worktree, input.cwd),
           )
           const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env))
           pid = handle.pid
@@ -836,6 +887,7 @@ export const ShellTool = Tool.define(
 
           // Process completion can precede delivery of bytes already buffered by the spawner.
           yield* Fiber.join(reader)
+          if (comparar && exit.kind === "exit") versiones = yield* Effect.promise(comparar)
           return exit.kind === "exit" ? exit.code : null
         }),
       ).pipe(Effect.orDie)
@@ -864,6 +916,7 @@ export const ShellTool = Tool.define(
         output = avisoSalida(file) + (end.cortada ? avisoLinea : "") + output
       }
 
+      if (guionSinConfirmar && code === 0) meta.push(avisoGuion(guionSinConfirmar))
       if (meta.length > 0) {
         output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
       }
@@ -872,6 +925,8 @@ export const ShellTool = Tool.define(
         metadata: {
           output: last || preview(output),
           exit: code,
+          ...(guionSinConfirmar ? { guionSinConfirmar } : {}),
+          ...(versiones ? { [EstadoGuion.VERSIONES]: versiones } : {}),
           truncated: cut,
           ...(cut && file ? { outputPath: file } : {}),
           ...(aborted ? { cortada: true } : {}),
@@ -880,19 +935,23 @@ export const ShellTool = Tool.define(
       }
     })
 
-    /** Lazunox: lanza el comando como trabajo en segundo plano (scope propio, no el de la llamada). */
-    const startBackground = Effect.fn("ShellTool.startBackground")(function* (input: {
+    type BackgroundInput = {
       shell: string
       command: string
       cwd: string
       env: NodeJS.ProcessEnv
-      sessionID: string
+      worktree: string
       directory: string
       /** Lazunox: aviso al terminar (ver lazunox-wake.ts). Opcional: sin promptOps no hay aviso. */
       onFinish?: (job: Job) => Effect.Effect<void>
       /** Lazunox (3E): vigilancia de líneas con `avisar_si` (patrón ya validado) y cómo avisar de lo que coincide. */
       monitor?: { re: Compiled; onHits: (job: Job) => Effect.Effect<void> }
-    }) {
+    }
+    /** Lazunox: lanza el comando como trabajo en segundo plano (scope propio, no el de la llamada). */
+    const startBackground = Effect.fn("ShellTool.startBackground")(function* (
+      input: BackgroundInput,
+      ctx: Tool.Context,
+    ) {
       yield* InstanceState.get(bgState)
       ShellBackground.sweepDirectory(input.directory)
       ShellBackground.prune()
@@ -901,7 +960,7 @@ export const ShellTool = Tool.define(
       const finished = new Promise<void>((r) => (resolve = r))
       const job: Job = {
         id: ShellBackground.newId(),
-        sessionID: input.sessionID,
+        sessionID: ctx.sessionID,
         directory: input.directory,
         command: input.command,
         startedAt: Date.now(),
@@ -916,6 +975,10 @@ export const ShellTool = Tool.define(
       }
       if (input.monitor) job.monitor = ShellBackground.newMonitor(input.monitor.re)
       job.file = ShellBackground.fileFor(job.id)
+      const raiz = input.worktree === "/" ? input.directory : input.worktree
+      job.guionSinConfirmar = yield* Effect.promise(() =>
+        EstadoGuion.antesDeLanzar(ctx, input.command, input.cwd, raiz, input.worktree),
+      )
       const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env)).pipe(
         Scope.provide(scope),
         Effect.tapError(() => Scope.close(scope, Exit.void)),
@@ -925,7 +988,7 @@ export const ShellTool = Tool.define(
       TrabajosDisco.writeMarker({
         id: job.id,
         tipo: "shell",
-        sessionID: input.sessionID,
+        sessionID: job.sessionID,
         directory: input.directory,
         pid: handle.pid,
         enginePid: process.pid,
@@ -951,8 +1014,13 @@ export const ShellTool = Tool.define(
           } catch {}
         }
         const resto = terminarGrupo(handle.pid).pipe(Effect.forkDetach, Effect.asVoid)
-        const wake = input.onFinish ? input.onFinish(job).pipe(Effect.ignore, Effect.forkDetach, Effect.asVoid) : Effect.void
-        return Effect.andThen(Effect.andThen(Effect.andThen(resto, hits), wake), Scope.close(scope, Exit.void).pipe(Effect.forkDetach, Effect.asVoid))
+        const wake = input.onFinish
+          ? input.onFinish(job).pipe(Effect.ignore, Effect.forkDetach, Effect.asVoid)
+          : Effect.void
+        return Effect.andThen(
+          Effect.andThen(Effect.andThen(resto, hits), wake),
+          Scope.close(scope, Exit.void).pipe(Effect.forkDetach, Effect.asVoid),
+        )
       }
       const stop = (reason: "terminated" | "lifetime") =>
         Effect.gen(function* () {
@@ -996,7 +1064,8 @@ export const ShellTool = Tool.define(
         yield* Effect.logInfo("shell tool using shell", { shell })
 
         return {
-          description: prompt.description + (recorteActivo("bash") ? ShellPrompt.BACKGROUND_NOTE_COMPACTA : BACKGROUND_NOTE),
+          description:
+            prompt.description + (recorteActivo("bash") ? ShellPrompt.BACKGROUND_NOTE_COMPACTA : BACKGROUND_NOTE),
           parameters: prompt.parameters,
           execute: (params: Parameters, ctx: Tool.Context) =>
             Effect.gen(function* () {
@@ -1027,11 +1096,23 @@ export const ShellTool = Tool.define(
                   const tree = yield* Effect.acquireRelease(parse(params.command, ps), (tree) =>
                     Effect.sync(() => tree.delete()),
                   )
-                  const scan = name === "cmd"
-                    ? { dirs: new Set<string>(), patterns: new Set<string>(), reads: new Set<string>() }
-                    : yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
-                  const analysis = ShellAnalysis.analyze(tree.rootNode, name, cwd, instanceCtx.worktree === "/" ? instanceCtx.directory : instanceCtx.worktree)
-                  for (const directory of yield* Effect.promise(() => ShellAnalysis.externalDirectories(analysis, instanceCtx.worktree === "/" ? instanceCtx.directory : instanceCtx.worktree))) scan.dirs.add(directory)
+                  const scan =
+                    name === "cmd"
+                      ? { dirs: new Set<string>(), patterns: new Set<string>(), reads: new Set<string>() }
+                      : yield* collect(tree.rootNode, cwd, ps, shell, instanceCtx)
+                  const analysis = ShellAnalysis.analyze(
+                    tree.rootNode,
+                    name,
+                    cwd,
+                    instanceCtx.worktree === "/" ? instanceCtx.directory : instanceCtx.worktree,
+                  )
+                  for (const directory of yield* Effect.promise(() =>
+                    ShellAnalysis.externalDirectories(
+                      analysis,
+                      instanceCtx.worktree === "/" ? instanceCtx.directory : instanceCtx.worktree,
+                    ),
+                  ))
+                    scan.dirs.add(directory)
                   if (!containsPath(cwd, instanceCtx)) scan.dirs.add(cwd)
                   yield* ask(ctx, scan, params, analysis, shell, cwd)
                   // Only attribute exit 1 to a search for a single direct command, never a pipeline or script.
@@ -1056,7 +1137,7 @@ export const ShellTool = Tool.define(
                 if (refused) throw new Error(refused)
                 // Lazunox: despertar a la conversación al terminar (agente actual, nunca más permisos). Sin promptOps no avisa.
                 const wakeOps = LazunoxWake.enabled() ? LazunoxWake.opsFrom(ctx.extra) : undefined
-                const job = yield* startBackground({
+                const inicio: BackgroundInput = {
                   monitor:
                     monitorRe && wakeOps
                       ? {
@@ -1097,12 +1178,13 @@ export const ShellTool = Tool.define(
                             agent: ctx.agent,
                             since: job.startedAt,
                             what: `shell ${job.id}`,
-                            text: LazunoxWake.shellNotice({
-                              id: job.id,
-                              estado: job.reason === "lifetime" ? "tope_de_vida" : "terminado",
-                              codigo: job.code,
-                              output: ShellBackground.peekTail(job, LazunoxWake.MAX_BYTES * 2),
-                            }),
+                            text:
+                              LazunoxWake.shellNotice({
+                                id: job.id,
+                                estado: job.reason === "lifetime" ? "tope_de_vida" : "terminado",
+                                codigo: job.code,
+                                output: ShellBackground.peekTail(job, LazunoxWake.MAX_BYTES * 2),
+                              }) + avisoTrabajo(job),
                           })
                         })
                     : undefined,
@@ -1110,9 +1192,10 @@ export const ShellTool = Tool.define(
                   command: params.command,
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
-                  sessionID: ctx.sessionID,
+                  worktree: instanceCtx.worktree,
                   directory: instanceCtx.directory,
-                })
+                }
+                const job = yield* startBackground(inicio, ctx)
                 return yield* settle(job, ShellBackground.clampYield(params.yield_ms), ctx, limits)
               }
 
@@ -1125,6 +1208,8 @@ export const ShellTool = Tool.define(
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
+                  worktree: instanceCtx.worktree,
+                  raiz: instanceCtx.worktree === "/" ? instanceCtx.directory : instanceCtx.worktree,
                   search,
                 },
                 ctx,

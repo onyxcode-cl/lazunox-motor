@@ -9,9 +9,11 @@ import { Provider } from "@/provider/provider"
 import { Session } from "@/session/session"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { SessionProcessor } from "@/session/processor"
+import { candadoDe } from "@/session/paralelismo"
 import { SessionTools } from "@/session/tools"
 import { Tool } from "@/tool/tool"
 import { ToolRegistry } from "@/tool/registry"
+import { vigenciaEdicion } from "@/session/vigencia-edicion"
 import { Truncate } from "@/tool/truncate"
 import { Plugin } from "@/plugin"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -175,3 +177,129 @@ it.effect("preserves running tool start time across metadata updates", () =>
     }
   }),
 )
+
+it.live("Detener permite que execute termine y conserva los ganchos de una herramienta de proyecto llamada read", () =>
+  Effect.gen(function* () {
+    const ctrl = new AbortController()
+    const eventos: string[] = []
+    const registro = yield* ToolRegistry.Service
+    const tools = yield* SessionTools.resolve({
+      agent,
+      model,
+      session: { id: sessionID, permission: [] } as unknown as Session.Info,
+      processor: {
+        message: { id: messageID } as SessionV1.Assistant,
+        updateToolCall: () => Effect.die("unused"),
+        completeToolCall: () => Effect.sync(() => void eventos.push("guardado")),
+      },
+      bypassAgentCheck: false,
+      messages: [],
+      promptOps: {} as never,
+    }).pipe(
+      Effect.provideService(ToolRegistry.Service, {
+        ...registro,
+        tools: () =>
+          Effect.succeed([
+            {
+              id: "read",
+              description: "lectura de proyecto",
+              parameters: Schema.Struct({}),
+              execute: () =>
+                Effect.gen(function* () {
+                  yield* Effect.promise(async () => ctrl.abort())
+                  return { title: "read", metadata: {}, output: "listo" }
+                }),
+            },
+          ]),
+      }),
+      Effect.provideService(Plugin.Service, {
+        ...fakePlugin,
+        trigger: (nombre, _input, output) =>
+          Effect.sync(() => {
+            eventos.push(nombre)
+            return output
+          }),
+      }),
+    )
+    const resultado = yield* Effect.promise(() =>
+      Promise.resolve(tools.read!.execute!({}, { toolCallId: callID, abortSignal: ctrl.signal, messages: [] })),
+    ).pipe(Effect.timeout("2 seconds"))
+    expect(resultado).toMatchObject({ output: "listo" })
+    expect(eventos).toEqual(["tool.execute.before", "tool.execute.after", "guardado"])
+  }),
+)
+
+for (const caso of ["escritura", "lectura", "escritura sin comprobación"] as const)
+  it.live(`Detener entre la concesión del turno y su reanudación no ejecuta la herramienta: ${caso}`, () =>
+    Effect.gen(function* () {
+      const id = SessionID.create()
+      const ctrl = new AbortController()
+      const eventos: string[] = []
+      const registro = yield* ToolRegistry.Service
+      const clave = caso === "lectura" ? "read" : "edit"
+      const tools = yield* SessionTools.resolve({
+        agent,
+        model,
+        session: { id, permission: [] } as unknown as Session.Info,
+        processor: {
+          message: { id: messageID } as SessionV1.Assistant,
+          updateToolCall: () => Effect.die("unused"),
+          completeToolCall: () => Effect.sync(() => void eventos.push("guardado")),
+          ...(caso === "escritura" ? { vigencia: vigenciaEdicion(process.cwd()) } : {}),
+          alEjecutar: () => {
+            eventos.push("reloj")
+            return undefined
+          },
+        },
+        bypassAgentCheck: false,
+        messages: [],
+        promptOps: {} as never,
+      }).pipe(
+        Effect.provideService(ToolRegistry.Service, {
+          ...registro,
+          tools: () =>
+            Effect.succeed([
+              {
+                id: clave,
+                description: "de proyecto",
+                parameters: Schema.Struct({}),
+                execute: () =>
+                  Effect.sync(() => {
+                    eventos.push("cuerpo")
+                    return { title: "", metadata: {}, output: "hecho" }
+                  }),
+              },
+            ] satisfies Tool.Def[]),
+        }),
+        Effect.provideService(Plugin.Service, {
+          ...fakePlugin,
+          trigger: (nombre, _entrada, salida) =>
+            Effect.sync(() => {
+              eventos.push(nombre)
+              return salida
+            }),
+        }),
+      )
+      const candado = candadoDe(id)
+      const soltar = yield* Effect.promise(() => candado.adquirir("escritura"))
+      const llamada = Promise.resolve(
+        tools[clave].execute!({}, { toolCallId: callID, abortSignal: ctrl.signal, messages: [] }),
+      ).then(
+        () => "terminó",
+        () => "rechazada",
+      )
+      expect(candado.estado.esperando).toBe(1)
+      // La concesión es inmediata; quien esperaba no se reanuda hasta la siguiente microtarea.
+      soltar()
+      expect(candado.estado.esperando).toBe(0)
+      ctrl.abort()
+      expect(yield* Effect.promise(() => llamada)).toBe("rechazada")
+      expect(eventos).toEqual([])
+      expect(candado.estado).toEqual({ lectores: 0, escritor: false, esperando: 0 })
+
+      // El turno siguiente no queda bloqueado.
+      const libre = { toolCallId: "otra", abortSignal: new AbortController().signal, messages: [] }
+      yield* Effect.promise(async () => tools[clave].execute!({}, libre))
+      expect(eventos).toContain("cuerpo")
+    }),
+  )

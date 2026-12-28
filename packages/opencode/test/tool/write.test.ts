@@ -59,6 +59,15 @@ const run = Effect.fn("WriteToolTest.run")(function* (
 })
 
 describe("tool.write", () => {
+  it.instance("solo conserva la marca de archivos de prueba ya escritos", () =>
+    Effect.gen(function* () {
+      const filePath = path.join((yield* TestInstance).directory, "prueba.py")
+      expect((yield* run({ filePath, content: "print(1)" })).metadata).not.toHaveProperty("selloGuion")
+      const result = yield* run({ filePath, content: "assert 2 + 2 == 4" })
+      expect(result.metadata.selloGuion).toMatch(/^[a-f0-9]{64}$/)
+    }),
+  )
+
   it.instance("dice que no cambió nada cuando el archivo ya tenía ese contenido, y no lo confunde con uno nuevo o distinto", () =>
     Effect.gen(function* () {
       const filePath = path.join((yield* TestInstance).directory, "lista.md")

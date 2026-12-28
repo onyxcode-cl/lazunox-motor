@@ -185,6 +185,35 @@ describe("session.llm.ai-sdk adapter", () => {
   // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- tests defensive adapter branches outside AI SDK's current typed surface
   const uncheckedAdapterEvent = (input: unknown) => input as AISDKAdapterEvent
 
+  test("solo el error de una entrada detenida se convierte en fin de flujo", async () => {
+    const fallo = new Error("conexión perdida")
+    for (const cancelar of [false, true]) {
+      const ctrl = new AbortController()
+      const pendiente = Promise.withResolvers<void>()
+      const liberar = Promise.withResolvers<void>()
+      const lector = LLMAISDK.entradaDelProveedor(
+        new ReadableStream<string>({
+          start(control) {
+            control.enqueue("primera parte")
+          },
+          async pull(control) {
+            pendiente.resolve()
+            await liberar.promise
+            control.error(fallo)
+          },
+        }),
+        ctrl.signal,
+      ).getReader()
+      expect((await lector.read()).value).toBe("primera parte")
+      const siguiente = lector.read()
+      await pendiente.promise
+      if (cancelar) ctrl.abort()
+      liberar.resolve()
+      if (cancelar) expect((await siguiente).done).toBe(true)
+      else await expect(siguiente).rejects.toBe(fallo)
+    }
+  })
+
   test("maps AI SDK stream chunks without losing session-visible fields", async () => {
     const metadata = { openai: { itemID: "item-1" } }
     const events = await adapt([

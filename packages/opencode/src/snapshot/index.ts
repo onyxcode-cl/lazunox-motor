@@ -438,9 +438,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const allow = all.filter((item) => !ignored.has(item))
           if (!allow.length) return { completa }
 
-          const large = new Set(
+          // Los archivos ya guardados se actualizan o eliminan incluso si crecieron por encima del límite.
+          const added = untracked.filter((item) => !ignored.has(item))
+          const block = new Set(
             (yield* Effect.all(
-              allow.map((item) =>
+              added.map((item) =>
                 fs
                   .stat(path.join(state.worktree, item))
                   .pipe(Effect.catch(() => Effect.void))
@@ -455,7 +457,6 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               { concurrency: 8 },
             )).filter((item): item is string => Boolean(item)),
           )
-          const block = new Set(untracked.filter((item) => large.has(item)))
           // El proyecto puede editar sus exclusiones mientras enumeramos los archivos.
           if ((yield* read(file)).trimEnd() !== rules) return
           if (block.size) yield* sync(rules, Array.from(block))

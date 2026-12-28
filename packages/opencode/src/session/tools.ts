@@ -15,6 +15,7 @@ import {
   formatBytes,
 } from "@/mcp/invocar"
 import { McpCatalog } from "@/mcp/catalog"
+import { PermisoCapas } from "@/permission/capas"
 import { Permission } from "@/permission"
 import { Tool } from "@/tool/tool"
 import { ToolJsonSchema } from "@/tool/json-schema"
@@ -41,7 +42,7 @@ import { isRecord } from "@/util/record"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { marcaModoPlan } from "./plan-modo"
 import { metadatosGuardados, resultadoParaElModelo } from "./sanitizar-partes"
-import { conCandado, esSoloLectura, mcpSoloLectura, recordarMcp } from "./paralelismo"
+import { activo as candadoActivo, conCandado, esSoloLectura, mcpSoloLectura, recordarMcp } from "./paralelismo"
 import { activa as repararActiva, repararEntrada } from "@/tool/reparar-entrada"
 import { Politica } from "@/permission/politica"
 
@@ -55,7 +56,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
   session: Session.Info
-  processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall">
+  processor: Pick<
+    SessionProcessor.Handle,
+    "message" | "updateToolCall" | "completeToolCall" | "alGuardarSalida" | "alEjecutar" | "vigencia"
+  >
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
   promptOps: TaskPromptOps
@@ -151,6 +155,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     },
     agent: input.agent.name,
     messages: input.messages,
+    lecturaPermitida: (patron) => PermisoCapas.decidir(efectivoDeLlamada().efectivo, "read", patron).action === "allow",
     metadata: (val) =>
       input.processor.updateToolCall(options.toolCallId, (match) => {
         if (!["running", "pending"].includes(match.state.status)) return match
@@ -165,8 +170,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           },
         }
       }),
-    ask: (req) =>
-      permission
+    // Code Mode copia este contexto para una celda que puede sobrevivir al paso. Seguir su señal propia.
+    // Si alguien extrae ask del contexto, se conserva la señal original de la llamada.
+    ask(req) {
+      return permission
         .ask({
           ...req,
           // Lazunox (H4): el motor (no la herramienta) dice qué agente pide el permiso; lo lee `rutas-protegidas`.
@@ -176,8 +183,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           tool: { messageID: input.processor.message.id, callID: options.toolCallId },
           // Lazunox (B1): UNA función arma las reglas (`Permission.efectivo`); con LAZUNOX_PERMISOS_CAPAS apagada es el mismo `merge` de siempre.
           ...efectivoDeLlamada(),
-        })
-        .pipe(Effect.orDie),
+        }, this?.abort ?? options.abortSignal)
+        .pipe(Effect.orDie)
+    },
   })
 
   for (const item of yield* registry.tools({
@@ -195,6 +203,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         return run.promise(
           Effect.gen(function* () {
             const ctx = context(args, options)
+            const alGuardar = input.processor.alGuardarSalida
+            if (item.id === "task_wait" && alGuardar) ctx.alGuardarSalida = (confirmar) => alGuardar(options.toolCallId, confirmar)
             // PreToolUse puede reemplazar los argumentos en el mismo objeto después de emitir la llamada.
             const plan = item.id === "todowrite" ? JSON.stringify(args) : undefined
             yield* plugin.trigger(
@@ -542,10 +552,33 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         const preparado = reparada && reparada.cambios.length > 0 ? reparada.valor : rawArgs
         const diferida = key === ToolSearch.MCP_CALL && isRecord(preparado) ? preparado.tool : undefined
         const args = typeof diferida === "string" && control?.has(diferida) ? rawArgs : preparado
-        return conCandado(input.session.id, esSoloLectura(key) || mcpLectura(key, args), opts.abortSignal, async () =>
-          // Lazunox (7.5, nivel 2): con LAZUNOX_SANITIZAR_MODELO=1 la salida de comandos llega al modelo sin secretos.
-          resultadoParaElModelo(key, await original(args as never, opts)),
-        )
+        const lectura = esSoloLectura(key) || mcpLectura(key, args)
+        const medir = !lectura && candadoActivo()
+        return conCandado(input.session.id, lectura, opts.abortSignal, async () => {
+          const vigencia = medir ? input.processor.vigencia : undefined
+          let permisos: ReturnType<typeof efectivoDeLlamada> | undefined
+          const leer = (patron: string) => {
+            permisos ??= efectivoDeLlamada()
+            return PermisoCapas.decidir(permisos.efectivo, "read", patron).action === "allow"
+          }
+          const revisar = vigencia
+            ? await vigencia.iniciar(opts.toolCallId, leer, opts.abortSignal).catch(() => undefined)
+            : undefined
+          // Detener puede llegar entre la concesión del turno y este punto. Lo que no empezó ya no empieza.
+          opts.abortSignal?.throwIfAborted()
+          const terminar = medir ? input.processor.alEjecutar?.(opts.toolCallId, key) : undefined
+          let archivos: string[] = []
+          try {
+            const salida = await original(args as never, opts)
+            if (revisar && isRecord(args) && isRecord(salida) && isRecord(salida.metadata))
+              archivos = writtenFiles(key, args, salida.metadata)
+            // Lazunox (7.5, nivel 2): con LAZUNOX_SANITIZAR_MODELO=1 la salida de comandos llega al modelo sin secretos.
+            return resultadoParaElModelo(key, salida)
+          } finally {
+            terminar?.()
+            await revisar?.(archivos).catch(() => undefined)
+          }
+        })
       }) as typeof def.execute
     }
     return tools

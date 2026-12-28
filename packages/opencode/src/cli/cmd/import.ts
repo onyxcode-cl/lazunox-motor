@@ -2,6 +2,7 @@ import type { Session as SDKSession, Message, Part } from "@opencode-ai/sdk/v2"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
 import { MessageV2 } from "../../session/message-v2"
+import { Vuelta } from "../../session/vuelta"
 import { CliError, effectCmd } from "../effect-cmd"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable, MessageTable, PartTable } from "@opencode-ai/core/session/sql"
@@ -193,7 +194,8 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     .run()
     .pipe(Effect.orDie)
 
-  for (const msg of exportData.messages) {
+  // Cada mensaje entra entero o no entra: cortado antes de la marca, un pedido detenido quedaría como uno normal.
+  const importar = Effect.fnUntraced(function* (msg: ExportData["messages"][number]) {
     const msgInfo = decodeMessageInfo(msg.info) as SessionV1.Info
     const { id, sessionID: _, ...msgData } = msgInfo
     yield* db
@@ -223,7 +225,12 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
         .run()
         .pipe(Effect.orDie)
     }
-  }
+    // Un pedido detenido también se guarda protegido al traerlo de un archivo.
+    if (yield* Vuelta.tieneMarca(db, msgInfo.id))
+      yield* Vuelta.guardar(db, msgInfo, yield* Vuelta.leerOriginales(db, msgInfo.id))
+  })
+  for (const msg of exportData.messages)
+    yield* db.transaction(() => importar(msg), { behavior: "immediate" }).pipe(Effect.orDie)
 
   process.stdout.write(`Imported session: ${exportData.info.id}`)
   process.stdout.write(EOL)

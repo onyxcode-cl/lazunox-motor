@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
-import { identificador } from "@/session/comando-verificacion"
+import { identificador, seguimiento } from "@/session/comando-verificacion"
 import { EvidenciaTurno } from "@/session/evidencia-turno"
 import { SessionReminders } from "@/session/reminders"
 import { Objetivo } from "@/session/objetivo"
@@ -161,6 +161,30 @@ describe("pruebas exigidas por el objetivo", () => {
 })
 
 describe("comprobaciones en segundo plano", () => {
+  test("shell_wait con duda de guion no acredita un cero ni oculta un fallo", () => {
+    for (const origen of ["lanzamiento", "espera"]) {
+      for (const exit of [0, 7]) {
+        const registro = seguimiento()
+        const inicio = iniciar()
+        const fin = esperar(exit)
+        Object.assign((origen === "lanzamiento" ? inicio : fin).state.metadata, { guionSinConfirmar: "distinto" })
+        expect(registro.resultado(inicio, sessionID)).toBeUndefined()
+        expect(registro.resultado(fin, sessionID)?.resultado).toBe(exit === 0 ? undefined : "fallida")
+        expect(registro.resultado(esperar(0), sessionID)).toBeUndefined()
+        registro.resultado(iniciar("sh_otro"), sessionID)
+        expect(registro.resultado(esperar(0, "sh_otro"), sessionID)?.resultado).toBe("correcta")
+      }
+    }
+  })
+
+  test("el guion en segundo plano que termina al lanzamiento solo acredita ceros sin duda", () => {
+    for (const exit of [0, 7]) {
+      const inicio = iniciar()
+      Object.assign(inicio.state.metadata, { exit, running: false, guionSinConfirmar: "vacio" })
+      expect(seguimiento().resultado(inicio, sessionID)?.resultado).toBe(exit === 0 ? undefined : "fallida")
+    }
+  })
+
   test("el resultado final cuenta en su turno y permite corregir un fallo sin repetir la ejecución", () => {
     const fallo = turno([[iniciar("sh_a")], [esperar(1, "sh_a")]], false)
     const nuevo = turno([[iniciar()], [esperar(null)]])

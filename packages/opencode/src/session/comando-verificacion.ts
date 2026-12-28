@@ -47,6 +47,7 @@ function termino(part: SessionV1.ToolPart) {
   if (part.tool !== "bash" && part.tool !== "shell") return false
   if (part.metadata?.providerExecuted || part.state.status !== "completed") return false
   const meta = part.state.metadata
+  if (meta?.exit === 0 && meta.guionSinConfirmar) return false
   return !meta?.running && !meta?.interrupted && Number.isSafeInteger(meta?.exit) && meta.exit >= 0
 }
 
@@ -230,11 +231,22 @@ function delPlan(part: SessionV1.ToolPart, info?: SessionV1.Assistant) {
 
 /** Un seguimiento por petición. shell_wait no incluye el comando: solo se vincula al lanzamiento local observado. */
 export function seguimiento() {
-  type Inicio = { datos: Dato[]; sessionID: string; messageID: string; inicio: number; version: number }
+  type Inicio = {
+    datos: Dato[]
+    sessionID: string
+    messageID: string
+    inicio: number
+    version: number
+    guionSinConfirmar?: boolean
+  }
   const trabajos = new Map<string, Inicio | null>()
   // Manda el último lote que lanzó la orden. Dentro de un lote paralelo prevalece cualquier fallo.
   const recientes = new Map<string, { messageID: string; fallo: boolean }>()
-  const comprobacion = (dato: Dato, exit: number, { datos: _, ...inicio }: Inicio): Comprobacion => {
+  const comprobacion = (
+    dato: Dato,
+    exit: number,
+    { datos: _, guionSinConfirmar: _duda, ...inicio }: Inicio,
+  ): Comprobacion => {
     const { acredita, sola, ...resto } = dato
     return {
       ...resto,
@@ -265,6 +277,7 @@ export function seguimiento() {
       // Un resultado se consume una vez. Esperar otra vez no revalida una prueba antigua.
       trabajos.set(shell, null)
       if (!Number.isSafeInteger(metadata.exit) || metadata.exit < 0) return []
+      if (metadata.exit === 0 && (trabajo.guionSinConfirmar || metadata.guionSinConfirmar)) return []
       return vigentes.flatMap((d) => {
         const lote = d.id ? recientes.get(d.id) : undefined
         if (metadata.exit === 0 && lote?.fallo) return []
@@ -282,7 +295,14 @@ export function seguimiento() {
         trabajos.set(shell, null)
         return []
       }
-      trabajos.set(shell, { datos, sessionID, messageID: part.messageID, inicio: time.start, version })
+      trabajos.set(shell, {
+        datos,
+        sessionID,
+        messageID: part.messageID,
+        inicio: time.start,
+        version,
+        guionSinConfirmar: Boolean(metadata.guionSinConfirmar),
+      })
       for (const { id } of datos)
         if (id && recientes.get(id)?.messageID !== part.messageID)
           recientes.set(id, { messageID: part.messageID, fallo: false })

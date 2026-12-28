@@ -105,6 +105,7 @@ export function stream(input: StreamInput): StreamResult {
       Effect.gen(function* () {
         const settlements = yield* FiberSet.make<void>()
         const results = yield* Queue.unbounded<LLMEvent, Cause.Done>()
+        const locales = new Set<string>()
         const provider = input.llmClient
           .stream(
             LLMRequest.update(request, {
@@ -112,6 +113,13 @@ export function stream(input: StreamInput): StreamResult {
             }),
           )
           .pipe(
+            // Reservar el id antes de lanzar la fibra, sin esperar a que se publique el resultado.
+            Stream.filter((event) => {
+              if (event.type !== "tool-call" || event.providerExecuted || !event.id) return true
+              if (locales.has(event.id)) return false
+              locales.add(event.id)
+              return true
+            }),
             Stream.flatMap((event) =>
               event.type !== "tool-call" || event.providerExecuted
                 ? Stream.make(event)

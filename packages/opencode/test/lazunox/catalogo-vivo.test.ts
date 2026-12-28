@@ -7,6 +7,7 @@ import { Effect, Layer } from "effect"
 import { Env } from "@/env"
 import { Plugin } from "@/plugin"
 import { Provider } from "@/provider/provider"
+import * as Respaldo from "@/session/respaldo"
 import { testEffect } from "../lib/effect"
 
 // El catálogo cambia con el motor en marcha. En la misma carpeta, la lista, el modelo y la barrera de «solo gratis» usan el mismo precio.
@@ -180,6 +181,146 @@ describe("catálogo vivo", () => {
       publicado.actual = catalogo(PAGO)
       expect(yield* listado(provider)).toMatchObject(PAGO)
     }),
+  )
+
+  it.instance("al arrancar solo se convierten los modelos de los proveedores que se usan", () =>
+    Effect.gen(function* () {
+      const leidos = { simulado: 0, ajeno: 0 }
+      const contar = (id: keyof typeof leidos) => {
+        const { models, ...resto } = catalogo(GRATIS)["simulado"]!
+        return {
+          ...resto,
+          id,
+          env: id === "simulado" ? resto.env : ["OTRA_CLAVE"],
+          models: new Proxy(models, {
+            ownKeys: (destino) => {
+              leidos[id]++
+              return Reflect.ownKeys(destino)
+            },
+          }),
+        }
+      }
+      const provider = yield* empezar({ simulado: contar("simulado"), ajeno: contar("ajeno") })
+      expect(Object.keys(yield* provider.list())).toEqual(["simulado"])
+      const modelo = yield* provider.getModel(ID, CAMBIA)
+      expect(yield* provider.getLanguage(modelo, true)).toBeDefined()
+      expect(leidos.simulado).toBeGreaterThan(0)
+      expect(leidos.ajeno).toBe(0)
+      // Preguntar por el otro lo convierte entonces, y se siguen sugiriendo sus modelos.
+      const falta = yield* provider.getModel(ProviderV2.ID.make("ajeno"), ModelV2.ID.make("cambi")).pipe(Effect.flip)
+      expect(falta._tag === "ProviderModelNotFoundError" && falta.suggestions).toContain("cambia")
+      expect(leidos.ajeno).toBe(1)
+    }),
+  )
+
+  // Sin `limit`: la conversión de ese registro falla.
+  const ROTO = { id: "roto", name: "roto", cost: GRATIS }
+  const AJENO = ProviderV2.ID.make("ajeno")
+  const ajeno = { ajeno: { id: "ajeno", name: "Ajeno", env: [], models: { roto: ROTO } } } as unknown as Record<
+    string,
+    ModelsDev.Provider
+  >
+  const conRoto = (tarifa: Tarifa) => {
+    const { simulado } = catalogo(tarifa)
+    return { simulado: { ...simulado!, models: { roto: ROTO, ...simulado!.models } } } as unknown as Record<
+      string,
+      ModelsDev.Provider
+    >
+  }
+
+  it.instance("un registro mal publicado se omite él solo, y pedirlo da el error tipado", () =>
+    Effect.gen(function* () {
+      const provider = yield* empezar({ ...conRoto(GRATIS), ...ajeno })
+      expect(Object.keys((yield* provider.list())[ID]!.models)).toEqual(["fijo", "cambia"])
+      expect(yield* provider.getLanguage(yield* provider.getModel(ID, CAMBIA), true)).toBeDefined()
+      for (const [de, id] of [
+        [ID, "roto"],
+        [ID, "inexistente"],
+        [AJENO, "roto"],
+        [AJENO, "inexistente"],
+      ] as const)
+        expect((yield* provider.getModel(de, ModelV2.ID.make(id)).pipe(Effect.flip))._tag).toBe(
+          "ProviderModelNotFoundError",
+        )
+      const todos = Object.fromEntries(
+        Object.entries(publicado.actual).map(([id, item]) => [id, Provider.fromModelsDevProvider(item)]),
+      )
+      expect(Provider.toPublicList(todos, publicado.actual, true).map((p) => Object.keys(p.models))).toEqual([
+        ["fijo", "cambia"],
+        [],
+      ])
+      expect(Object.keys(Provider.defaultModelIDs(todos))).toEqual(["simulado"])
+    }),
+  )
+
+  it.instance("un respaldo explícito mal publicado se salta y se usa el siguiente gratuito", () =>
+    Effect.gen(function* () {
+      const provider = yield* empezar({ ...conRoto(PAGO), ...ajeno })
+      const respaldo = {
+        otro_proveedor: true,
+        modelos: ["ajeno/roto", "simulado/roto", "simulado/cambia", "simulado/fijo"],
+      }
+      const actual = { ...(yield* provider.getModel(ID, ModelV2.ID.make("fijo"))), id: ModelV2.ID.make("otro") }
+      const elegir = (modelos: string[]) =>
+        Respaldo.resolutor({
+          config: { getGlobal: () => Effect.succeed({ respaldo: { ...respaldo, modelos } }) },
+          provider,
+        })(actual)
+      expect((yield* elegir(respaldo.modelos.slice(0, 3))).modelos).toEqual([])
+      expect((yield* elegir(respaldo.modelos.slice(1))).modelos.map((m) => String(m.id))).toEqual(["fijo"])
+    }),
+  )
+
+  it.instance("al rehacer la lista cuenta solo lo que está en uso: lo ajeno roto no frena un precio nuevo", () =>
+    Effect.gen(function* () {
+      const provider = yield* empezar(catalogo(PAGO))
+      expect(yield* listado(provider)).toMatchObject(PAGO)
+      publicado.actual = { ...catalogo(GRATIS), ...ajeno }
+      expect(yield* listado(provider)).toMatchObject(GRATIS)
+      const lista = yield* provider.list()
+      publicado.actual = conRoto(PAGO)
+      expect(yield* provider.list()).toBe(lista)
+      // Se conserva la lista, pero el límite gratuito mira la última tarifa publicada.
+      const modelo = yield* provider.getModel(ID, CAMBIA)
+      expect((yield* provider.getLanguage(modelo, true).pipe(Effect.flip))._tag).toBe("ProviderCostNotFreeError")
+      expect(yield* provider.getLanguage(yield* provider.getModel(ID, ModelV2.ID.make("fijo")), true)).toBeDefined()
+    }),
+  )
+
+  it.instance(
+    "una tarifa ilegible nunca vale como gratuita, aunque la configuración diga que cuesta cero",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* empezar(conRoto(GRATIS))
+        for (const id of ["roto", "alias"]) {
+          const modelo = yield* provider.getModel(ID, ModelV2.ID.make(id))
+          expect(modelo.cost.unverified).toBe(true)
+          expect((yield* provider.getLanguage(modelo, true).pipe(Effect.flip))._tag).toBe("ProviderCostNotFreeError")
+        }
+        // El registro pasa a ser ilegible después de haberse cargado bien como gratuito.
+        publicado.actual = catalogo(GRATIS)
+        const antes = yield* provider.getModel(ID, CAMBIA)
+        const roto = catalogo(GRATIS)
+        publicado.actual = {
+          simulado: {
+            ...roto["simulado"]!,
+            models: { ...roto["simulado"]!.models, cambia: { ...ROTO, id: "cambia" } },
+          },
+        } as unknown as Record<string, ModelsDev.Provider>
+        expect((yield* provider.getLanguage(antes, true).pipe(Effect.flip))._tag).toBe("ProviderCostNotFreeError")
+      }),
+    {
+      config: {
+        provider: {
+          simulado: {
+            models: {
+              roto: { cost: GRATIS, limit: { context: 1000, output: 100 } },
+              alias: { id: "roto", cost: GRATIS, limit: { context: 1000, output: 100 } },
+            },
+          },
+        },
+      },
+    },
   )
 
   it.instance("la lista marca como caducado solo lo que figuraba gratis con una tarifa publicada", () =>

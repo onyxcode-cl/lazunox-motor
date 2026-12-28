@@ -2,10 +2,61 @@ import { FinishReason, LLMEvent, ProviderMetadata, ToolResultValue } from "@open
 import { Effect, Schema } from "effect"
 import { type streamText } from "ai"
 import { errorMessage } from "@/util/error"
+import { isRecord } from "@/util/record"
 import { ProviderError } from "@/provider/error"
 
 type Result = Awaited<ReturnType<typeof streamText>>
 type AISDKEvent = Result["fullStream"] extends AsyncIterable<infer T> ? T : never
+
+// Al detener, la petición se corta con la señal original. Si el proveedor propaga ese corte como error de
+// lectura, ai@6.0.168 cierra también el canal de resultados y rechaza sin manejar las herramientas que siguen
+// terminando. Cerrar solo la entrada permite al SDK recogerlas. Sin la señal se conserva el error del proveedor.
+export function entradaDelProveedor<T>(origen: ReadableStream<T>, senal: AbortSignal) {
+  const lector = origen.getReader()
+  // El SDK ejecuta antes de que el procesador vea la llamada. Solo el primer despacho local
+  // de cada id pasa en esta respuesta, incluso si ya terminó cuando llega el duplicado.
+  const locales = new Set<string>()
+  const entradasRepetidas = new Set<string>()
+  const repetida = (parte: unknown) => {
+    if (!isRecord(parte)) return false
+    if (parte.type === "tool-call") {
+      const id = parte.toolCallId
+      if (parte.providerExecuted || typeof id !== "string" || !id) return false
+      if (locales.has(id)) return true
+      locales.add(id)
+    }
+    // Una nueva entrada del duplicado podría reabrir en el historial una llamada ya cerrada.
+    if (typeof parte.id !== "string") return false
+    if (parte.type === "tool-input-start") {
+      entradasRepetidas.delete(parte.id)
+      if (parte.providerExecuted || !locales.has(parte.id)) return false
+      entradasRepetidas.add(parte.id)
+      return true
+    }
+    if (parte.type === "tool-input-delta") return entradasRepetidas.has(parte.id)
+    if (parte.type === "tool-input-end") return entradasRepetidas.delete(parte.id)
+    return false
+  }
+  return new ReadableStream<T>({
+    async pull(control) {
+      for (;;) {
+        const parte = await lector.read().catch((error) => {
+          if (senal.aborted) return
+          lector.releaseLock()
+          throw error
+        })
+        if (!parte || parte.done) {
+          lector.releaseLock()
+          return control.close()
+        }
+        if (!repetida(parte.value)) return control.enqueue(parte.value)
+      }
+    },
+    cancel(motivo) {
+      return lector.cancel(motivo).finally(() => lector.releaseLock())
+    },
+  })
+}
 
 export function adapterState() {
   return {

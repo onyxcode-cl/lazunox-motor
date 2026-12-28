@@ -3,6 +3,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
+import { TrabajosDisco } from "@/tool/shell/trabajos-disco"
 import { Effect, Fiber, Latch, Layer, Scope, Context } from "effect"
 import { Session } from "./session"
 import { SessionID } from "./schema"
@@ -115,10 +116,7 @@ const layer = Layer.effect(
       yield* Effect.all([anotar ?? Effect.void, cierre], { concurrency: "unbounded", discard: true })
     })
 
-    const cancelIf = Effect.fn("SessionRunState.cancelIf")(function* (
-      sessionID: SessionID,
-      target: Runner.Target,
-    ) {
+    const cancelIf = Effect.fn("SessionRunState.cancelIf")(function* (sessionID: SessionID, target: Runner.Target) {
       const data = yield* InstanceState.get(state)
       return yield* data.runners.get(sessionID)?.cancelIf(target) ?? Effect.succeed(false)
     })
@@ -203,6 +201,9 @@ const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(f
   const matches = (job: BackgroundJob.Info) => {
     if (job.status !== "running") return false
     if (cancelled.has(job.id)) return false
+    // Una celda cedida conserva la señal propia hasta que se detiene su sesión.
+    if (job.type === TrabajosDisco.CELL_JOB_TYPE)
+      return typeof job.metadata?.sessionID === "string" && pending.has(job.metadata.sessionID)
     if (pending.has(job.id)) return true
     if (typeof job.metadata?.sessionId === "string" && pending.has(job.metadata.sessionId)) return true
     return typeof job.metadata?.parentSessionId === "string" && pending.has(job.metadata.parentSessionId)
@@ -216,6 +217,7 @@ const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(f
           Effect.tap(() =>
             Effect.sync(() => {
               cancelled.add(job.id)
+              if (job.type === TrabajosDisco.CELL_JOB_TYPE) return
               pending.add(job.id)
               if (typeof job.metadata?.sessionId === "string") pending.add(job.metadata.sessionId)
             }),

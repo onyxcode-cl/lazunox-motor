@@ -1,3 +1,4 @@
+import { EstadoGuion } from "./shell/estado-guion"
 import { Schema } from "effect"
 import * as path from "path"
 import { Effect } from "effect"
@@ -78,6 +79,7 @@ export const WriteTool = Tool.define(
           if ((yield* format.file(filepath)) && !source.utf16) {
             final = yield* Bom.syncFile(fs, filepath, desiredBom)
           }
+          const selloGuion = yield* Effect.promise(() => EstadoGuion.trasEdicion(filepath, final))
           const sinCambios = exists && final === contentOld && desiredBom === source.bom
           yield* events.publish(FileSystem.Event.Edited, { file: filepath })
           yield* events.publish(Watcher.Event.Updated, {
@@ -89,8 +91,8 @@ export const WriteTool = Tool.define(
           let output = sinCambios
             ? `Nothing changed. The file already had exactly this content (${contarLineas(final)} lines), so writing it again has no effect. If you meant to change it, the content you sent does not include that change yet.`
             : exists
-            ? "Wrote file successfully. Updated an existing file."
-            : "Wrote file successfully. Created a new file; no existing file was overwritten."
+              ? "Wrote file successfully. Updated an existing file."
+              : "Wrote file successfully. Created a new file; no existing file was overwritten."
           yield* lsp.touchFile(filepath, "document")
           const diagnostics = yield* lsp.diagnostics(filepath) // Lazunox (4B): con LAZUNOX_LSP=1 solo este archivo
           const normalizedFilepath = FSUtil.normalizePath(filepath)
@@ -113,6 +115,7 @@ export const WriteTool = Tool.define(
             metadata: {
               diagnostics,
               filepath,
+              ...(selloGuion ? { selloGuion } : {}),
               exists: exists,
               ...(sinCambios ? { sinCambios: true } : {}),
             },

@@ -18,7 +18,7 @@ import type { SessionPrompt } from "../../src/session/prompt"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
-import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { TaskTool, suscribirAviso, type TaskPromptOps } from "../../src/tool/task"
 import {
   IDS_MAX,
   MENSAJE_REANUDAR,
@@ -37,7 +37,7 @@ import { Provider } from "@/provider/provider"
 import { ToolRegistry } from "@/tool/registry"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { disposeAllInstances } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { pollWithTimeout, testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { InstanceState } from "@/effect/instance-state"
@@ -405,7 +405,7 @@ describe("marcador en disco del ayudante de fondo", () => {
     }),
   )
 
-  bg.instance("un ayudante de primer plano que pasa a segundo plano recibe marcador, y se borra al terminar", () =>
+  bg.instance("un ayudante de primer plano que pasa a segundo plano recibe marcador, y al terminar conserva el final hasta la entrega", () =>
     Effect.gen(function* () {
       const jobs = yield* BackgroundJob.Service
       const id = "ses_promovido1"
@@ -416,7 +416,22 @@ describe("marcador en disco del ayudante de fondo", () => {
       expect(fs.existsSync(markerFile(id))).toBe(true)
       yield* jobs.wait({ id })
       yield* Effect.sleep("100 millis")
-      expect(fs.existsSync(markerFile(id))).toBe(false)
+      // Aún no se ha entregado: el marcador guarda el final para que el resultado no se pierda.
+      expect(JSON.parse(fs.readFileSync(markerFile(id), "utf-8")).fin.estado).toBe("completed")
+      // Lo retira la entrega del aviso, una sola vez y con el resultado del trabajo.
+      const entregados: string[] = []
+      yield* suscribirAviso({
+        jobs,
+        id,
+        sessionID: "ses_x",
+        scope: yield* Scope.Scope,
+        entregar: (fin) => Effect.sync(() => void entregados.push(fin.output ?? "")),
+      })
+      yield* pollWithTimeout(
+        Effect.sync(() => (fs.existsSync(markerFile(id)) ? undefined : true)),
+        "el marcador no se retiró tras la entrega",
+      )
+      expect(entregados).toEqual(["fin"])
     }),
   )
 

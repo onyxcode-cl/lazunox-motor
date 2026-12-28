@@ -51,6 +51,17 @@ export const fromPromise = <T>(fn: () => Promise<T> | T): Effect.Effect<T> =>
     return yield* Effect.promise(() => Promise.resolve(restoreWorkspace(workspace, () => fn())))
   })
 
+/** Limita la señal de una llamada al efecto que puede interrumpirse, sin cancelar las operaciones posteriores. */
+export function conSenal<A, E, R>(tarea: Effect.Effect<A, E, R>, senal?: AbortSignal) {
+  if (!senal) return tarea
+  return Effect.withFiber((fibra) => {
+    if (senal.aborted) return Effect.interrupt
+    const cortar = () => fibra.interruptUnsafe()
+    senal.addEventListener("abort", cortar, { once: true })
+    return tarea.pipe(Effect.ensuring(Effect.sync(() => senal.removeEventListener("abort", cortar))))
+  })
+}
+
 export function make(): Effect.Effect<Shape> {
   return Effect.gen(function* () {
     const ctx = yield* Effect.context()

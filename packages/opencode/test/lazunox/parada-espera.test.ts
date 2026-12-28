@@ -438,23 +438,18 @@ describe("la unión con los pedidos guardados", () => {
         const x = yield* montar()
         const { id } = yield* x.nueva()
         const A = yield* x.detenido(id, "A")
-        const llegada = yield* Deferred.make<void>()
-        const paso = yield* Deferred.make<void>()
-        const original = x.revert.cleanup
-        const espia = spyOn(x.revert, "cleanup").mockImplementationOnce((session) =>
-          Deferred.succeed(llegada, undefined).pipe(
-            Effect.andThen(Deferred.await(paso)),
-            Effect.andThen(original(session)),
-          ),
-        )
-        yield* Effect.addFinalizer(() => Effect.sync(() => espia.mockRestore()))
+        // El recorte ya se confirma en la transacción, sin llamar al antiguo cleanup previo.
+        // Retener la misma sección protegida antes de abrir SQLite permite seguir consultando los avisos.
+        const retener = yield* antesDeGuardar(x)
         yield* x.llm.text("listo")
         const b = yield* x.pide(id, "B").pipe(Effect.forkChild)
-        yield* Deferred.await(llegada)
-        const aviso = yield* x.avisa(id, A, ["exit:1"]).pipe(Effect.forkChild({ startImmediately: true }))
-        yield* ceder(200)
-        expect(yield* x.escritos(id)).toEqual([])
-        yield* Deferred.succeed(paso, undefined)
+        const aviso = yield* Effect.gen(function* () {
+          yield* retener.llegada.pipe(Effect.timeout("10 seconds"))
+          const pendiente = yield* x.avisa(id, A, ["exit:1"]).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* ceder(200)
+          expect(yield* x.escritos(id)).toEqual([])
+          return pendiente
+        }).pipe(Effect.ensuring(retener.soltar))
         yield* Fiber.join(b)
         yield* Fiber.join(aviso)
         yield* x.libre(id)

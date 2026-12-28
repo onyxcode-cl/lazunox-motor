@@ -68,6 +68,8 @@ export interface Interface {
   /** Lazunox: nota para el modelo tras restaurar solo el código; se entrega UNA vez con el siguiente mensaje de la persona. */
   readonly guardarNota: (sessionID: SessionID, texto: string) => Effect.Effect<void>
   readonly consumirNota: (sessionID: SessionID) => Effect.Effect<string | undefined>
+  readonly limpiarHistorial: (session: Session.Info) => Effect.Effect<void>
+  readonly soltarReferencias: (sessionID: SessionID) => Effect.Effect<void>
   readonly cleanup: (session: Session.Info) => Effect.Effect<void>
   /**
    * Lazunox: el candado por sesión. `revert`, `unrevert`, `revertir` y `deshacer` lo toman solos; quien ya lo tiene
@@ -361,7 +363,7 @@ const layer = Layer.effect(
       return (yield* deshacer(input)).session
     })
 
-    const cleanup = Effect.fn("SessionRevert.cleanup")(function* (session: Session.Info) {
+    const limpiarHistorial = Effect.fn("SessionRevert.limpiarHistorial")(function* (session: Session.Info) {
       if (!session.revert) return
       const sessionID = session.id
       const msgs = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
@@ -385,11 +387,22 @@ const layer = Layer.effect(
         }
       }
       yield* sessions.clearRevert(sessionID)
+    })
+
+    const soltarReferencias = Effect.fn("SessionRevert.soltarReferencias")(function* (sessionID: SessionID) {
       // Sin «solo código» pendiente ya no hay nada que deshacer: se sueltan las refs del revert.
       if (!(yield* leerTocados(sessionID))?.snapshot) yield* snap.forget(prefijoRevert(sessionID)).pipe(Effect.ignore)
     })
 
+    const cleanup = Effect.fn("SessionRevert.cleanup")(function* (session: Session.Info) {
+      if (!session.revert) return
+      yield* limpiarHistorial(session)
+      yield* soltarReferencias(session.id)
+    })
+
     return Service.of({
+      limpiarHistorial,
+      soltarReferencias,
       revert,
       unrevert,
       revertir,
