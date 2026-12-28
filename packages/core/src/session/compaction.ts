@@ -93,38 +93,52 @@ const estimate = (value: unknown) => Token.estimate(JSON.stringify(value))
 const truncate = (value: string) =>
   value.length <= TOOL_OUTPUT_MAX_CHARS ? value : `${value.slice(0, TOOL_OUTPUT_MAX_CHARS)}\n[truncated]`
 
+// El resumen usa otras etiquetas que el turno reciente. Este último debe conservar el código Vue y HTML.
+const escapeSummaryTags = (text: string) =>
+  text.replace(/<(?=\/?(?:conversation|prior-summary|template)(?:[\s/>]|$))/gi, "&lt;")
+
+const escapeRecentTags = (text: string) =>
+  text.replace(/<(?=\/?(?:conversation-checkpoint|recent-context)(?:[\s/>]|$))/gi, "&lt;")
+
+// Solo las marcas que emite el serializador. Preservar secciones INI y claves calculadas como [user].
+const asData = (text: string) =>
+  text.replace(
+    /^([^\S\r\n]*)\[(?=(?:User|Assistant(?: reasoning| tool call)?|System update|Synthetic context|Shell|Tool (?:result|error))\]:|Attached |Omitted:)/gm,
+    "$1［",
+  )
+
 export const serializeToolContent = (content: SessionMessage.ToolStateCompleted["content"]) =>
   content
     .map((item) =>
-      item.type === "text" ? item.text : `[Attached ${item.mime}${item.name === undefined ? "" : `: ${item.name}`}]`,
+      item.type === "text"
+        ? asData(item.text)
+        : `[Attached ${asData(item.mime)}${item.name === undefined ? "" : `: ${asData(item.name)}`}]`,
     )
     .join("\n")
 
 const serialize = (message: SessionMessage.Message) => {
   if (message.type === "user") {
-    const files = message.files?.map((file) => `[Attached ${file.mime}: ${file.name ?? file.uri}]`) ?? []
-    return [`[User]: ${message.text}`, ...files].join("\n")
+    const files =
+      message.files?.map((file) => `[Attached ${asData(file.mime)}: ${asData(file.name ?? file.uri)}]`) ?? []
+    return [`[User]: ${asData(message.text)}`, ...files].join("\n")
   }
   if (message.type === "assistant") {
     return message.content
       .flatMap((part) => {
-        if (part.type === "text") return [`[Assistant]: ${part.text}`]
-        if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${part.text}`] : []
+        if (part.type === "text") return [`[Assistant]: ${asData(part.text)}`]
+        if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${asData(part.text)}`] : []
         const input = typeof part.state.input === "string" ? part.state.input : JSON.stringify(part.state.input)
+        const call = `[Assistant tool call]: ${asData(part.name)}(${asData(String(input))})`
         if (part.state.status === "completed")
-          return [
-            `[Assistant tool call]: ${part.name}(${input})`,
-            `[Tool result]: ${truncate(serializeToolContent(part.state.content))}`,
-          ]
-        if (part.state.status === "error")
-          return [`[Assistant tool call]: ${part.name}(${input})`, `[Tool error]: ${part.state.error.message}`]
-        return [`[Assistant tool call]: ${part.name}(${input})`]
+          return [call, `[Tool result]: ${truncate(serializeToolContent(part.state.content))}`]
+        if (part.state.status === "error") return [call, `[Tool error]: ${asData(part.state.error.message)}`]
+        return [call]
       })
       .join("\n")
   }
-  if (message.type === "system") return `[System update]: ${message.text}`
-  if (message.type === "synthetic") return `[Synthetic context]: ${message.text}`
-  if (message.type === "shell") return `[Shell]: ${message.command}\n${truncate(message.output)}`
+  if (message.type === "system") return `[System update]: ${asData(message.text)}`
+  if (message.type === "synthetic") return `[Synthetic context]: ${asData(message.text)}`
+  if (message.type === "shell") return `[Shell]: ${asData(message.command)}\n${truncate(asData(message.output))}`
   return ""
 }
 
@@ -193,8 +207,11 @@ export const make = (dependencies: Dependencies) => {
     const previousSummary = input.entries.find((entry) => entry.message.type === "compaction")?.message
     if (!selected || (selected.head.length === 0 && previousSummary?.type !== "compaction")) return false
     const summaryPrompt = buildPrompt({
-      previousSummary: previousSummary?.type === "compaction" ? previousSummary.summary : undefined,
-      context: [previousSummary?.type === "compaction" ? previousSummary.recent : "", selected.head].filter(Boolean),
+      previousSummary:
+        previousSummary?.type === "compaction" ? escapeSummaryTags(asData(previousSummary.summary)) : undefined,
+      context: [previousSummary?.type === "compaction" ? previousSummary.recent : "", selected.head]
+        .filter(Boolean)
+        .map(escapeSummaryTags),
     })
     const summaryOutput = Math.min(output || SUMMARY_OUTPUT_TOKENS, SUMMARY_OUTPUT_TOKENS)
     if (Token.estimate(summaryPrompt) > context - summaryOutput) return false
@@ -208,6 +225,7 @@ export const make = (dependencies: Dependencies) => {
 
     const chunks: string[] = []
     let failed = false
+    let finished = false
     const summarized = yield* dependencies.llm
       .stream(
         LLM.request({
@@ -221,6 +239,8 @@ export const make = (dependencies: Dependencies) => {
       .pipe(
         Stream.runForEach((event) => {
           if (LLMEvent.is.providerError(event)) failed = true
+          if (LLMEvent.is.finish(event)) finished = true
+          if ((LLMEvent.is.stepFinish(event) || LLMEvent.is.finish(event)) && event.reason !== "stop") failed = true
           if (LLMEvent.is.textDelta(event)) chunks.push(event.text)
           return Effect.void
         }),
@@ -228,14 +248,14 @@ export const make = (dependencies: Dependencies) => {
         Effect.catchTag("LLM.Error", () => Effect.succeed(false)),
       )
     const summary = chunks.join("")
-    if (!summarized || failed || !summary.trim()) return false
+    if (!summarized || failed || !finished || !summary.trim()) return false
     yield* dependencies.events.publish(SessionEvent.Compaction.Ended, {
       sessionID: input.sessionID,
       messageID,
       timestamp: yield* DateTime.now,
       reason: "auto",
       text: summary,
-      recent: selected.recent,
+      recent: escapeRecentTags(selected.recent),
     })
     return true
   })
