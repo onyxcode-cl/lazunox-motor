@@ -100,11 +100,11 @@ const escapeSummaryTags = (text: string) =>
 const escapeRecentTags = (text: string) =>
   text.replace(/<(?=\/?(?:conversation-checkpoint|recent-context)(?:[\s/>]|$))/gi, "&lt;")
 
-// Solo las marcas que emite el serializador. Preservar secciones INI y claves calculadas como [user].
+// Citar las líneas que coinciden con los roles del serializador sin sustituir los caracteres del código.
 const asData = (text: string) =>
   text.replace(
-    /^([^\S\r\n]*)\[(?=(?:User|Assistant(?: reasoning| tool call)?|System update|Synthetic context|Shell|Tool (?:result|error))\]:|Attached |Omitted:)/gm,
-    "$1［",
+    /^[^\S\r\n]*\[(?=(?:User|Assistant(?: reasoning| tool call)?|System update|Synthetic context|Shell|Tool (?:result|error))\]:|Attached |Omitted:)/gm,
+    "> $&",
   )
 
 export const serializeToolContent = (content: SessionMessage.ToolStateCompleted["content"]) =>
